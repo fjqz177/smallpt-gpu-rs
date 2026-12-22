@@ -44,7 +44,7 @@ impl EditHistory {
     /// 每帧调用：如果 `current` 与上次确认的快照不同，就把旧快照记入撤销栈。
     ///
     /// 返回 `true` 表示场景确实发生了变化（调用方需要刷新 GPU 资源）。
-    /// 若距离上次变化不足 [`COALESCE_WINDOW`]，则合并到同一段连续编辑里，
+    /// 若距离上次变化不足 `COALESCE_WINDOW`（450ms），则合并到同一段连续编辑里，
     /// 只更新快照而不再压入新的撤销步骤。
     pub fn track(&mut self, current: &Scene, now: Instant) -> bool {
         if *current == self.snapshot {

@@ -1,0 +1,507 @@
+# 架构与数据流
+
+本文回答三个问题：**代码分成哪几层、一帧画面如何从按键走到像素、原版 C++ 的每个概念现在住在哪里。**
+如果你想按提交顺序跟着读代码，请看 [walkthrough.md](walkthrough.md)。
+
+## 1. 设计目标
+
+| 目标 | 在代码里的体现 |
+|---|---|
+| 先能看懂，再谈性能 | 手写 `Vec3` 而不是引入重型数学库；CPU 参考实现与原版 `Radiance` 逐句对应；WGSL 与 `cpu.rs` 同构并带中文注释 |
+| 算法忠实 | 保留 `EPSILON = 0.01`、7 次表面交互、漫反射无俄罗斯轮盘赌、玻璃菲涅耳概率、直接光采样公式、发光门控 |
+| 现代、少依赖 SDK | `wgpu` 计算着色器（WGSL）取代 OpenCL C；`eframe / egui` 取代 GLUT |
+| 可验证 | CPU/GPU 同种子对拍；逐项布局断言；真实窗口的自动截图验收；手动性能探针 |
+| 结构清晰 | `math → camera/rng/sampling → scene → render → app → ui` 单向依赖；界面不直接管理 GPU 资源 |
+| 安全 Rust | crate 级 `#![forbid(unsafe_code)]`；无 `unsafe`；用 `bytemuck` 安全地把普通结构体当字节用 |
+
+## 2. 模块地图
+
+```text
+                         ┌──────────────────────────────────────┐
+                         │              main.rs                 │
+                         │  日志 · 窗口选项 · run_native         │
+                         └──────────────────┬───────────────────┘
+                                            │
+                                            ▼
+                     ┌───────────────────────────────────────────┐
+                     │                app.rs                     │
+                     │ SmallptApp：场景/设置/历史/GPU/UI 状态   │
+                     │ Action 处理 · 快捷键 · sync · 自适应批次   │
+                     └─────┬──────────┬─────────────┬────────────┘
+                           │          │             │
+               ┌───────────▼──┐  ┌────▼─────┐  ┌──▼────────────┐
+               │    ui/       │  │ history  │  │ render::gpu   │
+               │ egui 界面层   │  │ 快照撤销  │  │ wgpu 资源/管线 │
+               └──────┬───────┘  └──────────┘  └──┬────────────┘
+                      │                            │
+                      │              ┌─────────────▼────────────┐
+                      │              │ render::shader.wgsl      │
+                      │              │ accumulate + present      │
+                      │              └──────────────────────────┘
+                      ▼
+        ┌──────────────────────────────────────────────────────┐
+        │       共享算法基础（CPU 与 GPU 都照着这套约定）       │
+        │  math.rs · camera.rs · rng.rs · sampling.rs · scene  │
+        └──────────────────────────────────────────────────────┘
+                      ▲
+                      │
+        ┌─────────────┴─────────────┐      ┌───────────────────┐
+        │ render::cpu（参考实现）    │      │ render::tonemap   │
+        │ 测试 / 拾取 / CPU 对照快照 │      │ Clamp/Reinhard/ACES│
+        └───────────────────────────┘      └───────────────────┘
+```
+
+| 层 | 文件 | 职责 | 不做什么 |
+|---|---|---|---|
+| 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
+| 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly` | 不拥有像素缓冲 |
+| 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
+| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、6 个内置场景 | 不做求交、不接触 GPU |
+| 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
+| 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
+| 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
+| 入口 | `main.rs`、`lib.rs` | 窗口参数、日志、模块导出 | 业务逻辑都在库里 |
+
+## 3. 坐标系、相机与像素
+
+- 世界空间：右手系，**+Y 朝上**，相机默认朝 **−Z**。
+- 图像坐标：**左上角原点**，行优先（`index = y * width + x`）。原版 GLUT 用左下角原点，
+  这里等价地把 `y` 方向取反：`kcy = 0.5 - (y + 0.5 + jitter_y) / height`。
+- 相机只有三个可编辑字段：`origin`、`target`、`fov_degrees`（默认 45）。方向与基向量
+  每次按需派生，避免「改了 target 却忘了更新 dir」：
+
+```text
+forward = normalize(target - origin)
+right   = normalize(forward × Y)        // forward 正对 ±Y 时改用 forward × Z 兜底
+up      = right × forward
+
+fov_rad = radians(fov_degrees)
+成像平面：right_plane = right * (width * fov_rad / height)
+          up_plane    = up    * fov_rad
+
+像素内抖动 jx, jy ∈ [-0.5, 0.5]（渲染时随机；拾取时为 0）
+kcx = (x + 0.5 + jx) / width  - 0.5
+kcy = 0.5 - (y + 0.5 + jy) / height
+dir = forward + right_plane * kcx + up_plane * kcy
+ray.origin = camera.origin + dir * 0.1      // 原版的起点前移
+ray.direction = normalize(dir)
+```
+
+**原版视场公式的提醒**：`fov_rad` 被直接当作成像平面半宽缩放，而不是先取
+`tan(fov/2)`。这是 SmallptGPU 的历史写法，我们为了保真照搬。因此标称 45° 对应的实际
+垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。`fov_degrees` 滑块本质上在调这个旧式平面缩放。
+
+## 4. 共享的路径追踪算法
+
+CPU 的 `render::cpu::radiance` 与 WGSL 的 `radiance` 是同一段伪代码的两种书写：
+
+```text
+radiance(ray, rng):
+    total = 0; throughput = (1,1,1); last_bounce_was_specular = true; depth = 0
+    loop:
+        if depth > 6: return total                    # MAX_DEPTH = 6 → 最多 7 次表面命中
+        hit = intersect_scene(ray)                   # 从后往前扫球，严格 < 才替换
+        if miss: return total                         # 背景为黑
+        p = ray.at(t); n = normalize(p - center)
+        nl = n if dot(n, ray.d) < 0 else -n          # 朝向入射光线的法线
+        if emission 任一通道 > 0:                     # 发光体
+            if last_bounce_was_specular:
+                total += throughput * emission * abs(dot(n, ray.d))
+            return total
+        match material:
+          DIFF (0):
+            last_bounce_was_specular = false
+            throughput *= color
+            total += throughput * sample_lights(p, nl, rng)
+            ray = (p, sample_cosine_hemisphere(nl, rng))
+          SPEC (1):
+            last_bounce_was_specular = true
+            throughput *= color
+            ray = (p, d - 2·dot(n,d)·n)
+          REFR (2):
+            last_bounce_was_specular = true
+            reflected = d - 2·dot(n,d)·n
+            eta = 1/1.5 (进入玻璃) 或 1.5 (离开)
+            cos2t = 1 - eta²·(1 - ddn²)
+            if cos2t < 0: 全内反射 → throughput *= color; ray = reflected
+            else:
+                transmitted = normalize(d·eta - n·kk)
+                fresnel = r0 + (1-r0)·c⁵;  p_reflect = 0.25 + 0.5·fresnel
+                以 p_reflect 概率选反射，否则透射（各除以自身概率）
+                throughput *= color * 对应权重
+        depth += 1
+```
+
+### 4.1 关键常量与规则
+
+| 名称 | 值 | 来源 / 说明 |
+|---|---|---|
+| `EPSILON` | `0.01` | 原版；求交正根下限、阴影射线 `len - EPSILON` |
+| `MAX_DEPTH` | `6` | 原版 `if depth > 6 return`；`depth=0..=6` → 最多 7 次命中 |
+| 玻璃折射率 | 1.5（外部 1.0） | 原版写死 |
+| Gamma | 2.2 | 默认值；界面上可调 |
+| 曝光 EV | 0.0 | 新增的显示参数 |
+| DIFF 的俄罗斯轮盘赌 | **无** | 原版为 SIMT 效率删除；我们保留此行为 |
+| 玻璃的随机选择 | 有 | `P_reflect = 0.25 + 0.5·Re`，两个分支分别除以概率 |
+| 发光计入条件 | 仅当 `last_bounce_was_specular` | 相机直看光源、镜面/折射之后看到光源才计入；漫反射命中发光体不加（它的贡献由直接光采样负责） |
+
+### 4.2 直接光采样（`sample_lights`）
+
+对每个发光球（`emission` 任一通道 > 0）：
+
+1. 用 `sample_uniform_sphere(rng)` 在单位球面均匀取方向 `unit`（两次 `rng_next_f32`）；
+2. 灯面点 `q = center + radius·unit`，`to_light = q - hit_point`，`distance = |to_light|`；
+3. `direction = to_light / distance`；`wo = dot(direction, unit)`：若 `wo > 0` 说明选在灯背面，跳过；
+4. `wi = dot(direction, normal)`：若 `wi <= 0` 跳过（背面或切线）；
+5. 若 `is_occluded(hit_point, direction, distance - EPSILON)` 跳过；
+6. 否则贡献 `emission · (4π·radius² · wi · wo / distance²)`。
+
+`4πr²` 是整颗发光球的面积：在球面上按面积均匀取点，相当于对发光面积积分。余弦项和
+漫反射的 `albedo/π` 组合后 `π` 约掉，因此这里没有额外的 `1/π`，与原版一致。
+
+### 4.3 随机数与两条路径的「顺序契约」
+
+原版为每个像素维护并写回一对 MWC 种子。本版把随机数变成**纯函数的种子混合 + 每样本局部
+PCG 流**，不需要种子缓冲：
+
+```text
+pixel_index = y * width + x
+state = pcg_hash(seed ^ pcg_hash(pixel_index ^ 0x9E3779B9) ^ pcg_hash(sample_index + 0x85EBCA6B))
+Rng.next_u32: state = state*747796405 + 2891336453;
+              word = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
+              return (word >> 22) ^ word
+Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
+```
+
+**要使 CPU 与 GPU 对拍通过，两边必须按完全相同的顺序消耗随机数**：
+
+1. 每个样本先 `next_signed()` 两次 → `(jitter_x, jitter_y)`；
+2. 进入 `radiance`；
+3. `sample_lights` 对每个球只检查是否发光（不消耗），发光球各消耗 2 次（`sample_uniform_sphere`）；
+4. DIFF 的余弦半球采样消耗 2 次；
+5. REFR 仅在 `cos2t >= 0` 时消耗 1 次（选择反射/透射）；全内反射不消耗随机数；
+6. `SPEC` 不消耗随机数。
+
+同一份顺序在 `src/rng.rs`、`src/sampling.rs`、`src/render/cpu.rs`、
+`src/render/shader.wgsl` 里都写有提醒注释。数值上 CPU 与 GPU 的三角函数/幂函数误差、
+以及 GPU 的乘法/归一化舍入会让极少数「恰好贴着阈值」的路径选择分叉——所以对拍验收采用
+统计指标而非逐位相等（实测见第 7 节）。
+
+### 4.4 相对原版的修正与升级
+
+| 项目 | 原版 | 本版 |
+|---|---|---|
+| `viszero` | 检查 `v.x == 0` 两次（应查 x/y/z），z-only 发光被当黑 | `Sphere::is_emissive` 检查任一分量 > 0，并有回归测试 |
+| `dp == 0` 法线 | `sign(0)=0` → `nl` 为零向量 | `if cos_in < 0 { n } else { -n }` |
+| 随机数状态 | 每像素持久化 MWC 种子缓冲，结果受调度顺序影响 | 纯函数 `seed_for_pixel` + 局部 PCG 流；同种子完全可复现 |
+| 累积缓冲 | 每像素 `Vec3` 均值的运行平均 | `vec4<f32>`：xyz 总和、w 计数；`present` 负责平均（数学等价、切换显示设置不丢样本） |
+| 像素坐标 | 左下角原点（GLUT） | 左上角原点，与 PNG / egui 贴图一致 |
+| 采样调度 | 前 20 帧每帧一个样本，之后时间预算递增；多设备分块 | 单 GPU，`render_samples(k)` 自适应帧预算；暂停中编辑 1 样本预览 |
+| 显示 | 写死 Gamma 2.2，`toInt` | 默认 Clamp + 2.2 与原版等价；另可选 Reinhard / ACES、EV 曝光 |
+| 场景文件 | `fscanf` + 简单报错 | 严格解析 + 行号中文报错 + 空行/`#` 注释 + 内嵌内置场景 |
+
+`max depth`、`EPSILON`、相机起点偏移、45° 平面缩放、玻璃 IOR、直接光采样、
+`last_bounce_was_specular` 发光门控这些**保真项均未改动**。
+
+## 5. GPU 后端（wgpu 30 + WGSL）
+
+`src/render/gpu.rs` 里的 `GpuRenderer` 拥有全部 GPU 资源和同步逻辑。
+
+### 5.1 绑定组（group 0）与缓冲
+
+| binding | WGSL 名字 | 资源 | 大小 / 格式 | usage |
+|---:|---|---|---|---|
+| 0 | `globals: Globals` | uniform buffer | 48 B | `UNIFORM \| COPY_DST` |
+| 1 | `camera: GpuCamera` | uniform buffer | 64 B | `UNIFORM \| COPY_DST` |
+| 2 | `spheres: array<GpuSphere>` | storage buffer（只读） | 48 B × N（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
+| 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 16 B × W×H | `STORAGE \| COPY_SRC \| COPY_DST` |
+| 4 | `display_texture` | storage texture | `rgba8unorm`，W×H，`write` | `STORAGE_BINDING \| TEXTURE_BINDING \| COPY_SRC` |
+
+工作组分片固定为 `@workgroup_size(8, 8, 1)`，主机派发
+`(ceil(W/8), ceil(H/8), 1)`；边界线程直接 `return`。两条 compute pipeline
+（`accumulate`、`present`）共用同一份 `BindGroupLayout` 与同一个 `BindGroup`。
+
+### 5.2 结构体布局（测试用 `offset_of!` 与编译期断言钉死）
+
+**`GpuSphere` = 48 B**（WGSL `vec3<f32>` 的 16 字节对齐空位刚好由后面的标量填满）
+
+| 偏移 | Rust 字段 | WGSL 字段 |
+|---:|---|---|
+| 0 | `center: Vec3` | `center: vec3<f32>` |
+| 12 | `radius: f32` | `radius: f32` |
+| 16 | `emission: Vec3` | `emission: vec3<f32>` |
+| 28 | `material: u32` | `material: u32`（0/1/2） |
+| 32 | `color: Vec3` | `color: vec3<f32>` |
+| 44 | `_pad: f32` | `_pad: f32` |
+
+**`GpuCamera` = 64 B**：`origin`、`forward`、`right`、`up` 各一个 `vec4<f32>`（偏移 0/16/32/48；
+第 4 分量不用）。`right` / `up` 已按 3 节的平面公式缩放好，向量本身不是单位长度。
+
+**`GpuGlobals` = 48 B**：
+
+| 偏移 | 字段 | 含义 |
+|---:|---|---|
+| 0 | `width: u32` | 渲染宽度 |
+| 4 | `height: u32` | 渲染高度 |
+| 8 | `sphere_count: u32` | 逻辑球体数（≤ 缓冲容量） |
+| 12 | `sample_index: u32` | 本批第一个样本编号（从 0 起） |
+| 16 | `seed: u32` | 用户随机种子 |
+| 20 | `samples_to_add: u32` | 本批每像素新增样本数（`present` 时为 0） |
+| 24 | `tone_map: u32` | 0 Clamp / 1 Reinhard / 2 ACES |
+| 28 | `exposure_ev: f32` | 曝光（EV） |
+| 32 | `gamma: f32` | Gamma（≥ 0.05） |
+| 36–47 | `_pad: [u32; 3]` | 留白到 48 B |
+
+对应的 Rust/WGSL 结构在 `src/render/gpu.rs` 与 `src/render/shader.wgsl` 顶部，两侧字段顺序
+必须一致；`gpu_struct_layouts_match_the_wgsl_contract` 测试逐字段检查偏移。
+
+### 5.3 两个入口
+
+```text
+@compute @workgroup_size(8,8,1) accumulate(gid):
+    if gid 越界: return
+    idx = gid.y * width + gid.x
+    acc = accumulation[idx]                    // vec4: xyz 总和, w 已采样次数
+    for k in 0..globals.samples_to_add:
+        s = globals.sample_index + k
+        rng = Rng(seed_for_pixel(globals.seed, idx, s))
+        jx = rng_next_signed(&rng); jy = rng_next_signed(&rng)
+        ray = camera_ray(gid.x, gid.y, jx, jy)
+        color = radiance(ray.origin, ray.direction, &rng)
+        acc = vec4(acc.xyz + color, acc.w + 1.0)
+    accumulation[idx] = acc
+
+@compute @workgroup_size(8,8,1) present(gid):
+    if gid 越界: return
+    acc = accumulation[idx]; color = acc.xyz / max(acc.w, 1.0)
+    per channel: exposed = max(value, 0) * exp2(exposure_ev)
+                 tone map → clamp(0,1) → pow(·, 1/gamma)
+    textureStore(display_texture, (x,y), vec4(encoded, 1.0))
+```
+
+显示纹理是**非 sRGB 的 `Rgba8Unorm`**：着色器写进去的已经是显示编码后的颜色（等价于原版
+`toInt = pow(clamp(x), 1/2.2) * 255 + 0.5`）。egui 的 `register_native_texture` 也要求
+`Rgba8Unorm`。这样的分工让「切换色调映射」只需要重跑 `present`，累积缓冲完全不动。
+
+### 5.4 一帧的调度（自适应帧预算）
+
+```text
+UI 交互 / 快捷键 → apply_action() → sync_after_ui() → render_step() → 请求重绘
+```
+
+`sync_after_ui` 中决定重置的条件：`pending_scene_upload || 尺寸变化 || 种子变化`。
+重置会调用 `gpu.set_scene(scene, width, height)`（必要时自动重建尺寸相关资源并换贴图），
+清空累积与 `render_time`，`next_batch = 1`；随后若 `running` 为真则继续；
+若之前已完成目标 → 自动重启；若之前是暂停 → 只补 1 个样本的预览。
+仅色调映射/曝光/Gamma 变化时调用 `gpu.set_tone_mapping(...)`，不重置样本。
+
+`render_step` 每个界面帧提交**一批**样本（一次 `render_samples(k)`，内部依次跑
+`accumulate` 和 `present`，然后 `queue.submit` + `device.poll(wait)` 等待完成）：
+
+```text
+budget      = clamp(frame_budget_ms, 2, 60)      // 默认 12 ms
+measured    = max(last_batch_ms, 0.05)
+scale       = clamp(budget / measured, 0.5, 4.0)
+next_batch  = round(next_batch * scale).clamp(1, 512)
+```
+
+若设置了 `target_samples > 0`，本批样本数会被剩余量截断，达到目标后自动 `running = false`。
+暂停时如 `pending_single_step` 为真，只调用一次 `render_samples(1)` 并保持暂停。
+`render_time` 只累计 `render_samples` 的墙钟耗时（含提交与等待），所以界面显示的
+“平均吞吐 = samples_per_pixel × pixels ÷ render_time”是 GPU 实际计算吞吐。
+
+### 5.5 显示纹理与读回
+
+- 首次创建与每次分辨率变化：新建累积缓冲、显示纹理及 `TextureView`，重建 `BindGroup`，
+  用 `render_state.renderer.write().register_native_texture(device, view, FilterMode::Linear)` 注册为
+  egui `TextureId`。旧的 `TextureId` 不立即释放——当前帧的绘制命令可能还引用它——而是放入
+  `deferred_texture_frees`，到下一帧开头再 `free_texture`。同理，`registered_size` 与
+  `gpu.size()` 比较决定是否重新注册。
+- `read_accumulation()` 把累积缓冲拷到 `MAP_READ` 暂存缓冲并返回 `Vec<[f32;4]>`
+  （测试与教学观察）。
+- `read_display_rgba8()` 从显示纹理拷贝到缓冲。`copy_texture_to_buffer` 要求
+  `bytes_per_row` 是 256 的倍数，所以先按 256 对齐读回带填充的行，再剥掉行尾填充得到紧致的
+  RGBA8 字节，交给 `export::save_rgba_png` 写 PNG。17×13 的测试专门覆盖了行填充。
+
+### 5.6 为什么没有「种子缓冲」也没有「每像素颜色缓冲」？
+
+原版需要 `colors[workAmount]`（平均颜色）和 `seeds[workAmount*2]`，每帧更新后还要从设备
+拷回像素数组再显示。现在：累积缓冲留在显存里（`present` 直接写显示纹理），种子的“状态”
+只是 `(seed, pixel_index, sample_index)` 三个数的纯函数。于是重置只需清空累积，
+调度可以只提交 `sample_index`，CPU/GPU 的随机数顺序也更容易对齐。
+
+## 6. 应用状态、界面与图像导出
+
+### 6.1 `SmallptApp` 的状态分区
+
+| 分组 | 字段（举例） | 说明 |
+|---|---|---|
+| 场景与历史 | `scene`, `pristine`, `scene_source`, `history`, `selected_sphere` | `pristine` 是加载时快照，用于「已修改」、还原场景/视角；`history` 自动跟踪编辑 |
+| 渲染设置 | `settings: RenderSettings`（宽高、种子、色调映射、EV、Gamma、帧预算） | 数值编辑直接改这些字段 |
+| 运行状态 | `running`, `target_samples`, `pending_single_step`, `pending_scene_upload`, `next_batch`, `render_time` … | `render_step` 与 `sync_after_ui` 读写 |
+| GPU | `gpu: GpuRenderer`, `render_state`（eframe 的 wgpu 状态）, `texture_id` | 尺寸变化时重注册贴图 |
+| 界面局部 | `help_open`, `about_open`, `focus_mode`, `toast`, `error`, `cpu_preview` | 纯 UI 状态 |
+
+### 6.2 一帧的时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 用户 / egui 事件
+    participant A as SmallptApp
+    participant H as EditHistory
+    participant G as GpuRenderer
+    participant S as egui 绘制
+
+    U->>A: 按键 / 指针 / 控件编辑（直接改 scene、settings）
+    A->>A: handle_shortcuts(ctx)（相机按住键、选球、撤销等）
+    A->>S: 画 top_bar / left_panel / right_panel / viewport，收集 Action
+    A->>A: apply_action()（打开文件、保存 PNG、切换场景…）
+    A->>H: track(scene)
+    H-->>A: 变了？→ pending_scene_upload = true
+    A->>G: set_scene(...) / set_tone_mapping(...)（只在需要时）
+    A->>A: sync 后：可能重注册贴图并延迟释放旧 TextureId
+    A->>G: render_step()：按自适应批大小 render_samples(k)
+    G-->>S: accumulate → present 更新显示纹理
+    A->>A: 弹窗 / 帮助 / Toast
+    A-->>U: request_repaint()（渲染中持续出帧）
+```
+
+> 实现顺序上，`dialogs::show` 在 `sync_after_ui` 之后、`render_step` 之前调用；
+> 上图把 `render_step` 放在 GPU 同步之后就是为了表达「本帧 UI 结束时推进采样」。
+> 若渲染完成/暂停且没有输入，不会请求重绘，因此暂停时几乎不占 CPU。
+
+### 6.3 Action 与同步
+
+需要复合行为的操作都被枚举成 `Action`（如 `LoadBuiltin`、`RequestOpenScene`、`RequestSavePng`、
+`Undo/Redo`、`ResetSamples`、`ToggleRunning`、`StepSample`、`FocusSelected`、`RerollSeed`、
+`OpenCpuPreview`、`ToggleFocusMode`、`OpenHelp/OpenAbout`、`Quit`）。
+**简单数值编辑不经过 Action**——egui 控件直接改 `scene` / `settings`，而 `sync_after_ui`
+用 `Scene ==` 自动发现变化，统一做「记历史 → 上传 GPU → 清累积」。
+这避免了「某控件忘了调用 notify」这类经典 bug。
+
+### 6.4 撤销 / 重做
+
+`history.rs` 保存整份 `Scene` 快照（球多也只有几十 KB）。每帧 `track(scene, now)`：
+若与上次快照不同：距上次变化 > 450 ms 就压入撤销栈（上限 64 步）；否则并入当前连续编辑；
+新的编辑清空重做栈。`undo/redo` 用 `mem::replace` 交换当前场景并把另一份压入相反栈。
+`sync_after_ui` 会把撤销后的场景当作普通改动同步给 GPU。
+
+### 6.5 键盘快捷键
+
+实现在 `SmallptApp::handle_shortcuts`，优先处理弹窗、文件快捷键与撤销；若
+`ctx.egui_wants_keyboard_input()`（正在文字输入）则让路。相机飞行/环顾与球体微调通过
+`key_down` 读取并乘以 `stable_dt`（上限 0.05 s），所以按住有平滑效果。
+焦点切换快捷键特意选了 `Ctrl+B` 而不是 `Tab`——`Tab` 会被 egui 用于控件焦点导航，
+会把「场景」菜单按钮变成键盘焦点，随后 Space 会误开菜单（这是 QA 截图发现的真实问题）。
+
+### 6.6 主题、字体与小部件
+
+- 色板、`Visuals`、字号、间距集中在 `ui/theme.rs`；各面板只引用语义常量（`ACCENT`、`TEXT_MUTED` 等）。
+- 中文字体不打包：`main.rs` 设置 `system_font_fallback: true`，eframe 通过
+  DirectWrite / CoreText / fontconfig 按缺字回退加载系统字体；拉丁字符仍用 egui 自带字体。
+- `ui/widgets.rs` 提供 `section_title`、`pill`、`card`、`paint_chip`、`primary_button`、`keycap`、
+  `shortcut_row`、千位格式 `thousands`、耗时/吞吐格式化、三轴 `DragValue` 行 `vec3_row`。
+- 视口不用 `egui::Image` 控件，而是自己算等比缩放后的图片矩形并用 `Painter::image` 绘制，
+  这样像素坐标 ↔ 屏幕坐标的换算、HUD 标签与瞄准圈共用同一套坐标系。
+
+### 6.7 CPU 参考对照快照
+
+按 `C` 或菜单「渲染 → CPU 参考对照（低分辨率快照）」触发 `build_cpu_preview`：
+按当前宽高比缩小（普通场景最长边 240、球数 >100 时 144），普通 4 spp、复杂 1 spp，
+直接调用 `render::cpu::render_reference`，再用当前的色调映射/曝光/Gamma 编码为
+`ColorImage`，`ctx.load_texture` 后用普通 `Window` 显示。它阻塞 UI 的时间很短
+（本机三原色球 240×180×4 约 13 ms），并明确标明“仅教学对照”；场景、显示设置或种子变化时
+旧快照被丢弃。这也是用视觉方式再次确认 CPU 与 GPU 的算法同构。
+
+## 7. CPU 参考实现与对拍
+
+- `render::cpu` 暴露：`intersect_sphere` / `intersect_scene`（`Hit { t, index }`）/
+  `is_occluded` / `sample_lights` / `radiance` / `sample_pixel_radiance` / `render_reference`。
+- 界面用它做**画面拾取**：把点击位置换成像素中心射线，调用 `intersect_scene` 找最近球。
+  这是选中球体的唯一依据，与 GPU 渲染解耦。
+- `render_reference(scene, w, h, samples, seed)` 返回逐像素**平均线性辐射亮度**；
+  先样本后像素的循环顺序与 GPU 每次 dispatch 的样本编号一致。
+- 对拍测试 `gpu_and_cpu_agree_for_cornell_statistically`：64×48、4 spp、seed 2026，
+  CPU 逐像素求和，GPU 读回累积缓冲的 xyz 总和，统计：
+  - `relative_l1 = Σ|gpu − cpu| / Σ|cpu| ≈ 7.40×10⁻⁴`
+  - 亮度 Pearson 相关 `≈ 0.999996`
+  - 平均亮度和 `7.16341`（GPU）对 `7.16231`（CPU）；约 1.2% 像素落在 2% 相对误差之外
+    （典型是阈值附近的路径分叉与极小数值，属浮点差异）。
+  - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
+- 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
+  非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、六个内置场景逐个冒烟渲染。
+
+## 8. 与 C++ 原版的对应表
+
+| 原版（`D:\biancheng\SmallptGPU-v2.0`） | 本版（Rust） | 备注 |
+|---|---|---|
+| `smallptGPU.cpp`（main/GLUT 初始化） | `src/main.rs` + `src/app.rs` | 窗口/日志/启动 |
+| `renderconfig.h/.cpp`（`RenderConfig`、场景读取、设备设置、时间预算、负载均衡） | `src/app.rs` + `scene/parser.rs` + `render/gpu.rs` | 状态机取代全局 `config`；单 GPU，自适应预算 |
+| `camera.h` + `UpdateCamera` | `src/camera.rs` | 含轨道/平移/推拉/俯仰夹紧 |
+| `vec.h` | `src/math.rs` | `Vec3` + `Ray`；`bytemuck::Pod` |
+| `geom.h`（Sphere/Refl/Ray） | `src/scene/mod.rs` | `Material` 枚举 + 解析 |
+| `rendering_kernel.cl` 的 `SphereIntersect`/`Intersect`/`IntersectP`/`SampleLights`/`Radiance` | `render/cpu.rs` 与 `render/shader.wgsl` | 两套同构实现 |
+| `rendering_kernel.cl` 的 MWC `GetRandom` + `seeds` 缓冲 | `rng.rs` + WGSL `seed_for_pixel` | 无状态哈希 + 每样本局部流 |
+| `RadianceGPU` 的累积与 `toInt` | `shader.wgsl` 的 `accumulate` + `present` | 总和/计数 vec4；色调映射 |
+| `renderdevice.h/.cpp`（context/queue/kernel/buffers/thread/barriers） | `render/gpu.rs` | wgpu 设备由 eframe 提供；主线程同步提交 |
+| `displayfunc.h/.cpp`（GLUT 窗口/HUD/键盘） | `src/ui/*` + `app::handle_shortcuts` | 全新布局与交互 |
+| `displayfunc` 的多设备负载可视化（`k`/`n`/`m`/`v`/`b`/`l`） | — | 选型明确不做；可在架构上扩展 |
+| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → `export::save_rgba_png` | 写出当前显示画面 RGBA8 |
+| `scenes/*.scn` | `scenes/*.scn` + `scene/library.rs` | 文件逐字节一致；`include_str!` 内嵌 |
+| `README.txt` 里的键位 | `ui/dialogs.rs` 帮助表 + README | 重新设计，见 6.5 / README |
+
+### 8.1 原版里值得在课堂上点出来的几处
+
+1. **「万物皆球」**：房间的墙和地板其实是半径 10000 的球面。地球大小的球在相机附近看起来
+   就像平面；代价是包围整个房间的球求交依然要走一遍同样的球体公式。
+2. **漫反射不掷俄罗斯轮盘赌**：`rendering_kernel.cl` 里 `// Removed Russian Roulette in order
+   to improve execution on SIMT`。路径上限固定 7 次命中，靠 `throughput` 颜色衰减自然变暗。
+3. **`last_bounce_was_specular` 初始为 1**：所以相机直接命中发光体时会乘 `|cos|` 计入发光；
+   如果第一次命中是漫反射，就交给 `SampleLights` 的直接光采样，避免重复计算。
+4. **直接光采样遍历所有发光球**：没有单独的光源列表；`complex.scn` 只有一个光源、783 个球，
+   每一条漫反射弹射都要遍历全部球做直接光采样——这正是该场景 65 ms/样本的原因。
+5. **原始 `viszero`**：`(v).x == 0.f) && ((v).x == 0.f) && ((v).z == 0.f)`，第二个 x 本应是 y。
+   这个 bug 在本版已修正并写入测试（`emissive_check_uses_all_three_channels`）。
+
+## 9. 测试地图与扩展指南
+
+| 关注点 | 测试所在模块 | 代表测试 |
+|---|---|---|
+| 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
+| 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
+| 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
+| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、6 个内置场景的球数/灯数 |
+| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
+| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
+| 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
+| 真实窗口验收 | `examples/gui_qa.rs` | 8 个状态的注入事件 + 截图（见 README） |
+| 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
+
+### 9.1 添加一个内置场景
+
+1. 把 `.scn` 放进 `scenes/`（格式：`camera`、`size`、若干 `sphere` 行）；
+2. 在 `scene/library.rs` 的 `BUILTIN_SCENES` 加一项（`id`、`title`、`short_title`、`blurb`、
+   `include_str!`）；
+3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
+   可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
+   `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
+4. 界面场景网格按 2 列布局自动排列（当前 6 个刚好 3 行）。
+
+### 9.2 添加一种材质 / 改算法
+
+改一个材质至少需要同步四处：`Material` 枚举与 `.scn` 代码、`render/cpu.rs` 的 `match`、
+`shader.wgsl` 的 `material` 分支、以及一个覆盖它的 CPU/GPU 对拍场景。随机数**调用顺序**
+必须两边一致（见 4.3）；新增消耗随机数的分支记得先写进注释与对拍测试。
+若要加图元（三角形/网格、BVH），需要同时改 `GpuSphere` 存储布局、CPU/GPU 求交、
+`.scn` 格式与解析器——这是一项独立的大改动，不是本教学版当前的范围。
+
+### 9.3 调试建议
+
+- `RUST_LOG=debug` 可以看到 wgpu/eframe 的适配器选择与驱动日志（`env_logger` 已初始化）。
+- 着色器校验失败时，wgpu 会在 `create_shader_module` 处报错并带 WGSL 行列号；改完
+  `shader.wgsl` 先跑 `cargo test gpu_and_cpu_agree -- --nocapture`。
+- 想观察统计数字可跑 `cargo test gpu_benchmark_probe --release -- --ignored --nocapture`。
+- 界面改动后若 QA 脚本点偏了，先看 `target/qa/` 的截图，再更新 `examples/gui_qa.rs` 里的逻辑坐标
+  （脚本假设 1480×920 的逻辑窗口）。
