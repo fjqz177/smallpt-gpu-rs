@@ -10,6 +10,7 @@
 
 pub mod camera;
 pub mod math;
+pub mod render;
 pub mod rng;
 pub mod sampling;
 pub mod scene;

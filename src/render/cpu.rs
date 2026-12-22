@@ -1,0 +1,635 @@
+//! CPU 参考路径追踪器：与 WGSL 内核逐句对应的一份「教科书版」实现。
+//!
+//! 这份实现不追求快，只追求**能对着原版 C++ / OpenCL 代码逐行读懂**。
+//! 它同时承担三件事：
+//!
+//! 1. 教学：所有公式都在这里用 Rust 写清楚，并配上中文注释；
+//! 2. 测试：GPU 版的结果会与它做逐像素/统计对照；
+//! 3. 兜底：当没有可用 GPU 时，可以拿它渲染低分辨率小图。
+//!
+//! # 整体流程（一次 `radiance` 调用 = 一条从相机出发的光路）
+//!
+//! ```text
+//! 相机射线 ──▶ 与所有球求最近交点 ──▶ 命中发光体？──是──▶ 结束（按弹射类型决定是否计入发光）
+//!                                      │否
+//!                                      ▼
+//!                             按材质选择下一步
+//!                     ┌──────────────┼────────────────┐
+//!                 DIFF 漫反射     SPEC 镜面反射      REFR 玻璃
+//!                 直接光采样       方向 = 镜像       菲涅耳概率选择反射/折射
+//!                 + 余弦半球采样
+//!                     └──────────────┴────────────────┘
+//!                                 重复，直到未命中 / 命中发光体 / 超过深度上限
+//! ```
+//!
+//! # 与原版 SmallptGPU 的对应关系
+//!
+//! | 本文件 | 原版 `rendering_kernel.cl` |
+//! |---|---|
+//! | [`intersect_sphere`] | `SphereIntersect` |
+//! | [`intersect_scene`] | `Intersect` |
+//! | [`is_occluded`] | `IntersectP` |
+//! | [`sample_lights`] | `SampleLights` |
+//! | [`radiance`] | `Radiance` |
+//! | [`sample_pixel_radiance`] | `RadianceGPU` 中从生成相机射线到 `Radiance` 的那一段 |
+//! | [`render_reference`] | 外层多帧累积循环（原版由 `RenderConfig::Execute` 驱动） |
+//!
+//! # 刻意保留的原版设计
+//!
+//! - 交点距离下限 [`EPSILON`] = 0.01；
+//! - 一条光路最多处理 7 次表面交互（`depth = 0..=6`），之后直接返回；
+//! - **漫反射不掷俄罗斯轮盘赌**（原版为了 SIMT 效率删掉了它），
+//!   只有折射时的「反射还是透射」用菲涅耳概率做选择；
+//! - 漫反射命中时先做一次**直接光采样**（遍历所有发光球），颜色乘进路径吞吐量之后再加；
+//! - 发光只在「上一次是镜面弹射」时计入：相机直视光源、镜面反射看到光源、折射后看到光源；
+//!   漫反射命中发光体不加，因为它的贡献已由直接光采样覆盖。
+
+use std::f32::consts::PI;
+
+use crate::camera::CameraBasis;
+use crate::math::{Ray, Vec3};
+use crate::rng::{Rng, seed_for_pixel};
+use crate::sampling::{sample_cosine_hemisphere, sample_uniform_sphere};
+use crate::scene::{Material, Scene, Sphere};
+
+/// 光线与表面相交时允许的最近距离，沿用原版的 `EPSILON 0.01`。
+///
+/// 比它更近的交点会被忽略，用来避免「光线刚离开表面就撞到自己」造成的自相交噪点。
+pub const EPSILON: f32 = 0.01;
+
+/// 原版的内层循环条件是 `if (depth > 6) return`：
+/// `depth` 从 0 开始，所以最多处理 `depth = 0..=6` 共 7 次表面命中。
+pub const MAX_DEPTH: u32 = 6;
+
+/// 玻璃的折射率（原版写死 `nt = 1.5`，外部介质 `nc = 1.0`）。
+pub const GLASS_IOR: f32 = 1.5;
+
+/// 「光线打到了哪个球、距离多远」。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    /// 沿射线方向的距离参数 `t`。
+    pub t: f32,
+    /// 被命中球体在 `scene.spheres` 中的下标。
+    pub index: usize,
+}
+
+/// 求一条射线与单个球面的最近正交点（射线方程见函数体注释）。
+///
+/// 推导：设球心 `c`、半径 `r`、`op = c - o`，射线上点为 `o + t·d`（`d` 是单位向量）。
+///
+/// ```text
+/// |o + t·d - c|² = r²
+/// t² - 2·(op·d)·t + (op·op - r²) = 0
+/// t = (op·d) ± sqrt((op·d)² - op·op + r²)
+/// ```
+///
+/// 先试较小的根（从外面进入球体），它不大于 `EPSILON` 时再试较大的根
+/// （可能是相机/光线从球体内部射出）。两个根都不行就返回 `None`。
+/// 这个形式同时覆盖了外→内、内→外、相切与未命中，无需分情况。
+#[inline]
+pub fn intersect_sphere(sphere: &Sphere, ray: &Ray) -> Option<f32> {
+    let op = sphere.center - ray.origin;
+    let b = op.dot(ray.direction);
+    let discriminant = b * b - op.length_sq() + sphere.radius * sphere.radius;
+    if discriminant < 0.0 {
+        return None;
+    }
+    let root = discriminant.sqrt();
+
+    let t_near = b - root;
+    if t_near > EPSILON {
+        return Some(t_near);
+    }
+    let t_far = b + root;
+    if t_far > EPSILON { Some(t_far) } else { None }
+}
+
+/// 在场景所有球体中找最近的命中。
+///
+/// 按原版习惯**从后往前**遍历，只有严格更近（`t < best_t`）才替换；
+/// 因而两个球距离完全相同时会选下标更大的那个。结果与遍历方向无关的直觉场景不受影响。
+pub fn intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
+    let mut best_t = 1.0e20_f32; // 与原版相同的「很远很远」初始值
+    let mut best_index = None;
+
+    for (index, sphere) in scene.spheres.iter().enumerate().rev() {
+        if let Some(t) = intersect_sphere(sphere, ray)
+            && t < best_t
+        {
+            best_t = t;
+            best_index = Some(index);
+        }
+    }
+
+    best_index.map(|index| Hit { t: best_t, index })
+}
+
+/// 阴影射线检测：从 `ray.origin` 沿 `ray.direction` 走 `max_t` 距离之内有没有球？
+///
+/// 只要有任意交点距离 `d < max_t` 就返回 `true`。调用方传入的 `max_t` 通常是
+/// 「到光源的距离减去 `EPSILON`」，避免把光源自己算成遮挡物。
+pub fn is_occluded(scene: &Scene, ray: &Ray, max_t: f32) -> bool {
+    scene
+        .spheres
+        .iter()
+        .any(|sphere| matches!(intersect_sphere(sphere, ray), Some(d) if d < max_t))
+}
+
+/// 直接光采样：在漫反射命中点 `hit_point` 处，对所有发光球体做一次蒙特卡洛估计。
+///
+/// 对每盏球形灯：
+///
+/// 1. 在灯的单位球面上**按面积均匀**取一个点 `unit`，得到灯面点 `c + r·unit`；
+/// 2. 连一条从命中点到灯面点的阴影射线，方向记作 `direction`，长度记作 `distance`；
+/// 3. `wo = -direction·unit` 是灯面法线与出射方向的余弦（背向命中点的半边要跳过）；
+///    `wi = direction·normal` 是命中点法线与入射方向的余弦（背向光源的表面不加）；
+/// 4. 若阴影射线没有被挡住，该灯贡献的辐射亮度为：
+///
+/// ```text
+/// Le · (4π·r²) · wi · wo / distance²
+/// ```
+///
+/// 其中 `4πr²` 是整颗球的表面积：在灯面上均匀选点，相当于对整片发光面积积分。
+/// 这个估计量与漫反射的 BRDF（`albedo/π`）和余弦项组合后，`π` 恰好被约掉，
+/// 所以这里不需要额外乘 `1/π`——和原版的做法一致。
+///
+/// # 随机数顺序
+///
+/// 每一盏发光球**无论之后是否被遮挡**都会先消耗两次随机数（取灯面点）。
+/// WGSL 版本必须按完全相同的顺序调用，否则两条路径的采样序列会对不上。
+pub fn sample_lights(scene: &Scene, hit_point: Vec3, normal: Vec3, rng: &mut Rng) -> Vec3 {
+    let mut result = Vec3::ZERO;
+
+    for light in &scene.spheres {
+        if !light.is_emissive() {
+            continue;
+        }
+
+        let unit = sample_uniform_sphere(rng);
+        let sphere_point = light.center + unit * light.radius;
+
+        let mut direction = sphere_point - hit_point;
+        let distance = direction.length();
+        if distance <= 0.0 {
+            // 退化保护：灯面点恰好落在命中点上。原版会在此产生除零；跳过即可。
+            continue;
+        }
+        direction *= 1.0 / distance;
+
+        let wo = direction.dot(unit);
+        if wo > 0.0 {
+            // 选到了灯背面（从灯内向外的那半面），对这位着色点不可见。
+            continue;
+        }
+        let wo = -wo;
+
+        let wi = direction.dot(normal);
+        if wi <= 0.0 {
+            // 着色点背对它，或者切线入射。
+            continue;
+        }
+
+        let shadow_ray = Ray::new(hit_point, direction);
+        if is_occluded(scene, &shadow_ray, distance - EPSILON) {
+            continue;
+        }
+
+        let scale = 4.0 * PI * light.radius * light.radius * wi * wo / (distance * distance);
+        result += light.emission * scale;
+    }
+
+    result
+}
+
+/// 计算一条光线的辐射亮度估计（不含相机抖动；相机射线由调用方生成）。
+///
+/// 返回值是 RGB 三通道的**线性空间**辐射亮度，还没有做伽马校正或色调映射。
+/// 返回时这条光路可能：没打中任何东西（背景黑）、打中发光体返回、
+/// 或者弹射次数用完返回当前累积值。
+///
+/// 吞吐量 `throughput` 记录的是「光线走到这里为止，一路乘上的材质颜色与概率权重」。
+/// 每命中一个表面就把它乘到 `throughput` 上；最终加到 `total` 里的所有光都要乘它。
+pub fn radiance(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
+    let mut ray = start_ray;
+    let mut total = Vec3::ZERO;
+    let mut throughput = Vec3::ONE;
+
+    // 初始为 true：相机直接看到光源时，要把发光加到画面里。
+    let mut last_bounce_was_specular = true;
+    let mut depth: u32 = 0;
+
+    loop {
+        // 原版：if (depth > 6) return。depth=0 处理相机第一次命中，最多到 depth=6。
+        if depth > MAX_DEPTH {
+            return total;
+        }
+
+        let Some(hit) = intersect_scene(scene, &ray) else {
+            // 没有几何体就返回黑色（原版 simple/caustic 的「天空」就是黑背景）。
+            return total;
+        };
+        let object = &scene.spheres[hit.index];
+
+        let hit_point = ray.at(hit.t);
+        let normal = (hit_point - object.center).normalize();
+
+        // 原版：dp = dot(normal, ray.d)；nl = -sign(dp) * normal。
+        // 我们改用 if 避免 dp == 0 时 sign 返回 0 把法线变成零向量（等价于更稳健的实现）。
+        let cos_in = normal.dot(ray.direction);
+        let nl = if cos_in < 0.0 { normal } else { -normal };
+
+        // ---------- 发光体：只把它「看见」的情况计入画面 ----------
+        if object.is_emissive() {
+            if last_bounce_was_specular {
+                total += throughput * object.emission * cos_in.abs();
+            }
+            return total;
+        }
+
+        match object.material {
+            // ---------- 漫反射 DIFF ----------
+            Material::Diffuse => {
+                last_bounce_was_specular = false;
+
+                // 光线能量乘上表面颜色；之后不管直接光还是间接光都用新的吞吐量。
+                throughput *= object.color;
+
+                // 1) 直接光采样：连向所有发光球，降低「等随机弹射恰好撞到灯」的噪声。
+                let direct = sample_lights(scene, hit_point, nl, rng);
+                total += throughput * direct;
+
+                // 2) 间接光：按余弦权重在法线半球内随机选一个新方向继续前进。
+                let new_direction = sample_cosine_hemisphere(nl, rng);
+                ray = Ray::new(hit_point, new_direction);
+            }
+
+            // ---------- 镜面反射 SPEC ----------
+            Material::Specular => {
+                last_bounce_was_specular = true;
+                throughput *= object.color;
+
+                // 反射公式：d' = d - 2(d·n)n
+                let new_direction = ray.direction - normal * (2.0 * normal.dot(ray.direction));
+                ray = Ray::new(hit_point, new_direction);
+            }
+
+            // ---------- 理想电介质（玻璃）REFR ----------
+            Material::Refractive => {
+                last_bounce_was_specular = true;
+
+                let reflected = ray.direction - normal * (2.0 * normal.dot(ray.direction));
+
+                // into=true 表示射线从空气（折射率 1）进入玻璃（1.5）。
+                let into = normal.dot(nl) > 0.0;
+                let eta = if into { 1.0 / GLASS_IOR } else { GLASS_IOR };
+                let ddn = ray.direction.dot(nl);
+                let cos2t = 1.0 - eta * eta * (1.0 - ddn * ddn);
+
+                if cos2t < 0.0 {
+                    // 全内反射：没有透射解，只能反射。不额外乘概率权重。
+                    throughput *= object.color;
+                    ray = Ray::new(hit_point, reflected);
+                } else {
+                    // 斯涅尔定律求透射方向。推导细节与原版一致。
+                    let kk = (if into { 1.0 } else { -1.0 }) * (ddn * eta + cos2t.sqrt());
+                    let transmitted = (ray.direction * eta - normal * kk).normalize();
+
+                    // 菲涅耳反射率（Schlick 近似的形式，但 cos 用的是折射方向投影）。
+                    let a = GLASS_IOR - 1.0;
+                    let b = GLASS_IOR + 1.0;
+                    let r0 = (a * a) / (b * b);
+                    let c = 1.0 - (if into { -ddn } else { transmitted.dot(normal) });
+                    let fresnel = r0 + (1.0 - r0) * c.powi(5);
+                    let transmittance = 1.0 - fresnel;
+
+                    // 原版用「反射概率 P = 0.25 + 0.5·Re」做俄罗斯轮盘赌，
+                    // 选中的分支除以对应概率，保证期望值不变。
+                    let p_reflect = 0.25 + 0.5 * fresnel;
+                    let reflect_weight = fresnel / p_reflect;
+                    let transmit_weight = transmittance / (1.0 - p_reflect);
+
+                    if rng.next_f32() < p_reflect {
+                        throughput *= object.color * reflect_weight;
+                        ray = Ray::new(hit_point, reflected);
+                    } else {
+                        throughput *= object.color * transmit_weight;
+                        ray = Ray::new(hit_point, transmitted);
+                    }
+                }
+            }
+        }
+
+        depth += 1;
+    }
+}
+
+/// 对一个像素、一个样本做完整估计：先抖动像素生成相机射线，再追踪它。
+///
+/// # 随机数顺序（与 WGSL 对齐的契约）
+///
+/// 1. `pixel_index = y * width + x`；
+/// 2. 用 `seed_for_pixel(seed, pixel_index, sample_index)` 初始化本样本的 `Rng`；
+/// 3. 先取两个 `next_signed()` 作为像素内抖动 `(jitter_x, jitter_y)`；
+/// 4. 之后的随机数全部交给 [`radiance`] 的弹射/采样流程。
+///
+/// 这个顺序是 CPU 与 GPU 能逐样本对照的基础，改任何一步都要同步改 `shader.wgsl`。
+pub fn sample_pixel_radiance(
+    scene: &Scene,
+    basis: &CameraBasis,
+    seed: u32,
+    sample_index: u32,
+    x: u32,
+    y: u32,
+) -> Vec3 {
+    debug_assert!(x < basis.width && y < basis.height);
+    let pixel_index = y * basis.width + x;
+    let mut rng = Rng::new(seed_for_pixel(seed, pixel_index, sample_index));
+    let ray = basis.ray(x, y, rng.next_signed(), rng.next_signed());
+    radiance(scene, ray, &mut rng)
+}
+
+/// 用 CPU 参考实现完整渲染一张图，返回**逐像素的平均线性辐射亮度**（行优先、左上角原点）。
+///
+/// 这是「把每个样本估计加起来再除以样本数」的最朴素累积方式；
+/// GPU 版的累积缓冲会保存总和与样本计数，显示时再相除，数学上完全等价。
+///
+/// 这个函数是单线程的，只适合小图 / 教学 / 测试；交互式渲染由 GPU 负责。
+pub fn render_reference(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    samples: u32,
+    seed: u32,
+) -> Vec<Vec3> {
+    assert!(width > 0 && height > 0, "渲染分辨率必须大于 0");
+    assert!(samples > 0, "至少需要 1 个样本");
+
+    let basis = scene.camera.basis(width, height);
+    let pixel_count = (width as usize) * (height as usize);
+    let mut accumulation = vec![Vec3::ZERO; pixel_count];
+
+    // 先样本、后像素的循环顺序与 GPU「每次 dispatch 处理一个样本索引」一致。
+    for sample_index in 0..samples {
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) as usize;
+                accumulation[index] +=
+                    sample_pixel_radiance(scene, &basis, seed, sample_index, x, y);
+            }
+        }
+    }
+
+    let inv_samples = 1.0 / samples as f32;
+    for color in &mut accumulation {
+        *color *= inv_samples;
+    }
+    accumulation
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+    use crate::scene::Sphere;
+    use crate::scene::library::default_scene;
+
+    fn assert_near(actual: f32, expected: f32, tolerance: f32) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "实际 {actual}，期望 {expected}（容差 {tolerance}）"
+        );
+    }
+
+    fn unit_sphere(center: Vec3) -> Sphere {
+        Sphere::new(center, 1.0, Vec3::ONE, Material::Diffuse)
+    }
+
+    #[test]
+    fn sphere_intersection_returns_the_near_positive_root() {
+        let sphere = unit_sphere(Vec3::ZERO);
+
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_sphere(&sphere, &ray), Some(4.0));
+
+        // 斜着擦到球面：交点距离 = 5 - sqrt(1 - 0.5²)。
+        let ray = Ray::new(Vec3::new(0.5, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        let t = intersect_sphere(&sphere, &ray).unwrap();
+        assert_near(t, 5.0 - 0.75_f32.sqrt(), 1.0e-4);
+
+        // 射线在球内：近根为负，应取远根（从内部射出的那一个）。
+        let ray = Ray::new(Vec3::ZERO, Vec3::X);
+        assert_eq!(intersect_sphere(&sphere, &ray), Some(1.0));
+    }
+
+    #[test]
+    fn sphere_intersection_rejects_misses_and_rays_pointing_away() {
+        let sphere = unit_sphere(Vec3::ZERO);
+
+        let miss = Ray::new(Vec3::new(2.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_sphere(&sphere, &miss), None);
+
+        let away = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::Z);
+        assert_eq!(intersect_sphere(&sphere, &away), None);
+
+        // 起点非常靠近表面但还没有超过 EPSILON 时，近根应被忽略；
+        // 若远根也无效（从球外背向），返回 None。
+        let barely_outside = Ray::new(Vec3::new(0.0, 0.0, 1.005), Vec3::Z);
+        assert_eq!(intersect_sphere(&sphere, &barely_outside), None);
+    }
+
+    #[test]
+    fn scene_intersection_picks_the_closest_sphere() {
+        let scene = Scene::new(
+            default_scene().load().camera,
+            vec![
+                unit_sphere(Vec3::ZERO),
+                unit_sphere(Vec3::new(0.0, 0.0, 2.0)),
+            ],
+        );
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        let hit = intersect_scene(&scene, &ray).unwrap();
+        assert_eq!(hit.index, 1, "应先撞到更靠近相机的 z=2 球");
+        assert_eq!(hit.t, 2.0);
+    }
+
+    #[test]
+    fn equal_distance_ties_follow_original_reverse_iteration() {
+        // 两个完全重叠的球：原版从后往前遍历并用严格小于，所以选下标更大的那个。
+        let scene = Scene::new(
+            default_scene().load().camera,
+            vec![unit_sphere(Vec3::ZERO), unit_sphere(Vec3::ZERO)],
+        );
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_scene(&scene, &ray).unwrap().index, 1);
+    }
+
+    #[test]
+    fn occlusion_respects_the_max_distance() {
+        let scene = Scene::new(
+            default_scene().load().camera,
+            vec![unit_sphere(Vec3::new(5.0, 0.0, 0.0))],
+        );
+        let ray = Ray::new(Vec3::ZERO, Vec3::X);
+        assert!(is_occluded(&scene, &ray, 5.0));
+        assert!(
+            !is_occluded(&scene, &ray, 3.5),
+            "交点在 t=4，max_t=3.5 时不应判遮挡"
+        );
+        assert!(!is_occluded(&scene, &ray, 4.0), "条件是严格小于 max_t");
+    }
+
+    #[test]
+    fn empty_scene_returns_black() {
+        let scene = Scene::new(default_scene().load().camera, Vec::new());
+        let mut rng = Rng::new(1);
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(radiance(&scene, ray, &mut rng), Vec3::ZERO);
+    }
+
+    #[test]
+    fn camera_ray_hitting_an_emissive_sphere_returns_weighted_emission() {
+        let light = Sphere {
+            center: Vec3::ZERO,
+            radius: 1.0,
+            emission: Vec3::new(2.0, 4.0, 6.0),
+            color: Vec3::ZERO,
+            material: Material::Diffuse,
+        };
+        let scene = Scene::new(default_scene().load().camera, vec![light]);
+        let mut rng = Rng::new(1);
+
+        // 正对球心：命中点法线正对射线，|cos| = 1。
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(radiance(&scene, ray, &mut rng), Vec3::new(2.0, 4.0, 6.0));
+
+        // 偏离中心、垂直入射：命中点 z = 0.8，|cos| = 0.8，因此按 0.8 加权。
+        let ray = Ray::new(Vec3::new(0.6, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        let color = radiance(&scene, ray, &mut rng);
+        assert_near(color.x, 2.0 * 0.8, 1.0e-4);
+        assert_near(color.y, 4.0 * 0.8, 1.0e-4);
+        assert_near(color.z, 6.0 * 0.8, 1.0e-4);
+    }
+
+    #[test]
+    fn direct_light_sampling_contributes_for_a_visible_sphere_light() {
+        // 彩色漫反射球在原点，上方悬着一颗白色发光球；从正上方看漫反射球顶点。
+        let diffuse = unit_sphere(Vec3::ZERO);
+        let light = Sphere {
+            center: Vec3::new(0.0, 4.0, 0.0),
+            radius: 0.5,
+            emission: Vec3::splat(10.0),
+            color: Vec3::ZERO,
+            material: Material::Diffuse,
+        };
+        let scene = Scene::new(default_scene().load().camera, vec![diffuse, light]);
+
+        let hit_point = Vec3::Y;
+        let mut rng = Rng::new(99);
+        let samples = 256;
+        let mut sum = 0.0;
+        for _ in 0..samples {
+            let radiance = sample_lights(&scene, hit_point, Vec3::Y, &mut rng);
+            assert!(radiance.is_finite());
+            assert!(radiance.x >= 0.0 && radiance.y >= 0.0 && radiance.z >= 0.0);
+            sum += radiance.x;
+        }
+        let mean = sum / samples as f32;
+        assert!(mean > 0.05, "面向灯光的漫反射点应收到正光照，实际 {mean}");
+        assert!(mean < 200.0, "估计值不应离谱：{mean}");
+    }
+
+    #[test]
+    fn direct_light_sampling_is_zero_when_light_is_blocked() {
+        let diffuse = unit_sphere(Vec3::ZERO);
+        let blocker = Sphere::new(Vec3::new(0.0, 2.5, 0.0), 1.0, Vec3::ZERO, Material::Diffuse);
+        let light = Sphere {
+            center: Vec3::new(0.0, 4.0, 0.0),
+            radius: 0.5,
+            emission: Vec3::splat(10.0),
+            color: Vec3::ZERO,
+            material: Material::Diffuse,
+        };
+        let scene = Scene::new(default_scene().load().camera, vec![diffuse, blocker, light]);
+        let mut rng = Rng::new(7);
+        for _ in 0..64 {
+            assert_eq!(
+                sample_lights(&scene, Vec3::Y, Vec3::Y, &mut rng),
+                Vec3::ZERO
+            );
+        }
+    }
+
+    #[test]
+    fn reference_render_of_cornell_is_finite_nonnegative_and_lit() {
+        let scene = default_scene().load();
+        let width = 32;
+        let height = 24;
+        let image = render_reference(&scene, width, height, 2, 42);
+        assert_eq!(image.len(), (width * height) as usize);
+
+        let mut sum = 0.0_f64;
+        let mut bright = 0;
+        for color in &image {
+            assert!(color.is_finite(), "出现非有限颜色: {color:?}");
+            assert!(
+                color.x >= 0.0 && color.y >= 0.0 && color.z >= 0.0,
+                "颜色为负: {color:?}"
+            );
+            sum += f64::from(color.max_component());
+            if color.max_component() > 0.5 {
+                bright += 1;
+            }
+        }
+        let mean = sum / image.len() as f64;
+        assert!(mean > 0.01, "康奈尔盒不应是一张近乎全黑的图，均值 {mean}");
+        assert!(mean < 5.0, "均值高得离谱，可能能量没有正确归一化: {mean}");
+        assert!(bright > 0, "至少应该有一些亮像素（例如灯具）");
+    }
+
+    #[test]
+    fn reference_render_is_deterministic_for_a_fixed_seed() {
+        let scene = default_scene().load();
+        let a = render_reference(&scene, 16, 12, 1, 7);
+        let b = render_reference(&scene, 16, 12, 1, 7);
+        assert_eq!(a, b, "同种子同输入必须得到逐字节相同的结果");
+        let c = render_reference(&scene, 16, 12, 1, 8);
+        assert_ne!(a, c, "换种子应得到不同的噪声样本");
+    }
+
+    #[test]
+    fn render_reference_equals_manual_average_of_samples() {
+        let scene = default_scene().load();
+        let width = 8;
+        let height = 6;
+        let samples = 2;
+        let mean = render_reference(&scene, width, height, samples, 5);
+        let basis = scene.camera.basis(width, height);
+
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = Vec3::ZERO;
+                for sample_index in 0..samples {
+                    sum += sample_pixel_radiance(&scene, &basis, 5, sample_index, x, y);
+                }
+                let expected = sum / samples as f32;
+                assert_eq!(mean[(y * width + x) as usize], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn glass_and_complex_scenes_render_finite_values() {
+        for id in ["caustic", "caustic3", "complex"] {
+            let scene = crate::scene::library::find_builtin(id).unwrap().load();
+            let image = render_reference(&scene, 12, 9, 1, 2026);
+            assert!(
+                image.iter().all(|c| c.is_finite()),
+                "场景 {id} 出现了 NaN 或无穷大"
+            );
+            assert!(
+                image.iter().any(|c| c.max_component() > 0.0),
+                "场景 {id} 全黑"
+            );
+        }
+    }
+}
