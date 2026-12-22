@@ -510,11 +510,7 @@ impl SmallptApp {
     fn write_png(&self, path: &Path) -> std::result::Result<(), String> {
         let (width, height) = self.gpu.size();
         let rgba = self.gpu.read_display_rgba8();
-        let image = image::RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| "GPU 读回的像素字节数与分辨率不匹配".to_owned())?;
-        image
-            .save_with_format(path, image::ImageFormat::Png)
-            .map_err(|error| format!("写入 PNG 失败：{error}"))
+        crate::export::save_rgba_png(path, width, height, rgba)
     }
 
     /// 撤销一步。

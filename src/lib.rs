@@ -10,6 +10,7 @@
 
 pub mod app;
 pub mod camera;
+pub mod export;
 pub mod history;
 pub mod math;
 pub mod render;

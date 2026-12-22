@@ -1146,4 +1146,100 @@ mod tests {
         assert_eq!(pixels.len(), 48);
         assert!(pixels.iter().any(|c| c.max_component() > 0.0));
     }
+
+    #[test]
+    fn gpu_renders_all_six_builtin_scenes_without_errors() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 全场景测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        for entry in &crate::scene::BUILTIN_SCENES {
+            let scene = entry.load();
+            // 复杂场景有 783 个球，用更小的分辨率做一次冒烟渲染即可。
+            let (width, height) = if entry.id == "complex" {
+                (24, 18)
+            } else {
+                (32, 24)
+            };
+            let mut renderer = GpuRenderer::new(
+                test_gpu.device.clone(),
+                test_gpu.queue.clone(),
+                width,
+                height,
+            );
+            renderer.set_seed(11);
+            renderer.set_scene(&scene, width, height);
+            let started = Instant::now();
+            renderer.render_samples(1);
+            let elapsed = started.elapsed();
+
+            let accumulation = renderer.read_accumulation();
+            assert_eq!(accumulation.len(), (width * height) as usize);
+            assert!(
+                accumulation.iter().all(|pixel| {
+                    pixel[0].is_finite()
+                        && pixel[1].is_finite()
+                        && pixel[2].is_finite()
+                        && pixel[0] >= 0.0
+                        && pixel[1] >= 0.0
+                        && pixel[2] >= 0.0
+                        && pixel[3] == 1.0
+                }),
+                "场景 {} 产生了非法累积值",
+                entry.id
+            );
+            assert!(
+                accumulation
+                    .iter()
+                    .any(|pixel| pixel[0] + pixel[1] + pixel[2] > 0.0),
+                "场景 {} 渲染结果全黑",
+                entry.id
+            );
+            eprintln!(
+                "[gpu smoke] {} {width}×{height} 1 spp：{elapsed:.2?}",
+                entry.id
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "手动性能探针：cargo test --release gpu_benchmark_probe -- --ignored --nocapture"]
+    fn gpu_benchmark_probe() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 性能探针：没有可用的 wgpu 适配器");
+            return;
+        };
+        eprintln!(
+            "[bench] 适配器：{} / {:?}",
+            test_gpu.info.name, test_gpu.info.backend
+        );
+        let cases = [
+            ("cornell", 960_u32, 720_u32, 16_u32),
+            ("cornell", 1024, 768, 16),
+            ("simple", 960, 720, 32),
+            ("complex", 640, 480, 1),
+            ("complex", 960, 720, 1),
+        ];
+        for (id, width, height, samples) in cases {
+            let entry = crate::scene::library::find_builtin(id).expect("内置场景 id 应存在");
+            let scene = entry.load();
+            let mut renderer = GpuRenderer::new(
+                test_gpu.device.clone(),
+                test_gpu.queue.clone(),
+                width,
+                height,
+            );
+            renderer.set_seed(2026);
+            renderer.set_scene(&scene, width, height);
+            renderer.render_samples(1); // 预热驱动与管线
+            renderer.set_scene(&scene, width, height); // 清空，重新计时
+            let started = Instant::now();
+            renderer.render_samples(samples);
+            let elapsed = started.elapsed();
+            let throughput = f64::from(width * height * samples) / elapsed.as_secs_f64() / 1.0e6;
+            eprintln!(
+                "[bench] {id} {width}×{height} × {samples} spp：{elapsed:.2?} → {throughput:.1} M 样本/秒"
+            );
+        }
+    }
 }
