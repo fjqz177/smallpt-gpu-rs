@@ -13,6 +13,7 @@ categories = ["graphics", "rendering"]
 publish = false
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
 
 [profile.dev]
 # 路径追踪在完全未优化的 debug 构建里会慢到无法交互。
