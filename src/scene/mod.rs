@@ -1,0 +1,194 @@
+//! 场景数据模型：一台相机 + 一组球体。
+//!
+//! 原版 SmallptGPU 的世界里只有一种几何体——**球**。房间的墙、地板、天花板其实是
+//! 半径一万的巨型球面：对相机来说，它们和平面几乎没区别。这种「万物皆球」的设定
+//! 让求交代码短到可以放进教学演示里，同时仍能渲染出经典 picture。
+//!
+//! 本模块只描述「场景是什么」；解析文本在 [`parser`]，内置场景表在
+//! [`library`]，求交和着色属于 `render` 与 CPU 参考实现。
+
+pub mod library;
+pub mod parser;
+
+use crate::camera::Camera;
+use crate::math::Vec3;
+
+pub use library::{BUILTIN_SCENES, BuiltinScene, default_scene};
+pub use parser::{SceneLoadError, SceneParseError, load_scene, parse_scene};
+
+/// 球体的三种材质，对应原版枚举 `DIFF / SPEC / REFR` 以及 `.scn` 文件里的数字。
+///
+/// 材质只决定「光线碰到表面后往哪走」；发光是每个球体独立的属性
+/// （`Sphere::emission`），并不单独占用一种材质类型。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Material {
+    /// 理想漫反射（`DIFF`，编号 0）：光线在法线所在一侧按余弦分布随机散射。
+    #[default]
+    Diffuse = 0,
+    /// 理想镜面（`SPEC`，编号 1）：按镜面反射方向继续前进。
+    Specular = 1,
+    /// 理想电介质（`REFR`，编号 2）：玻璃，按菲涅耳概率选择反射或折射。
+    Refractive = 2,
+}
+
+impl Material {
+    /// 按界面顺序排列的三种材质，方便做下拉框。
+    pub const ALL: [Material; 3] = [Material::Diffuse, Material::Specular, Material::Refractive];
+
+    /// `.scn` 与 GPU 缓冲里使用的编号：0 = 漫反射，1 = 镜面，2 = 折射。
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// 从 `.scn` / GPU 的编号还原材质。
+    #[inline]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Material::Diffuse),
+            1 => Some(Material::Specular),
+            2 => Some(Material::Refractive),
+            _ => None,
+        }
+    }
+
+    /// 给界面显示的中文名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Material::Diffuse => "漫反射",
+            Material::Specular => "镜面",
+            Material::Refractive => "折射",
+        }
+    }
+
+    /// 一句面向学习者的材质说明。
+    pub const fn description(self) -> &'static str {
+        match self {
+            Material::Diffuse => "粗糙表面：按余弦加权在半球内随机散射，颜色乘进光线能量",
+            Material::Specular => "完美镜子：沿镜面反射方向继续前进，颜色乘进光线能量",
+            Material::Refractive => "玻璃：按菲涅耳反射率概率选择反射或折射，折射率 1.5",
+        }
+    }
+}
+
+/// 一个球体：几何、发光、颜色、材质。
+///
+/// - `radius`：半径（必须大于 0）；
+/// - `center`：球心；
+/// - `emission`：自发光颜色。**只要有一个分量大于 0 就被视作光源**：
+///   它既会出现在画面里，也会被漫反射表面的直接光采样命中；
+/// - `color`：反照率 / 镜面与玻璃的染色（逐分量乘到光线上）；
+/// - `material`：表面如何散射光线。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sphere {
+    pub center: Vec3,
+    pub radius: f32,
+    pub emission: Vec3,
+    pub color: Vec3,
+    pub material: Material,
+}
+
+impl Sphere {
+    /// 创建一个不发光的球。
+    pub fn new(center: Vec3, radius: f32, color: Vec3, material: Material) -> Self {
+        Self {
+            center,
+            radius,
+            emission: Vec3::ZERO,
+            color,
+            material,
+        }
+    }
+
+    /// 这个球是否发光。
+    ///
+    /// # 修过的历史坑
+    ///
+    /// 原版内核的 `viszero(v)` 把 `v.x == 0` 写了两遍（应该是检查 x、y、z 三个分量）。
+    /// 结果只有 z 分量不为零的发光球会被误判为「不发光」。这里按「任一分量 > 0」
+    /// 判断，并为这个修正写了测试。
+    #[inline]
+    pub fn is_emissive(&self) -> bool {
+        self.emission.x > 0.0 || self.emission.y > 0.0 || self.emission.z > 0.0
+    }
+}
+
+/// 场景 = 相机 + 球体列表。
+///
+/// 场景文件 `*.scn` 里的 `camera` 与 `sphere` 信息都会装进这里。
+/// 界面上的「场景编辑」改的就是这份数据（在提交前会先克隆一份用于撤销）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    pub camera: Camera,
+    pub spheres: Vec<Sphere>,
+}
+
+impl Scene {
+    /// 用相机和球体列表组装一个场景。
+    pub fn new(camera: Camera, spheres: Vec<Sphere>) -> Self {
+        Self { camera, spheres }
+    }
+
+    /// 球体数量。
+    #[inline]
+    pub fn sphere_count(&self) -> usize {
+        self.spheres.len()
+    }
+
+    /// 发光球体的数量。
+    pub fn emissive_count(&self) -> usize {
+        self.spheres
+            .iter()
+            .filter(|sphere| sphere.is_emissive())
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_codes_round_trip() {
+        for material in Material::ALL {
+            assert_eq!(Material::from_code(material.code()), Some(material));
+        }
+        assert_eq!(Material::from_code(3), None);
+        assert_eq!(Material::Diffuse.code(), 0);
+        assert_eq!(Material::Specular.code(), 1);
+        assert_eq!(Material::Refractive.code(), 2);
+    }
+
+    #[test]
+    fn emissive_check_uses_all_three_channels() {
+        // 原版 viszero 的 bug 场景：只有 z 分量发光。
+        let mut sphere = Sphere::new(Vec3::ZERO, 1.0, Vec3::ZERO, Material::Diffuse);
+        assert!(!sphere.is_emissive());
+
+        sphere.emission = Vec3::new(0.0, 0.0, 2.0);
+        assert!(sphere.is_emissive(), "只有 z 分量发光也必须算光源");
+
+        sphere.emission = Vec3::new(0.0, 1.0, 0.0);
+        assert!(sphere.is_emissive());
+
+        sphere.emission = Vec3::ZERO;
+        assert!(!sphere.is_emissive());
+    }
+
+    #[test]
+    fn scene_reports_basic_counts() {
+        let scene = Scene::new(
+            Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO),
+            vec![
+                Sphere::new(Vec3::ZERO, 1.0, Vec3::ONE, Material::Diffuse),
+                Sphere {
+                    emission: Vec3::new(1.0, 1.0, 1.0),
+                    ..Sphere::new(Vec3::Y, 2.0, Vec3::ZERO, Material::Diffuse)
+                },
+            ],
+        );
+        assert_eq!(scene.sphere_count(), 2);
+        assert_eq!(scene.emissive_count(), 1);
+    }
+}
