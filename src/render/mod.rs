@@ -9,3 +9,5 @@
 //! [`crate::rng`]（随机数）的约定；只有「在哪里执行」不同。
 
 pub mod cpu;
+pub mod gpu;
+pub mod tonemap;

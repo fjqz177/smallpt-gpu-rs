@@ -1,0 +1,423 @@
+// SmallptGPU-RS 的 WGSL 计算着色器。
+//
+// 这份文件与 src/render/cpu.rs 是同一套算法的两种写法：
+//   - `accumulate` 入口：每个像素的每个线程，循环执行若干次完整的路径追踪采样，
+//     把估计值累加进 accumulation 缓冲（xyz = 总辐射亮度，w = 已采样次数）。
+//   - `present` 入口：把累积结果除以样本数、进行曝光/色调映射/伽马编码，
+//     写进显示纹理（RGBA8 / 非 sRGB，写入的已经是编码后的颜色）。
+//
+// 主机端在 src/render/gpu.rs。两边的结构体布局、随机数调用顺序都必须严格一致，
+// 否则 tests/gpu_parity.rs 里的 CPU/GPU 对照就会失败。
+
+// ============================================================================
+// 常量与数据布局
+// ============================================================================
+
+const PI: f32 = 3.14159265358979323846;
+const EPSILON: f32 = 0.01; // 与原版相同的最近交点下限
+const MAX_DEPTH: u32 = 6u; // depth = 0..=6，共 7 次表面命中
+const GLASS_IOR: f32 = 1.5;
+
+// 与 Rust 里的 GpuSphere 一一对应，共 48 字节。
+// 注意 vec3<f32> 在 uniform/storage 里的对齐是 16 字节，所以每个 vec3 后面的
+// 标量刚好填满对齐空位，结构体没有隐藏的额外填充。
+struct GpuSphere {
+    center: vec3<f32>, // offset 0
+    radius: f32,       // offset 12
+    emission: vec3<f32>, // offset 16
+    material: u32,     // offset 28：0 DIFF，1 SPEC，2 REFR
+    color: vec3<f32>,  // offset 32
+    _pad: f32,         // offset 44
+};
+
+// 与 Rust 的 GpuCamera 对应，4 个 vec4 = 64 字节。
+// right / up 已经由 CPU 按「原版成像平面公式」缩放好：
+//   right 的长度 = fov_radians * width / height
+//   up 的长度    = fov_radians
+struct GpuCamera {
+    origin: vec4<f32>,  // xyz = 相机位置
+    forward: vec4<f32>, // xyz = 单位前向
+    right: vec4<f32>,   // xyz = 已缩放右向量
+    up: vec4<f32>,      // xyz = 已缩放上向量
+};
+
+// 与 Rust 的 GpuGlobals 对应，共 48 字节。
+struct Globals {
+    size: vec2<u32>,       // offset 0：width, height
+    sphere_count: u32,     // offset 8
+    sample_index: u32,     // offset 12：本次批处理的第一个样本编号（从 0 开始）
+    seed: u32,             // offset 16
+    samples_to_add: u32,   // offset 20：本次每个像素新增的样本数；present 时不使用
+    tone_map: u32,         // offset 24：0 Clamp / 1 Reinhard / 2 ACES
+    exposure_ev: f32,      // offset 28：曝光，单位 EV
+    gamma: f32,            // offset 32：伽马值
+    _pad0: u32,            // offset 36
+    _pad1: u32,            // offset 40
+    _pad2: u32,            // offset 44
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<uniform> camera: GpuCamera;
+@group(0) @binding(2) var<storage, read> spheres: array<GpuSphere>;
+@group(0) @binding(3) var<storage, read_write> accumulation: array<vec4<f32>>;
+@group(0) @binding(4) var display_texture: texture_storage_2d<rgba8unorm, write>;
+
+struct Ray {
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+};
+
+// ============================================================================
+// 随机数：与 src/rng.rs 逐字对应
+// ============================================================================
+
+struct Rng {
+    state: u32,
+};
+
+fn pcg_hash(input: u32) -> u32 {
+    let state = input * 747796405u + 2891336453u;
+    let word = (((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u);
+    return (word >> 22u) ^ word;
+}
+
+fn seed_for_pixel(seed: u32, pixel_index: u32, sample_index: u32) -> u32 {
+    let pixel_mix = pcg_hash(pixel_index ^ 0x9E3779B9u);
+    let sample_mix = pcg_hash(sample_index + 0x85EBCA6Bu);
+    return pcg_hash(seed ^ pixel_mix ^ sample_mix);
+}
+
+fn rng_next_u32(rng: ptr<function, Rng>) -> u32 {
+    let state = (*rng).state * 747796405u + 2891336453u;
+    (*rng).state = state;
+    let word = (((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u);
+    return (word >> 22u) ^ word;
+}
+
+fn rng_next_f32(rng: ptr<function, Rng>) -> f32 {
+    // 取高 24 位，乘 2^-24：结果严格小于 1。
+    return f32(rng_next_u32(rng) >> 8u) * (1.0 / 16777216.0);
+}
+
+fn rng_next_signed(rng: ptr<function, Rng>) -> f32 {
+    return rng_next_f32(rng) - 0.5;
+}
+
+// ============================================================================
+// 采样：与 src/sampling.rs 逐字对应
+// ============================================================================
+
+fn sample_uniform_sphere(rng: ptr<function, Rng>) -> vec3<f32> {
+    let u1 = rng_next_f32(rng);
+    let u2 = rng_next_f32(rng);
+    let z = 1.0 - 2.0 * u1;
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    let phi = 2.0 * PI * u2;
+    return vec3<f32>(r * cos(phi), r * sin(phi), z);
+}
+
+fn sample_cosine_hemisphere(normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<f32> {
+    let r1 = 2.0 * PI * rng_next_f32(rng);
+    let r2 = rng_next_f32(rng);
+    let r2s = sqrt(r2);
+
+    let w = normal;
+    // select(false, true, cond)：和 Rust 里的 if 条件一致，w.x 不够小时选 X 轴。
+    let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(w.x) > 0.1);
+    let u = normalize(cross(a, w));
+    let v = cross(w, u);
+
+    return normalize(
+        u * (cos(r1) * r2s) + v * (sin(r1) * r2s) + w * sqrt(max(0.0, 1.0 - r2))
+    );
+}
+
+// ============================================================================
+// 求交：与 src/render/cpu.rs 的 intersect_* 对应
+// ============================================================================
+
+// 返回最近正根；没打中返回 0.0（与原版 SphereIntersect 的约定一致）。
+fn intersect_sphere(sphere: GpuSphere, origin: vec3<f32>, direction: vec3<f32>) -> f32 {
+    let op = sphere.center - origin;
+    let b = dot(op, direction);
+    let discriminant = b * b - dot(op, op) + sphere.radius * sphere.radius;
+    if (discriminant < 0.0) {
+        return 0.0;
+    }
+    let root = sqrt(discriminant);
+    var t = b - root;
+    if (t > EPSILON) {
+        return t;
+    }
+    t = b + root;
+    if (t > EPSILON) {
+        return t;
+    }
+    return 0.0;
+}
+
+// 从后往前遍历（原版习惯），用严格小于决定更近的球。返回命中下标，-1 表示没打中。
+fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function, f32>) -> i32 {
+    var best = 1.0e20;
+    var id: i32 = -1;
+    var i: u32 = globals.sphere_count;
+    loop {
+        if (i == 0u) {
+            break;
+        }
+        i = i - 1u;
+        let t = intersect_sphere(spheres[i], origin, direction);
+        if (t != 0.0 && t < best) {
+            best = t;
+            id = i32(i);
+        }
+    }
+    *best_t = best;
+    return id;
+}
+
+// 阴影射线：在 (0, max_t) 内有没有随便哪个球挡住？
+fn is_occluded(origin: vec3<f32>, direction: vec3<f32>, max_t: f32) -> bool {
+    var i: u32 = globals.sphere_count;
+    loop {
+        if (i == 0u) {
+            break;
+        }
+        i = i - 1u;
+        let d = intersect_sphere(spheres[i], origin, direction);
+        if (d != 0.0 && d < max_t) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_emissive(sphere: GpuSphere) -> bool {
+    return sphere.emission.x > 0.0 || sphere.emission.y > 0.0 || sphere.emission.z > 0.0;
+}
+
+// 直接光采样：在每颗发光球面上均匀选点，检查可见性并累加贡献。
+fn sample_lights(hit_point: vec3<f32>, normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<f32> {
+    var result = vec3<f32>(0.0);
+
+    for (var i: u32 = 0u; i < globals.sphere_count; i = i + 1u) {
+        let light = spheres[i];
+        if (!is_emissive(light)) {
+            continue;
+        }
+
+        // 与 CPU 相同的随机数顺序：每颗灯先消耗两次取灯面点，再判断可见性。
+        let unit = sample_uniform_sphere(rng);
+        let sphere_point = light.center + unit * light.radius;
+        let to_light = sphere_point - hit_point;
+        let distance = length(to_light);
+        if (distance <= 0.0) {
+            continue;
+        }
+        let direction = to_light * (1.0 / distance);
+
+        var wo = dot(direction, unit);
+        if (wo > 0.0) {
+            continue;
+        }
+        wo = -wo;
+
+        let wi = dot(direction, normal);
+        if (wi <= 0.0) {
+            continue;
+        }
+        if (is_occluded(hit_point, direction, distance - EPSILON)) {
+            continue;
+        }
+
+        let scale = 4.0 * PI * light.radius * light.radius * wi * wo / (distance * distance);
+        result = result + light.emission * scale;
+    }
+
+    return result;
+}
+
+// ============================================================================
+// 路径追踪主体：与 cpu.rs 的 radiance 对应
+// ============================================================================
+
+fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<function, Rng>) -> vec3<f32> {
+    var ray_origin = start_origin;
+    var ray_direction = start_direction;
+    var total = vec3<f32>(0.0);
+    var throughput = vec3<f32>(1.0);
+    var last_bounce_was_specular = true;
+    var depth: u32 = 0u;
+
+    loop {
+        if (depth > MAX_DEPTH) {
+            return total;
+        }
+
+        var t = 0.0;
+        let id = intersect_scene(ray_origin, ray_direction, &t);
+        if (id < 0) {
+            return total;
+        }
+
+        let object = spheres[u32(id)];
+        let hit_point = ray_origin + ray_direction * t;
+        let normal = normalize(hit_point - object.center);
+        let cos_in = dot(normal, ray_direction);
+        var nl = normal;
+        if (cos_in >= 0.0) {
+            nl = -normal;
+        }
+
+        if (is_emissive(object)) {
+            if (last_bounce_was_specular) {
+                total = total + throughput * object.emission * abs(cos_in);
+            }
+            return total;
+        }
+
+        if (object.material == 0u) {
+            // ---------- 漫反射 DIFF ----------
+            last_bounce_was_specular = false;
+            throughput = throughput * object.color;
+
+            let direct = sample_lights(hit_point, nl, rng);
+            total = total + throughput * direct;
+
+            let new_direction = sample_cosine_hemisphere(nl, rng);
+            ray_origin = hit_point;
+            ray_direction = new_direction;
+        } else if (object.material == 1u) {
+            // ---------- 镜面反射 SPEC ----------
+            last_bounce_was_specular = true;
+            throughput = throughput * object.color;
+            let reflected = ray_direction - normal * (2.0 * dot(normal, ray_direction));
+            ray_origin = hit_point;
+            ray_direction = reflected;
+        } else {
+            // ---------- 玻璃 REFR ----------
+            last_bounce_was_specular = true;
+            let reflected = ray_direction - normal * (2.0 * dot(normal, ray_direction));
+            let into = dot(normal, nl) > 0.0;
+            let eta = select(GLASS_IOR, 1.0 / GLASS_IOR, into);
+            let ddn = dot(ray_direction, nl);
+            let cos2t = 1.0 - eta * eta * (1.0 - ddn * ddn);
+
+            if (cos2t < 0.0) {
+                // 全内反射。
+                throughput = throughput * object.color;
+                ray_origin = hit_point;
+                ray_direction = reflected;
+            } else {
+                let kk = select(-1.0, 1.0, into) * (ddn * eta + sqrt(cos2t));
+                let transmitted = normalize(ray_direction * eta - normal * kk);
+
+                let ratio = (GLASS_IOR - 1.0) / (GLASS_IOR + 1.0);
+                let r0 = ratio * ratio;
+                let c = 1.0 - select(dot(transmitted, normal), -ddn, into);
+                let c2 = c * c;
+                let c4 = c2 * c2;
+                let fresnel = r0 + (1.0 - r0) * (c4 * c);
+
+                let p_reflect = 0.25 + 0.5 * fresnel;
+                let reflect_weight = fresnel / p_reflect;
+                let transmit_weight = (1.0 - fresnel) / (1.0 - p_reflect);
+
+                if (rng_next_f32(rng) < p_reflect) {
+                    throughput = throughput * object.color * reflect_weight;
+                    ray_origin = hit_point;
+                    ray_direction = reflected;
+                } else {
+                    throughput = throughput * object.color * transmit_weight;
+                    ray_origin = hit_point;
+                    ray_direction = transmitted;
+                }
+            }
+        }
+
+        depth = depth + 1u;
+    }
+    // 循环只会在内部 return；这里补一个返回值让 WGSL 类型检查器满意。
+    return total;
+}
+
+// 相机射线：与 camera.rs 的 CameraBasis::ray 完全对应（左上角为像素原点）。
+fn camera_ray(x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
+    let inv_width = 1.0 / f32(globals.size.x);
+    let inv_height = 1.0 / f32(globals.size.y);
+    let kcx = (f32(x) + 0.5 + jitter_x) * inv_width - 0.5;
+    let kcy = 0.5 - (f32(y) + 0.5 + jitter_y) * inv_height;
+
+    let direction = camera.forward.xyz + camera.right.xyz * kcx + camera.up.xyz * kcy;
+    let origin = camera.origin.xyz + direction * 0.1;
+    return Ray(origin, normalize(direction));
+}
+
+// ============================================================================
+// 入口 1：每个线程处理一个像素，累积 samples_to_add 个新样本
+// ============================================================================
+
+@compute @workgroup_size(8, 8, 1)
+fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = globals.size.x;
+    let height = globals.size.y;
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+
+    let pixel_index = gid.y * width + gid.x;
+    // accumulation.w 记住这个像素已经累积了几个样本；xyz 是辐射亮度总和。
+    var accum = accumulation[pixel_index];
+
+    for (var k: u32 = 0u; k < globals.samples_to_add; k = k + 1u) {
+        let sample_index = globals.sample_index + k;
+        var rng = Rng(seed_for_pixel(globals.seed, pixel_index, sample_index));
+
+        // 先取两次抖动，和 cpu.rs 的 sample_pixel_radiance 严格同序。
+        let jitter_x = rng_next_signed(&rng);
+        let jitter_y = rng_next_signed(&rng);
+        let ray = camera_ray(gid.x, gid.y, jitter_x, jitter_y);
+
+        let color = radiance(ray.origin, ray.direction, &rng);
+        accum = vec4<f32>(accum.xyz + color, accum.w + 1.0);
+    }
+
+    accumulation[pixel_index] = accum;
+}
+
+// ============================================================================
+// 入口 2：把累积缓冲做平均、曝光、色调映射、伽马编码，写入显示纹理
+// ============================================================================
+
+fn tone_map_channel(value: f32) -> f32 {
+    let exposed = max(value, 0.0) * exp2(globals.exposure_ev);
+    var mapped = exposed;
+    if (globals.tone_map == 1u) {
+        mapped = exposed / (1.0 + exposed);
+    } else if (globals.tone_map == 2u) {
+        let x = exposed;
+        mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    }
+    return pow(clamp(mapped, 0.0, 1.0), 1.0 / globals.gamma);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn present(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= globals.size.x || gid.y >= globals.size.y) {
+        return;
+    }
+
+    let pixel_index = gid.y * globals.size.x + gid.x;
+    let accum = accumulation[pixel_index];
+    let color = accum.xyz / max(accum.w, 1.0);
+    let encoded = vec3<f32>(
+        tone_map_channel(color.x),
+        tone_map_channel(color.y),
+        tone_map_channel(color.z)
+    );
+    textureStore(
+        display_texture,
+        vec2<i32>(i32(gid.x), i32(gid.y)),
+        vec4<f32>(encoded, 1.0)
+    );
+}

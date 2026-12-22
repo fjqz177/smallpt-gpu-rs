@@ -1,0 +1,1149 @@
+//! wgpu 计算后端：把 `shader.wgsl` 跑在 GPU 上，并管理所有缓冲与纹理。
+//!
+//! # 为什么用 wgpu？
+//!
+//! 原版依赖 2010 年代的 OpenCL SDK 和 GLUT，今天的机器上往往凑不齐编译环境。
+//! `wgpu` 是 Rust 生态里成熟的跨平台图形/计算抽象：同一份 WGSL 代码在 Windows 上
+//! 走 DX12 或 Vulkan，在 macOS 上走 Metal，在 Linux 上走 Vulkan。我们只需要
+//! `cargo run`，不用安装任何厂商 SDK。
+//!
+//! # 一次「渲染一批样本」发生了什么？
+//!
+//! ```text
+//! 宿主写 Globals（当前样本编号等）──▶ compute pass 1: accumulate
+//!                                      每个像素：采样 K 次，结果 += 累积缓冲
+//!                                  ──▶ compute pass 2: present
+//!                                      累积值 / 样本数 → 色调映射 → RGBA8 纹理
+//!                                  ──▶ 提交队列 → 等待完成（便于计时与读回）
+//! ```
+//!
+//! 显示纹理（`display_texture`）可以被 egui 直接采样绘制，也可以被读回保存成 PNG。
+//! 累积缓冲用 `vec4<f32>`：xyz 是辐射亮度总和，w 是已采样次数。这样切换色调映射
+//! 只需要重新跑 `present`，不会丢掉已经积累的样本。
+//!
+//! # 与 CPU 参考实现的关系
+//!
+//! 本模块不改变算法：随机数顺序、像素坐标、材质分支都严格照着 `cpu.rs` 写。
+//! `gpu_and_cpu_agree_for_cornell` 测试会拿同一组种子对比两条路径的累积结果。
+
+use std::borrow::Cow;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::camera::CameraBasis;
+use crate::math::Vec3;
+use crate::render::tonemap::{DEFAULT_EXPOSURE_EV, DEFAULT_GAMMA, ToneMap};
+use crate::scene::{Scene, Sphere};
+
+/// 计算着色器的工作组边长：`@workgroup_size(8, 8, 1)`。
+///
+/// 主机端按 8×8 的块向上取整来派发工作组。边界像素会在着色器里直接 return。
+pub const WORKGROUP_SIZE: u32 = 8;
+
+/// 默认随机种子（界面可以改；同一个种子 + 同一场景 + 同一分辨率的输出可复现）。
+pub const DEFAULT_SEED: u32 = 2026;
+
+/// 渲染分辨率的硬上限，避免误输入导致显存分配失控。
+pub const MAX_DIMENSION: u32 = 8192;
+
+// ============================================================================
+// 与 WGSL 对应的数据结构
+// ============================================================================
+
+/// GPU 版本的球体。与 WGSL 的 `GpuSphere` 必须**逐字节**一致。
+///
+/// 把字段排成 `vec3 + 标量` 的节奏，正好填满 WGSL 里 `vec3<f32>` 的 16 字节对齐空位，
+/// 所以 Rust 侧的 `#[repr(C)]` 结构体没有额外填充，大小为 48 字节。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuSphere {
+    /// 球心 (xyz)。
+    pub center: Vec3,
+    /// 半径。
+    pub radius: f32,
+    /// 自发光 RGB。
+    pub emission: Vec3,
+    /// 材质编号：0 漫反射，1 镜面，2 折射。
+    pub material: u32,
+    /// 反照率 / 染色 RGB。
+    pub color: Vec3,
+    /// 显式补齐到 48 字节；WGSL 里同名字段也是占位用。
+    pub _pad: f32,
+}
+
+impl From<&Sphere> for GpuSphere {
+    fn from(sphere: &Sphere) -> Self {
+        Self {
+            center: sphere.center,
+            radius: sphere.radius,
+            emission: sphere.emission,
+            material: sphere.material.code(),
+            color: sphere.color,
+            _pad: 0.0,
+        }
+    }
+}
+
+/// GPU 版本的相机基向量，4 个 `vec4<f32>`，共 64 字节。
+///
+/// 第 4 个分量 `w` 不参与运算，只为满足 WGSL 的对齐要求而存在。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuCamera {
+    pub origin: [f32; 4],
+    pub forward: [f32; 4],
+    pub right: [f32; 4],
+    pub up: [f32; 4],
+}
+
+impl GpuCamera {
+    /// 从 CPU 计算好的相机基向量打包成 GPU uniform。
+    pub fn from_basis(basis: &CameraBasis) -> Self {
+        Self {
+            origin: [basis.origin.x, basis.origin.y, basis.origin.z, 1.0],
+            forward: [basis.forward.x, basis.forward.y, basis.forward.z, 0.0],
+            right: [basis.right.x, basis.right.y, basis.right.z, 0.0],
+            up: [basis.up.x, basis.up.y, basis.up.z, 0.0],
+        }
+    }
+}
+
+/// 每帧写入的全局参数，与 WGSL 的 `Globals` 对应，共 48 字节。
+///
+/// 字段顺序**不能**随意改动：布局必须与 `shader.wgsl` 的 `Globals` 完全一致，
+/// 否则 GPU 会把宽度读成高度、把曝光读成样本编号。`gpu_struct_layouts_...`
+/// 测试用 `offset_of!` 把这些偏移逐项钉死。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuGlobals {
+    /// 渲染目标宽度。
+    pub width: u32,
+    /// 渲染目标高度。
+    pub height: u32,
+    /// 逻辑球体数量（可能小于缓冲容量）。
+    pub sphere_count: u32,
+    /// 本次批处理的第一个样本编号（从 0 开始）。
+    pub sample_index: u32,
+    /// 用户随机种子。
+    pub seed: u32,
+    /// 本批每像素新增的样本数；`present` 不使用。
+    pub samples_to_add: u32,
+    /// 色调映射编号（见 [`ToneMap::code`]）。
+    pub tone_map: u32,
+    /// 曝光，单位 EV。
+    pub exposure_ev: f32,
+    /// 伽马值。
+    pub gamma: f32,
+    _pad: [u32; 3],
+}
+
+// 编译期确认三个结构体的大小与 WGSL 约定一致。
+const _: () = {
+    assert!(size_of::<GpuSphere>() == 48);
+    assert!(size_of::<GpuCamera>() == 64);
+    assert!(size_of::<GpuGlobals>() == 48);
+};
+
+// ============================================================================
+// 渲染器
+// ============================================================================
+
+/// GPU 侧的一整条渲染管线：着色器、缓冲、显示纹理与同步调度。
+///
+/// 使用顺序（也是界面会使用的顺序）：
+///
+/// ```ignore
+/// let mut gpu = GpuRenderer::new(device, queue, 960, 720);
+/// gpu.set_seed(2026);
+/// gpu.set_scene(&scene, 960, 720); // 上传场景和相机，清空累积
+/// gpu.render_samples(4);            // 累加 4 个样本并更新显示纹理
+/// let rgba = gpu.read_display_rgba8();
+/// ```
+pub struct GpuRenderer {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+
+    bind_group_layout: wgpu::BindGroupLayout,
+    accumulate_pipeline: wgpu::ComputePipeline,
+    present_pipeline: wgpu::ComputePipeline,
+
+    globals_buffer: wgpu::Buffer,
+    camera_buffer: wgpu::Buffer,
+    sphere_buffer: wgpu::Buffer,
+    sphere_capacity: usize,
+    accumulation_buffer: wgpu::Buffer,
+    display_texture: wgpu::Texture,
+    display_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+
+    width: u32,
+    height: u32,
+    sphere_count: u32,
+    seed: u32,
+    tone_map: ToneMap,
+    exposure_ev: f32,
+    gamma: f32,
+    /// 已经成功累积、写入累积缓冲的样本数。也是下一批的起始 `sample_index`。
+    sample_count: u32,
+}
+
+impl GpuRenderer {
+    /// 创建渲染器以及一组给定尺寸的资源。
+    ///
+    /// 这里只编译管线、分配缓冲；真正渲染前请调用 [`Self::set_scene`] 上传场景。
+    /// 设备与队列通常来自 eframe 的 `wgpu_render_state`，或由测试自己创建。
+    pub fn new(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        assert_valid_dimensions(width, height);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("smallpt-gpu-rs shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shader.wgsl"))),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smallpt bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smallpt pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let accumulate_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("smallpt accumulate pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("accumulate"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let present_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("smallpt present pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("present"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smallpt globals"),
+            size: size_of::<GpuGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smallpt camera"),
+            size: size_of::<GpuCamera>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sphere_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smallpt spheres"),
+            size: size_of::<GpuSphere>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let accumulation_buffer = create_accumulation_buffer(&device, width, height);
+        let (display_texture, display_view) = create_display_texture(&device, width, height);
+
+        let bind_group = create_bind_group(
+            &device,
+            &bind_group_layout,
+            &globals_buffer,
+            &camera_buffer,
+            &sphere_buffer,
+            &accumulation_buffer,
+            &display_view,
+        );
+
+        let renderer = Self {
+            device,
+            queue,
+            bind_group_layout,
+            accumulate_pipeline,
+            present_pipeline,
+            globals_buffer,
+            camera_buffer,
+            sphere_buffer,
+            sphere_capacity: 1,
+            accumulation_buffer,
+            display_texture,
+            display_view,
+            bind_group,
+            width,
+            height,
+            sphere_count: 0,
+            seed: DEFAULT_SEED,
+            tone_map: ToneMap::Clamp,
+            exposure_ev: DEFAULT_EXPOSURE_EV,
+            gamma: DEFAULT_GAMMA,
+            sample_count: 0,
+        };
+
+        // 先写一份全零的相机与全局参数，保证缓冲不是未初始化状态。
+        renderer.write_globals(0, 0);
+        renderer.queue.write_buffer(
+            &renderer.camera_buffer,
+            0,
+            bytemuck::bytes_of(&GpuCamera::default()),
+        );
+        renderer
+    }
+
+    /// 渲染目标尺寸 `(width, height)`。
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// 已经累积成功的样本数。
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// 显示纹理的视图，交给 egui 的 `register_native_texture` 即可直接显示。
+    pub fn display_view(&self) -> &wgpu::TextureView {
+        &self.display_view
+    }
+
+    /// 当前随机种子。
+    pub fn seed(&self) -> u32 {
+        self.seed
+    }
+
+    /// 设置全局随机种子。**不会**自动清空累积；界面在重置采样时会再调用
+    /// [`Self::set_scene`] 或 [`Self::clear_accumulation`]。
+    pub fn set_seed(&mut self, seed: u32) {
+        self.seed = seed;
+    }
+
+    /// 一次性更新场景、相机与分辨率；三者任一变化都会清空累积缓冲并重置样本计数。
+    ///
+    /// 这是界面「场景/相机/球体被修改、分辨率被调整」之后的统一入口：
+    /// 它自动判断是否需要重建尺寸相关资源，然后重新上传相机与球体。
+    pub fn set_scene(&mut self, scene: &Scene, width: u32, height: u32) {
+        assert_valid_dimensions(width, height);
+        if (width, height) != (self.width, self.height) {
+            self.resize(width, height);
+        }
+        self.upload_scene(scene);
+    }
+
+    /// 在尺寸不变的前提下重新上传相机与球体，并清空累积。
+    ///
+    /// 相机的 `right/up` 基向量依赖分辨率，所以修改相机后应通过
+    /// [`Self::set_scene`]（或先 `upload_scene`）让 GPU 拿到新基向量。
+    pub fn upload_scene(&mut self, scene: &Scene) {
+        let gpu_spheres: Vec<GpuSphere> = scene.spheres.iter().map(GpuSphere::from).collect();
+
+        // 容量不够时才重新分配球体缓冲。小球场景（比如 9 个球）上传新相机时
+        // 只需写几十字节，不需要反复分配显存。
+        if gpu_spheres.len() > self.sphere_capacity {
+            self.sphere_capacity = gpu_spheres.len();
+            let size = (self.sphere_capacity as u64) * size_of::<GpuSphere>() as u64;
+            self.sphere_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smallpt spheres"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.rebuild_bind_group();
+        }
+
+        if !gpu_spheres.is_empty() {
+            self.queue
+                .write_buffer(&self.sphere_buffer, 0, bytemuck::cast_slice(&gpu_spheres));
+        }
+
+        let basis = scene.camera.basis(self.width, self.height);
+        let gpu_camera = GpuCamera::from_basis(&basis);
+        self.queue
+            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&gpu_camera));
+        self.sphere_count = gpu_spheres.len() as u32;
+
+        self.clear_accumulation();
+    }
+
+    /// 清空累积缓冲与样本计数，并让显示纹理恢复成黑色。
+    ///
+    /// 场景内容、相机、随机种子与累积计数是分开的状态：只换种子时界面会调用本方法；
+    /// 改场景时 [`Self::set_scene`] 内部也会调用它。
+    pub fn clear_accumulation(&mut self) {
+        self.write_globals(0, 0);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smallpt clear accumulation"),
+            });
+        encoder.clear_buffer(&self.accumulation_buffer, 0, None);
+        self.encode_present(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        self.wait_for_gpu();
+        self.sample_count = 0;
+    }
+
+    /// 在 GPU 上累积 `samples` 个新样本（每像素各 `samples` 个），然后刷新显示纹理。
+    ///
+    /// 这是渐进渲染的基本推进单位：界面每帧决定要推进几个样本（见界面的自动批处理），
+    /// 本方法会同步等待 GPU 完成，方便随后调用 [`Self::read_display_rgba8`] 保存图像。
+    pub fn render_samples(&mut self, samples: u32) {
+        if samples == 0 {
+            return;
+        }
+        // 防止 u32 回绕：样本计数是「下一批的起始编号」，到顶就停止推进。
+        let samples = samples.min(u32::MAX - self.sample_count);
+        if samples == 0 {
+            return;
+        }
+
+        let base_sample = self.sample_count;
+        self.write_globals(base_sample, samples);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smallpt sample batch"),
+            });
+        self.encode_compute(
+            &mut encoder,
+            &self.accumulate_pipeline,
+            "smallpt accumulate",
+        );
+        self.encode_present(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        self.wait_for_gpu();
+
+        self.sample_count = base_sample + samples;
+    }
+
+    /// 修改色调映射 / 曝光 / 伽马，并立即重画显示纹理；**不**清空已累积的样本。
+    ///
+    /// 参数会被收拢到安全范围（伽马至少 0.05），避免着色器里出现除以 0 或溢出。
+    /// 如果只是改了这些显示参数，无需重新采样。
+    pub fn set_tone_mapping(&mut self, tone_map: ToneMap, exposure_ev: f32, gamma: f32) {
+        self.tone_map = tone_map;
+        self.exposure_ev = if exposure_ev.is_finite() {
+            exposure_ev.clamp(-16.0, 16.0)
+        } else {
+            0.0
+        };
+        self.gamma = if gamma.is_finite() {
+            gamma.max(0.05)
+        } else {
+            DEFAULT_GAMMA
+        };
+
+        // sample_index / samples_to_add 对 present 没有意义，写 0 即可。
+        self.write_globals(0, 0);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smallpt tone mapping refresh"),
+            });
+        self.encode_present(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        self.wait_for_gpu();
+    }
+
+    /// 读回累积缓冲：每个像素一个 `[x, y, z, w]`（xyz 是辐射亮度总和，w 是样本数）。
+    ///
+    /// 主要给测试与教学观察用；正常显示不需要它。
+    pub fn read_accumulation(&self) -> Vec<[f32; 4]> {
+        let byte_count = (self.width as u64) * (self.height as u64) * 16;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smallpt accumulation readback"),
+            size: byte_count,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smallpt accumulation copy"),
+            });
+        encoder.copy_buffer_to_buffer(&self.accumulation_buffer, 0, &staging, 0, byte_count);
+        self.queue.submit(Some(encoder.finish()));
+        let bytes = self.read_staging(&staging, byte_count as usize);
+        bytemuck::cast_slice(&bytes).to_vec()
+    }
+
+    /// 读回显示纹理为紧致的 RGBA8 行优先字节（左上角原点、alpha=255）。
+    ///
+    /// 返回值可以直接交给 `image` 库写 PNG。GPU 拷贝要求每行 256 字节对齐，
+    /// 所以这里会先把带填充的行读回来，再去掉行尾的填充字节。
+    pub fn read_display_rgba8(&self) -> Vec<u8> {
+        let unpadded_row = self.width * 4;
+        let padded_row = unpadded_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging_size = (padded_row as u64) * (self.height as u64);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smallpt display readback"),
+            size: staging_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smallpt display copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.display_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let padded = self.read_staging(&staging, staging_size as usize);
+
+        let mut pixels = Vec::with_capacity((unpadded_row as usize) * (self.height as usize));
+        for row in 0..self.height as usize {
+            let start = row * padded_row as usize;
+            pixels.extend_from_slice(&padded[start..start + unpadded_row as usize]);
+        }
+        pixels
+    }
+
+    // ------------------------------------------------------------------------
+    // 内部辅助
+    // ------------------------------------------------------------------------
+
+    /// 重建与尺寸相关的资源（累积缓冲 + 显示纹理），然后更新全局参数。
+    ///
+    /// 调用方完成 resize 后还应调用 [`Self::upload_scene`] 重新计算相机基向量；
+    /// 公开入口 [`Self::set_scene`] 会自动完成这两步。
+    fn resize(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.accumulation_buffer = create_accumulation_buffer(&self.device, width, height);
+        let (texture, view) = create_display_texture(&self.device, width, height);
+        self.display_texture = texture;
+        self.display_view = view;
+        self.rebuild_bind_group();
+        self.sample_count = 0;
+        self.write_globals(0, 0);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smallpt resize present"),
+            });
+        self.encode_present(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        self.wait_for_gpu();
+    }
+
+    fn rebuild_bind_group(&mut self) {
+        self.bind_group = create_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            &self.globals_buffer,
+            &self.camera_buffer,
+            &self.sphere_buffer,
+            &self.accumulation_buffer,
+            &self.display_view,
+        );
+    }
+
+    fn write_globals(&self, sample_index: u32, samples_to_add: u32) {
+        let globals = GpuGlobals {
+            width: self.width,
+            height: self.height,
+            sphere_count: self.sphere_count,
+            sample_index,
+            seed: self.seed,
+            samples_to_add,
+            tone_map: self.tone_map.code(),
+            exposure_ev: self.exposure_ev,
+            gamma: self.gamma,
+            _pad: [0; 3],
+        };
+        self.queue
+            .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+    }
+
+    fn encode_compute(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        label: &str,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(
+            self.width.div_ceil(WORKGROUP_SIZE),
+            self.height.div_ceil(WORKGROUP_SIZE),
+            1,
+        );
+    }
+
+    fn encode_present(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.encode_compute(encoder, &self.present_pipeline, "smallpt present");
+    }
+
+    fn wait_for_gpu(&self) {
+        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            panic!("等待 GPU 完成工作时出错：{error}");
+        }
+    }
+
+    /// 等待 `map_async` 完成并读出 staging 缓冲的全部字节，随后解除映射。
+    fn read_staging(&self, staging: &wgpu::Buffer, byte_count: usize) -> Vec<u8> {
+        let slice = staging.slice(0..byte_count as u64);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            // 发送失败只说明接收端已经不再等待，没什么可补救的。
+            let _ = sender.send(result);
+        });
+        self.wait_for_gpu();
+        receiver
+            .recv()
+            .expect("读回缓冲的映射回调没有执行")
+            .expect("GPU 缓冲映射失败");
+        let view = slice.get_mapped_range().expect("读取已映射的缓冲失败");
+        let bytes = view.to_vec();
+        drop(view);
+        staging.unmap();
+        bytes
+    }
+}
+
+fn assert_valid_dimensions(width: u32, height: u32) {
+    assert!(
+        (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height),
+        "渲染分辨率必须在 1..={MAX_DIMENSION} 之间，收到 {width}×{height}"
+    );
+}
+
+fn create_accumulation_buffer(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
+    let size = (width as u64) * (height as u64) * 16;
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smallpt accumulation"),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_display_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("smallpt display texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    camera: &wgpu::Buffer,
+    spheres: &wgpu::Buffer,
+    accumulation: &wgpu::Buffer,
+    display_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("smallpt bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: camera.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: spheres.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: accumulation.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(display_view),
+            },
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::cpu::{render_reference, sample_pixel_radiance};
+    use crate::render::tonemap::encode_rgb8;
+    use crate::scene::library::default_scene;
+    use std::time::Instant;
+
+    struct TestGpu {
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        info: wgpu::AdapterInfo,
+    }
+
+    /// 测试里自己创建一个无窗口的 wgpu 设备。没有可用适配器时返回 None，测试会跳过。
+    fn create_test_gpu() -> Option<TestGpu> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .ok()?;
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("smallpt-gpu-rs test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: Default::default(),
+            memory_hints: Default::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .ok()?;
+        Some(TestGpu {
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            info,
+        })
+    }
+
+    #[test]
+    fn gpu_struct_layouts_match_the_wgsl_contract() {
+        use std::mem::offset_of;
+
+        assert_eq!(size_of::<GpuSphere>(), 48);
+        assert_eq!(offset_of!(GpuSphere, center), 0);
+        assert_eq!(offset_of!(GpuSphere, radius), 12);
+        assert_eq!(offset_of!(GpuSphere, emission), 16);
+        assert_eq!(offset_of!(GpuSphere, material), 28);
+        assert_eq!(offset_of!(GpuSphere, color), 32);
+        assert_eq!(offset_of!(GpuSphere, _pad), 44);
+
+        assert_eq!(size_of::<GpuCamera>(), 64);
+        assert_eq!(offset_of!(GpuCamera, origin), 0);
+        assert_eq!(offset_of!(GpuCamera, forward), 16);
+        assert_eq!(offset_of!(GpuCamera, right), 32);
+        assert_eq!(offset_of!(GpuCamera, up), 48);
+
+        assert_eq!(size_of::<GpuGlobals>(), 48);
+        assert_eq!(offset_of!(GpuGlobals, width), 0);
+        assert_eq!(offset_of!(GpuGlobals, height), 4);
+        assert_eq!(offset_of!(GpuGlobals, sphere_count), 8);
+        assert_eq!(offset_of!(GpuGlobals, sample_index), 12);
+        assert_eq!(offset_of!(GpuGlobals, seed), 16);
+        assert_eq!(offset_of!(GpuGlobals, samples_to_add), 20);
+        assert_eq!(offset_of!(GpuGlobals, tone_map), 24);
+        assert_eq!(offset_of!(GpuGlobals, exposure_ev), 28);
+        assert_eq!(offset_of!(GpuGlobals, gamma), 32);
+    }
+
+    #[test]
+    fn gpu_sphere_conversion_preserves_every_scene_field() {
+        let scene = default_scene().load();
+        for (source, gpu) in scene
+            .spheres
+            .iter()
+            .zip(scene.spheres.iter().map(GpuSphere::from))
+        {
+            assert_eq!(gpu.center, source.center);
+            assert_eq!(gpu.radius, source.radius);
+            assert_eq!(gpu.emission, source.emission);
+            assert_eq!(gpu.material, source.material.code());
+            assert_eq!(gpu.color, source.color);
+            assert_eq!(gpu._pad, 0.0);
+        }
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_cornell_statistically() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        eprintln!(
+            "[gpu] 适配器：{} / {:?} / {:?}",
+            test_gpu.info.name, test_gpu.info.backend, test_gpu.info.device_type
+        );
+
+        let scene = default_scene().load();
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        let start = Instant::now();
+        renderer.render_samples(samples);
+        let gpu_elapsed = start.elapsed();
+        eprintln!(
+            "[gpu] {width}×{height} × {samples} spp 用时 {:.2?}",
+            gpu_elapsed
+        );
+        assert_eq!(renderer.sample_count(), samples);
+
+        let gpu = renderer.read_accumulation();
+        let basis = scene.camera.basis(width, height);
+        let mut cpu = vec![Vec3::ZERO; (width * height) as usize];
+        for sample_index in 0..samples {
+            for y in 0..height {
+                for x in 0..width {
+                    let index = (y * width + x) as usize;
+                    cpu[index] += sample_pixel_radiance(&scene, &basis, seed, sample_index, x, y);
+                }
+            }
+        }
+
+        let mut absolute_sum = 0.0_f64;
+        let mut reference_sum = 0.0_f64;
+        let mut count = 0usize;
+        let mut outliers = 0usize;
+        let mut gpu_luma = Vec::with_capacity(gpu.len());
+        let mut cpu_luma = Vec::with_capacity(cpu.len());
+        let mut worst_relative = 0.0_f32;
+        let mut worst_index = 0usize;
+
+        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "每个像素的样本计数应等于批大小");
+            let g = Vec3::new(g[0], g[1], g[2]);
+            assert!(g.is_finite(), "GPU 产生非有限颜色: {g:?}");
+            assert!(
+                g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0,
+                "GPU 产生负颜色: {g:?}"
+            );
+            let gl = g.x + g.y + g.z;
+            let cl = c.x + c.y + c.z;
+            gpu_luma.push(gl);
+            cpu_luma.push(cl);
+            let diff = (g - *c).length() as f64;
+            absolute_sum += diff;
+            reference_sum += c.length() as f64;
+            let relative = (g - *c).length() / c.length().max(1.0e-3);
+            if relative > 0.02 {
+                outliers += 1;
+            }
+            if relative > worst_relative {
+                worst_relative = relative;
+                worst_index = index;
+            }
+            if gl > 0.01 || cl > 0.01 {
+                count += 1;
+            }
+        }
+        assert!(count > 100, "有效像素太少，图像可能全黑");
+
+        let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
+        let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
+        let mut covariance = 0.0_f64;
+        let mut var_gpu = 0.0_f64;
+        let mut var_cpu = 0.0_f64;
+        for (&g, &c) in gpu_luma.iter().zip(cpu_luma.iter()) {
+            let dg = f64::from(g - mean_gpu);
+            let dc = f64::from(c - mean_cpu);
+            covariance += dg * dc;
+            var_gpu += dg * dg;
+            var_cpu += dc * dc;
+        }
+        let correlation = covariance / (var_gpu * var_cpu).sqrt();
+        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+
+        eprintln!(
+            "[gpu parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, outliers={outliers}/{} ({:.2}%), worst_relative={worst_relative:.4} at px {worst_index}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}",
+            gpu.len(),
+            100.0 * outliers as f64 / gpu.len() as f64
+        );
+
+        // 阈值留足浮点差异（不同 GPU 的三角函数精度略有差别），但不允许系统性偏差。
+        assert!(
+            relative_l1 < 0.02,
+            "GPU 与 CPU 的平均相对误差过大: {relative_l1}"
+        );
+        assert!(
+            correlation > 0.99,
+            "GPU 与 CPU 图像相关性过低: {correlation}"
+        );
+    }
+
+    #[test]
+    fn gpu_render_is_deterministic_and_seed_sensitive() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 确定性测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = default_scene().load();
+        let mut renderer =
+            GpuRenderer::new(test_gpu.device.clone(), test_gpu.queue.clone(), 16, 12);
+
+        renderer.set_seed(7);
+        renderer.set_scene(&scene, 16, 12);
+        renderer.render_samples(1);
+        let first = renderer.read_accumulation();
+
+        renderer.set_scene(&scene, 16, 12);
+        renderer.render_samples(1);
+        let second = renderer.read_accumulation();
+        assert_eq!(first, second, "相同种子与场景应逐位复现");
+
+        renderer.set_seed(8);
+        renderer.set_scene(&scene, 16, 12);
+        renderer.render_samples(1);
+        let third = renderer.read_accumulation();
+        assert_ne!(first, third, "换种子应改变采样结果");
+    }
+
+    #[test]
+    fn gpu_accumulation_adds_samples_and_clear_resets_it() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 累积测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = default_scene().load();
+        let (width, height) = (24, 18);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(99);
+        renderer.set_scene(&scene, width, height);
+
+        renderer.render_samples(1);
+        let one = renderer.read_accumulation();
+        renderer.render_samples(1);
+        let two = renderer.read_accumulation();
+        assert_eq!(renderer.sample_count(), 2);
+        for (a, b) in one.iter().zip(two.iter()) {
+            assert_eq!(b[3], 2.0, "累积样本计数应递增");
+            assert!(b[0] >= a[0] - 1.0e-4 && b[1] >= a[1] - 1.0e-4 && b[2] >= a[2] - 1.0e-4);
+        }
+
+        renderer.clear_accumulation();
+        assert_eq!(renderer.sample_count(), 0);
+        let cleared = renderer.read_accumulation();
+        assert!(
+            cleared.iter().all(|pixel| pixel == &[0.0; 4]),
+            "清空后累积缓冲应全为零"
+        );
+        let display = renderer.read_display_rgba8();
+        assert!(
+            display.iter().all(|&byte| byte == 0 || byte == 255),
+            "清空后显示纹理应为纯黑且不透明"
+        );
+        assert!(
+            display
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
+    }
+
+    #[test]
+    fn gpu_display_texture_uses_the_same_tonemap_as_cpu_reference() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 显示测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = default_scene().load();
+        // 17×13 的行字节数不是 256 的倍数，专门用来测试读回时去掉行填充。
+        let (width, height) = (17u32, 13u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(2026);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(2);
+
+        let accumulation = renderer.read_accumulation();
+        let rgba = renderer.read_display_rgba8();
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+        assert!(
+            rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255),
+            "alpha 应为不透明"
+        );
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0)
+        );
+
+        for &index in &[0usize, 31, 97, 150, (width * height - 1) as usize] {
+            let pixel = &rgba[index * 4..index * 4 + 4];
+            let wa = accumulation[index][3].max(1.0);
+            let mean = Vec3::new(
+                accumulation[index][0] / wa,
+                accumulation[index][1] / wa,
+                accumulation[index][2] / wa,
+            );
+            let expected = encode_rgb8(mean, ToneMap::Clamp, 0.0, 2.2);
+            for channel in 0..3 {
+                let delta = i32::from(pixel[channel]) - i32::from(expected[channel]);
+                assert!(
+                    delta.abs() <= 2,
+                    "像素 {index} 通道 {channel}: GPU={} CPU={} (Δ={delta})",
+                    pixel[channel],
+                    expected[channel]
+                );
+            }
+        }
+
+        // 切换色调映射只应改变显示纹理，不应清空样本计数。
+        let before = rgba;
+        renderer.set_tone_mapping(ToneMap::Reinhard, 0.0, 2.2);
+        assert_eq!(renderer.sample_count(), 2);
+        let after = renderer.read_display_rgba8();
+        assert_ne!(before, after, "切换色调映射后显示应变化");
+        assert_eq!(
+            renderer.read_accumulation(),
+            accumulation,
+            "显示设置不应改动累积缓冲"
+        );
+    }
+
+    #[test]
+    fn gpu_handles_an_empty_scene_and_zero_sample_requests() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 空场景测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let empty = Scene::new(default_scene().load().camera, Vec::new());
+        let mut renderer = GpuRenderer::new(test_gpu.device.clone(), test_gpu.queue.clone(), 8, 8);
+        renderer.set_scene(&empty, 8, 8);
+        renderer.render_samples(0);
+        assert_eq!(renderer.sample_count(), 0);
+        renderer.render_samples(1);
+        assert_eq!(renderer.sample_count(), 1);
+        let accumulation = renderer.read_accumulation();
+        // 空场景仍然会累积「样本次数」，但每个样本的辐射亮度是零。
+        assert!(
+            accumulation.iter().all(|pixel| pixel[0] == 0.0
+                && pixel[1] == 0.0
+                && pixel[2] == 0.0
+                && pixel[3] == 1.0),
+            "空场景的辐射亮度应为零、样本计数应为 1"
+        );
+    }
+
+    #[test]
+    fn cpu_reference_helper_can_render_a_small_image_without_gpu() {
+        // 这个测试不依赖适配器：保证无 GPU 时仍有一条可验证的参考路径。
+        let scene = default_scene().load();
+        let pixels = render_reference(&scene, 8, 6, 1, 1);
+        assert_eq!(pixels.len(), 48);
+        assert!(pixels.iter().any(|c| c.max_component() > 0.0));
+    }
+}
