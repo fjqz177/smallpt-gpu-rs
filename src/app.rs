@@ -141,6 +141,15 @@ pub(crate) struct UiError {
     pub detail: String,
 }
 
+/// 「CPU 参考对照」弹窗里保存的一张静态快照。
+pub(crate) struct CpuPreview {
+    pub texture: egui::TextureHandle,
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub elapsed: Duration,
+}
+
 /// 界面通过按钮/菜单/快捷键发出的「动作」请求。
 ///
 /// 数值编辑直接改字段；凡是需要复合操作（读写文件、切换场景、重置累积）
@@ -159,6 +168,7 @@ pub(crate) enum Action {
     StepSample,
     FocusSelected,
     RerollSeed,
+    OpenCpuPreview,
     ToggleFocusMode,
     OpenHelp,
     OpenAbout,
@@ -220,6 +230,7 @@ pub struct SmallptApp {
     pub(crate) focus_mode: bool,
     pub(crate) toast: Option<Toast>,
     pub(crate) error: Option<UiError>,
+    pub(crate) cpu_preview: Option<CpuPreview>,
 }
 
 impl SmallptApp {
@@ -293,6 +304,7 @@ impl SmallptApp {
             focus_mode: false,
             toast: None,
             error: None,
+            cpu_preview: None,
         })
     }
 
@@ -360,6 +372,7 @@ impl SmallptApp {
             }
             Action::FocusSelected => self.focus_selected(ctx),
             Action::RerollSeed => self.reroll_seed(),
+            Action::OpenCpuPreview => self.build_cpu_preview(ctx),
             Action::ToggleFocusMode => self.focus_mode = !self.focus_mode,
             Action::OpenHelp => self.help_open = true,
             Action::OpenAbout => self.about_open = true,
@@ -386,7 +399,17 @@ impl SmallptApp {
         self.pending_scene_upload = true;
         self.pending_single_step = false;
         self.running = true;
-        self.set_toast(format!("已切换到「{}」", entry.title), ToastTone::Success);
+        if entry.id == "complex" && self.settings.width > 800 {
+            self.set_toast(
+                format!(
+                    "已切换到「{}」；783 个球体较重，建议把分辨率降到 640×480 左右",
+                    entry.title
+                ),
+                ToastTone::Warn,
+            );
+        } else {
+            self.set_toast(format!("已切换到「{}」", entry.title), ToastTone::Success);
+        }
     }
 
     /// 从磁盘读取 `.scn` 并把它设为当前场景。
@@ -632,6 +655,55 @@ impl SmallptApp {
         );
     }
 
+    /// 用 CPU 参考实现渲染一张低分辨率小图，放进「CPU 参考对照」弹窗。
+    ///
+    /// 分辨率会自动缩小（球多的场景更小），避免教学对照按钮把界面卡住太久：
+    /// 普通场景约 240×180 / 2 spp，复杂场景约 144×108 / 1 spp。
+    fn build_cpu_preview(&mut self, ctx: &egui::Context) {
+        let heavy_scene = self.scene.spheres.len() > 100;
+        let max_side = if heavy_scene { 144.0 } else { 240.0 };
+        let scale = (max_side / self.settings.width.max(self.settings.height) as f32).min(1.0);
+        let width = ((self.settings.width as f32 * scale).round() as u32).max(16);
+        let height = ((self.settings.height as f32 * scale).round() as u32).max(16);
+        let samples = if heavy_scene { 1 } else { 4 };
+
+        let started = Instant::now();
+        let linear = crate::render::cpu::render_reference(
+            &self.scene,
+            width,
+            height,
+            samples,
+            self.settings.seed,
+        );
+        let elapsed = started.elapsed();
+        let display = self.settings.display();
+        let colors: Vec<egui::Color32> = linear
+            .iter()
+            .map(|color| {
+                let [r, g, b] = crate::render::tonemap::encode_rgb8(
+                    *color,
+                    display.tone_map,
+                    display.exposure_ev,
+                    display.gamma,
+                );
+                egui::Color32::from_rgb(r, g, b)
+            })
+            .collect();
+        let image = egui::ColorImage::new([width as usize, height as usize], colors);
+        let texture = ctx.load_texture("smallpt-cpu-preview", image, egui::TextureOptions::LINEAR);
+        self.cpu_preview = Some(CpuPreview {
+            texture,
+            width,
+            height,
+            samples,
+            elapsed,
+        });
+        self.set_toast(
+            format!("CPU 参考快照完成：{width}×{height} × {samples} spp，用时 {elapsed:.2?}"),
+            ToastTone::Info,
+        );
+    }
+
     /// 延迟释放被替换下来的 egui 贴图（见字段注释）。
     pub(crate) fn free_retired_textures(&mut self) {
         if self.deferred_texture_frees.is_empty() {
@@ -690,6 +762,8 @@ impl SmallptApp {
                 // 暂停中编辑：给 1 个样本的新预览，但仍然保持暂停。
                 self.pending_single_step = true;
             }
+            // 场景/相机/种子/分辨率变了，旧的 CPU 对照快照不再对应当前画面。
+            self.cpu_preview = None;
             ctx.request_repaint();
         }
 
@@ -698,6 +772,7 @@ impl SmallptApp {
             self.gpu
                 .set_tone_mapping(display.tone_map, display.exposure_ev, display.gamma);
             self.applied_display = display;
+            self.cpu_preview = None;
             ctx.request_repaint();
         }
     }
@@ -759,11 +834,12 @@ impl SmallptApp {
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Q)));
 
         // 有弹窗时，快捷键只负责关闭弹窗，避免误触后面的操作。
-        if self.help_open || self.about_open || self.error.is_some() {
+        if self.help_open || self.about_open || self.error.is_some() || self.cpu_preview.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.help_open = false;
                 self.about_open = false;
                 self.error = None;
+                self.cpu_preview = None;
             } else if self.help_open
                 && ctx.input(|i| i.key_pressed(Key::F1) || i.key_pressed(Key::H))
             {
@@ -814,11 +890,12 @@ impl SmallptApp {
             self.apply_action(Action::ToggleFocusMode, ctx);
         }
 
-        let (space, r, f, home, h, f1, esc, prev_obj, next_obj) = ctx.input(|i| {
+        let (space, r, f, c, home, h, f1, esc, prev_obj, next_obj) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::R),
                 i.key_pressed(Key::F),
+                i.key_pressed(Key::C),
                 i.key_pressed(Key::Home),
                 i.key_pressed(Key::H),
                 i.key_pressed(Key::F1),
@@ -839,6 +916,9 @@ impl SmallptApp {
         }
         if f {
             self.focus_selected(ctx);
+        }
+        if c {
+            self.apply_action(Action::OpenCpuPreview, ctx);
         }
         if home {
             self.scene.camera = self.pristine.camera.clone();

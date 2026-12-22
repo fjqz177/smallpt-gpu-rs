@@ -16,6 +16,7 @@ pub fn show(app: &mut SmallptApp, ctx: &egui::Context) {
     show_help(app, ctx);
     show_about(app, ctx);
     show_error(app, ctx);
+    show_cpu_preview(app, ctx);
     show_toast(app, ctx);
 }
 
@@ -99,6 +100,7 @@ fn help_contents(ui: &mut Ui) {
     widgets::section_title(ui, "渲染");
     shortcut_row(ui, &["Space"], "暂停 / 继续渲染；已达标时则从头开始");
     shortcut_row(ui, &["R"], "清空累积，从样本 0 重新开始采样");
+    shortcut_row(ui, &["C"], "用 CPU 参考实现渲染当前场景的小图（教学对照）");
     shortcut_row(ui, &["单步 +1 样本"], "暂停时在右侧点按，只追加一个新样本");
     shortcut_row(
         ui,
@@ -257,6 +259,70 @@ fn show_toast(app: &mut SmallptApp, ctx: &egui::Context) {
                     });
                 });
         });
+}
+
+fn show_cpu_preview(app: &mut SmallptApp, ctx: &egui::Context) {
+    if app.cpu_preview.is_none() {
+        return;
+    }
+    let mut open = true;
+    let mut close_clicked = false;
+    egui::Window::new("CPU 参考对照 · 教学快照")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            let Some(preview) = app.cpu_preview.as_ref() else {
+                return;
+            };
+            ui.label(RichText::new("同一套算法，换 CPU 来跑").size(18.0).strong().color(TEXT));
+            widgets::hint(
+                ui,
+                "这张小图由 CPU 参考实现逐像素渲染：与 GPU 版共用同一套随机数、采样顺序和三种材质。为了速度故意使用低分辨率与少量样本，所以噪声明显是正常的。它只用于教学对照；交互式渲染仍由 GPU 完成。",
+            );
+            ui.add_space(6.0);
+
+            let target_width = 480.0_f32.max(preview.width as f32);
+            let scale = (target_width / preview.width as f32).max(1.0);
+            let size = Vec2::new(preview.width as f32 * scale, preview.height as f32 * scale);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(rect.expand(5.0), CornerRadius::same(8), BG_DEEP);
+            ui.painter().image(
+                preview.texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, BORDER_STRONG),
+                egui::StrokeKind::Outside,
+            );
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(format!(
+                    "CPU · {}×{} · {} spp · 用时 {:.2} 秒 · 种子 {}",
+                    preview.width,
+                    preview.height,
+                    preview.samples,
+                    preview.elapsed.as_secs_f64(),
+                    app.settings.seed
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            if ui.button("关闭").clicked() {
+                close_clicked = true;
+            }
+        });
+    if !open || close_clicked {
+        app.cpu_preview = None;
+    }
 }
 
 /// 供 UI 内部使用的透明色，避免各处手写。

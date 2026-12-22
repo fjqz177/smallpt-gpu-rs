@@ -71,7 +71,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 6] = [
         id: "complex",
         title: "复杂花园 · 783 球",
         short_title: "复杂花园",
-        blurb: "原版自带的压力测试：由不同大小的球递归堆成的花园，只有一个发光球。",
+        blurb: "原版自带的压力测试：由不同大小的球递归堆成的花园，只有一个发光球。球体很多，建议用 640×480 或更低的分辨率。",
         source: include_str!("../../scenes/complex.scn"),
     },
 ];

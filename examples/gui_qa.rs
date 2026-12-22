@@ -18,9 +18,10 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (207, "05_selected.png"),
     (238, "06_orbit.png"),
     (270, "07_simple_scene.png"),
+    (294, "08_cpu_reference.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 284;
+const CLOSE_AT_FRAME: u32 = 308;
 
 struct QaApp {
     inner: SmallptApp,
@@ -127,6 +128,8 @@ impl eframe::App for QaApp {
             256 => events.push(pointer_button(simple_card, PointerButton::Primary, false)),
             _ => {}
         }
+        // C：用 CPU 参考实现渲染当前场景的小图（教学对照弹窗）。
+        tap(events, frame, 274, Key::C);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

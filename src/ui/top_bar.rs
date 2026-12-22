@@ -176,6 +176,13 @@ fn render_menu(app: &SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             ui.close();
         }
         ui.separator();
+        if ui
+            .add(egui::Button::new("CPU 参考对照（低分辨率快照）").shortcut_text("C"))
+            .clicked()
+        {
+            actions.push(Action::OpenCpuPreview);
+            ui.close();
+        }
         if ui.button("换一组随机种子").clicked() {
             actions.push(Action::RerollSeed);
             ui.close();
