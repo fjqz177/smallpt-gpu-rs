@@ -1,0 +1,36 @@
+[package]
+name = "smallpt-gpu-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "用 Rust 重写的 SmallptGPU 教学级路径追踪演示：wgpu 计算着色器 + egui 中文界面"
+license = "MIT"
+readme = "README.md"
+keywords = ["path-tracing", "wgpu", "ray-tracing", "egui", "smallpt"]
+categories = ["graphics", "rendering"]
+
+# 这个项目是一个桌面可执行程序，不发布到 crates.io。
+publish = false
+
+[dependencies]
+
+[profile.dev]
+# 路径追踪在完全未优化的 debug 构建里会慢到无法交互。
+# 只把优化级别提到 1：保留调试断言，同时让 CPU 参考实现与纯 Rust 逻辑跑得动。
+opt-level = 1
+
+[profile.dev.package."*"]
+# 第三方依赖（wgpu、egui 等）在开发时也开优化，拖滑条才跟手。
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+# 教学项目坚持安全 Rust：整个 crate 禁止 unsafe。
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
