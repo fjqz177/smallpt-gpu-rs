@@ -1,0 +1,401 @@
+//! 相机：把屏幕上的像素变成一条穿过场景的射线。
+//!
+//! # 和原版保持一致的三件事
+//!
+//! 1. **坐标系**：世界空间右手系，`+Y` 朝上，相机默认看向 `-Z`。
+//! 2. **视场缩放**：原版 SmallptGPU 把「45° 换算成弧度」后**直接**当作成像平面的
+//!    缩放系数（而不是先取 `tan(半视角)`）。本项目为了保真沿用这个公式：
+//!    `平面半高 = fov_radians`，`平面半宽 = fov_radians * 宽 / 高`。
+//!    所以标称 45° 对应的实际垂直半视角约为 `atan(0.785/2) ≈ 21.4°`。
+//! 3. **起点前移**：原版把相机射线的起点沿方向前移 `0.1`，避免求交立刻撞到
+//!    相机所在位置的几何体。这个常量也保留在 [`CAMERA_RAY_START_OFFSET`]。
+//!
+//! # 我们做的改进
+//!
+//! - 原版像素坐标的原点在左下（GLUT 的 `glDrawPixels`），我们统一改成
+//!   **左上角原点**，与 PNG、egui 贴图的约定一致；`y` 方向因此取负号。
+//! - 增加 `fov_degrees` 字段，允许界面调节视野；默认仍是 45。
+//! - 相机几乎正对天顶/地底时，叉积会退化。这里提供了备用参考上方向。
+
+use crate::math::{Ray, Vec3};
+
+/// 默认视场角（沿用原版的 45°）。
+pub const DEFAULT_FOV_DEGREES: f32 = 45.0;
+/// 原版为了避免自相交，把相机射线起点沿方向前移的距离。
+pub const CAMERA_RAY_START_OFFSET: f32 = 0.1;
+/// 相机俯仰角的上限：约 89°，避免「正对头顶」导致朝向信息丢失。
+pub const MAX_PITCH_DEGREES: f32 = 89.0;
+
+/// 可编辑的相机参数：从哪看、看向哪、视野多大。
+///
+/// 注意这里只保存**用户输入的参数**；方向向量等派生数据每次用 [`Camera::basis`]
+/// 或 [`Camera::axes`] 计算，避免出现「改了 target 却忘了同步 dir」的旧式 bug。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Camera {
+    /// 相机位置（眼睛的位置）。
+    pub origin: Vec3,
+    /// 相机注视的点。
+    pub target: Vec3,
+    /// 标称视场角（度），默认 45；含义见模块文档。
+    pub fov_degrees: f32,
+}
+
+/// 相机在某个分辨率下的完整成像参数。
+///
+/// `right` / `up` **已经包含**视场与宽高比缩放，直接参与光线方向的线性组合：
+///
+/// ```text
+/// 平面坐标 kcx, kcy ∈ [-0.5, 0.5]
+/// 方向 = forward + right * kcx + up * kcy
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraBasis {
+    /// 射线起点偏移前的位置（相机位置）。
+    pub origin: Vec3,
+    /// 单位前向向量。
+    pub forward: Vec3,
+    /// 已缩放的「右」向量：长度 = 弧度制 fov * 宽 / 高。
+    pub right: Vec3,
+    /// 已缩放的「上」向量：长度 = 弧度制 fov。
+    pub up: Vec3,
+    /// 渲染目标宽度（像素）。
+    pub width: u32,
+    /// 渲染目标高度（像素）。
+    pub height: u32,
+}
+
+/// 未缩放的相机单位轴，主要用于相机移动与旋转操作。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraAxes {
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+}
+
+impl Camera {
+    /// 用起点、注视点和默认 45° 视野创建一个相机。
+    pub fn new(origin: Vec3, target: Vec3) -> Self {
+        Self {
+            origin,
+            target,
+            fov_degrees: DEFAULT_FOV_DEGREES,
+        }
+    }
+
+    /// 把相机注视方向投影到当前宽高比的成像平面上，得到渲染用的基向量。
+    ///
+    /// 宽高为 0 时会被收拢为 1，避免除零；真实渲染调用方应当保证分辨率非零。
+    pub fn basis(&self, width: u32, height: u32) -> CameraBasis {
+        let width = width.max(1);
+        let height = height.max(1);
+        let axes = self.axes();
+        let fov_radians = self.fov_degrees.to_radians();
+
+        // 复刻原版：x = normalize(cross(dir, up)) * (width * fov / height)；
+        // y = normalize(cross(x, dir)) * fov。cross(x, dir) 与 x 的长度无关，
+        // 所以先归一化 right 再缩放，结果完全一致。
+        let right = axes.right * (width as f32 * fov_radians / height as f32);
+        let up = axes.up * fov_radians;
+
+        CameraBasis {
+            origin: self.origin,
+            forward: axes.forward,
+            right,
+            up,
+            width,
+            height,
+        }
+    }
+
+    /// 计算不带视场缩放的三个单位轴。
+    ///
+    /// 这里包含退化保护：如果相机恰好正对 `+Y` 或 `-Y`，用 `+Z` 作为备用参考方向，
+    /// 仍然能得到互相垂直的三根轴，而不是 NaN。
+    pub fn axes(&self) -> CameraAxes {
+        let forward = (self.target - self.origin).normalized_or_zero();
+        let mut right_raw = forward.cross(Vec3::Y);
+        if right_raw.length_sq() < 1.0e-12 {
+            // 正上 / 正下方：换一根参考「上」方向。
+            right_raw = forward.cross(Vec3::Z);
+        }
+        let right = right_raw.normalize();
+        let up = right.cross(forward).normalize();
+        CameraAxes { forward, right, up }
+    }
+
+    /// 同时平移相机位置和注视点（保持朝向不变）。
+    pub fn translate(&mut self, delta: Vec3) {
+        self.origin += delta;
+        self.target += delta;
+    }
+
+    /// 以相机自身为参考系移动：`forward` 沿视线、`right` 向右、`up` 沿世界 Y 轴。
+    ///
+    /// 注意这里的向上移动用的是**世界 Y 轴**（和原版 `r` / `f` 键以及
+    /// `PageUp/PageDown` 的习惯一致），而不是俯仰后的局部上方向。
+    pub fn fly(&mut self, forward: f32, right: f32, up: f32) {
+        let axes = self.axes();
+        let delta = axes.forward * forward + axes.right * right + Vec3::Y * up;
+        self.translate(delta);
+    }
+
+    /// 原地环顾：转动注视点，相机位置不动。
+    ///
+    /// - `yaw_radians > 0`：向左转（从 +Y 俯视是逆时针）；
+    /// - `pitch_radians > 0`：抬头。
+    ///
+    /// 俯仰会被限制在 ±[`MAX_PITCH_DEGREES`]，不会翻过头顶。
+    pub fn look(&mut self, yaw_radians: f32, pitch_radians: f32) {
+        let distance = (self.target - self.origin).length();
+        let forward = rotated_forward(self.axes().forward, yaw_radians, pitch_radians);
+        self.target = self.origin + forward * distance;
+    }
+
+    /// 绕着注视点公转：注视点保持不动，相机位置沿球面移动。
+    ///
+    /// 旋转量与 [`Camera::look`] 相同，因此右拖动时视觉方向的变化是一致的，
+    /// 区别只是「转眼睛」还是「绕物体走」。
+    pub fn orbit(&mut self, yaw_radians: f32, pitch_radians: f32) {
+        let distance = (self.target - self.origin).length();
+        let forward = rotated_forward(self.axes().forward, yaw_radians, pitch_radians);
+        self.origin = self.target - forward * distance;
+    }
+
+    /// 在屏幕平面里平移：`right_amount` 向右、`up_amount` 向上（单位与场景一致）。
+    pub fn pan(&mut self, right_amount: f32, up_amount: f32) {
+        let axes = self.axes();
+        self.translate(axes.right * right_amount + axes.up * up_amount);
+    }
+
+    /// 拉近 / 推远相机：`factor > 0` 朝目标前进，`factor < 0` 后退。
+    ///
+    /// `factor` 是当前相机到目标距离的比例；例如 0.1 表示走完距离的 10%。
+    /// 最多走到离目标还差原距离的 1%，避免穿过注视点。
+    pub fn dolly(&mut self, factor: f32) {
+        let offset = self.target - self.origin;
+        let distance = offset.length();
+        if distance <= 1.0e-6 {
+            return;
+        }
+        let clamped = factor.clamp(-0.98, 0.98);
+        self.origin += offset * clamped;
+    }
+
+    /// 原地旋转相机而不改变位置与距离的辅助函数（供 UI 的拖拽操作复用）。
+    ///
+    /// 返回的是旋转后的单位前向向量。
+    pub fn rotate_forward(&self, yaw_radians: f32, pitch_radians: f32) -> Vec3 {
+        rotated_forward(self.axes().forward, yaw_radians, pitch_radians)
+    }
+}
+
+impl CameraBasis {
+    /// 生成穿过像素 `(x, y)` 的相机射线。
+    ///
+    /// - `(x, y)` 是**左上角为原点**的像素坐标，`x ∈ [0, width)`、`y ∈ [0, height)`；
+    /// - `jitter_x` / `jitter_y` 是像素内的偏移，取值范围 `[-0.5, 0.5]`。
+    ///   渲染时传入随机抖动实现抗锯齿；鼠标拾取时传 `0.0` 取像素中心；
+    /// - 先按原版公式把起点沿未归一化方向前移 0.1，再归一化方向。
+    pub fn ray(&self, x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
+        let inv_width = 1.0 / self.width as f32;
+        let inv_height = 1.0 / self.height as f32;
+
+        // 像素中心在 [-0.5, 0.5] 的成像平面里的位置。
+        // 原版 y 轴向上（画面底行 y=0），这里 y 轴向下（顶行 y=0），故取反。
+        let kcx = (x as f32 + 0.5 + jitter_x) * inv_width - 0.5;
+        let kcy = 0.5 - (y as f32 + 0.5 + jitter_y) * inv_height;
+
+        let direction = self.forward + self.right * kcx + self.up * kcy;
+        let origin = self.origin + direction * CAMERA_RAY_START_OFFSET;
+        Ray::new(origin, direction.normalize())
+    }
+}
+
+/// 把前向向量绕世界 Y 轴转 `yaw`，再绕相机的「右」轴转 `pitch`（受俯仰上限约束）。
+fn rotated_forward(forward: Vec3, yaw_radians: f32, pitch_radians: f32) -> Vec3 {
+    let forward = forward.normalized_or_zero();
+    let yawed = rotate_about_y(forward, yaw_radians);
+
+    // 计算偏航后相机的右轴。正对天顶/地底时叉积退化，用 +X 兜底。
+    let mut right = yawed.cross(Vec3::Y);
+    if right.length_sq() < 1.0e-12 {
+        right = Vec3::X;
+    }
+    let right = right.normalize();
+
+    let elevation = yawed.y.clamp(-1.0, 1.0).asin();
+    let limit = MAX_PITCH_DEGREES.to_radians();
+    let target_elevation = (elevation + pitch_radians).clamp(-limit, limit);
+    let effective_pitch = target_elevation - elevation;
+
+    rotate_about_axis(yawed, right, effective_pitch).normalize()
+}
+
+/// 绕 +Y 轴按右手定则旋转（对向量做主动旋转）。
+fn rotate_about_y(v: Vec3, angle: f32) -> Vec3 {
+    let (sin, cos) = angle.sin_cos();
+    Vec3::new(cos * v.x + sin * v.z, v.y, -sin * v.x + cos * v.z)
+}
+
+/// 罗德里格斯旋转公式：把 `v` 绕单位轴 `axis` 旋转 `angle` 弧度。
+fn rotate_about_axis(v: Vec3, axis: Vec3, angle: f32) -> Vec3 {
+    let (sin, cos) = angle.sin_cos();
+    v * cos + axis.cross(v) * sin + axis * (axis.dot(v) * (1.0 - cos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_near(a: f32, b: f32) {
+        assert!((a - b).abs() < 1.0e-4, "{a} 与 {b} 不接近");
+    }
+
+    fn assert_vec_near(a: Vec3, b: Vec3) {
+        assert!((a - b).length() < 1.0e-4, "{a:?} 与 {b:?} 不接近");
+    }
+
+    fn test_camera() -> Camera {
+        // 从 +Z 方向看向原点，和 Cornell 盒的朝向同类，便于心算。
+        Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO)
+    }
+
+    #[test]
+    fn axes_are_orthonormal_and_follow_handedness() {
+        let axes = test_camera().axes();
+        assert_vec_near(axes.forward, Vec3::new(0.0, 0.0, -1.0));
+        assert_vec_near(axes.right, Vec3::X);
+        assert_vec_near(axes.up, Vec3::Y);
+        assert_near(axes.forward.length(), 1.0);
+        assert_near(axes.right.length(), 1.0);
+        assert_near(axes.up.length(), 1.0);
+        assert_near(axes.forward.dot(axes.right), 0.0);
+    }
+
+    #[test]
+    fn basis_matches_original_fov_and_aspect_scaling() {
+        let camera = Camera::new(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+        let basis = camera.basis(800, 600);
+        let fov = DEFAULT_FOV_DEGREES.to_radians();
+
+        // 与原版公式一致：right 长度 = fov * width / height，up 长度 = fov。
+        assert_near(basis.right.length(), fov * 800.0 / 600.0);
+        assert_near(basis.up.length(), fov);
+        assert_near(basis.right.dot(basis.up), 0.0);
+    }
+
+    #[test]
+    fn center_ray_points_forward_and_corner_rays_span_the_plane() {
+        let camera = test_camera();
+        // 用奇数分辨率，让 (400, 300) 恰好落在正中间的像素中心上。
+        let basis = camera.basis(801, 601);
+        let center = basis.ray(400, 300, 0.0, 0.0);
+        assert_vec_near(center.direction, Vec3::new(0.0, 0.0, -1.0));
+
+        // 起点被前移了 0.1，方向是单位向量。
+        assert_near(center.origin.z, 5.0 - CAMERA_RAY_START_OFFSET);
+        assert_near(center.direction.length(), 1.0);
+
+        let top = basis.ray(400, 0, 0.0, 0.0);
+        let bottom = basis.ray(400, 600, 0.0, 0.0);
+        let left = basis.ray(0, 300, 0.0, 0.0);
+        let right = basis.ray(800, 300, 0.0, 0.0);
+        assert!(top.direction.y > 0.0, "原点在左上角，顶部像素应朝上");
+        assert!(bottom.direction.y < 0.0);
+        assert!(left.direction.x < 0.0);
+        assert!(right.direction.x > 0.0);
+        assert!(top.direction.y.abs() < 0.5, "原版视场比 90° 窄得多");
+    }
+
+    #[test]
+    fn pixel_jitter_stays_inside_the_pixel_footprint() {
+        let basis = test_camera().basis(640, 480);
+        let center = basis.ray(100, 100, 0.0, 0.0);
+        // 偏移 ±0.5 应恰好到相邻像素中心之间的边界，不会越界到更远的像素。
+        let up = basis.ray(100, 100, 0.0, -0.5);
+        let down = basis.ray(100, 100, 0.0, 0.5);
+        assert!(up.direction.y > center.direction.y);
+        assert!(down.direction.y < center.direction.y);
+    }
+
+    #[test]
+    fn look_rotates_target_but_keeps_origin_and_distance() {
+        let mut camera = test_camera();
+        let before = camera.clone();
+        camera.look(90.0_f32.to_radians(), 0.0);
+        assert_vec_near(camera.origin, before.origin);
+        assert_near(
+            (camera.target - camera.origin).length(),
+            (before.target - before.origin).length(),
+        );
+        // 向右转 90°（正 yaw 是向左）之前先验证正方向：朝 -X。
+        assert_vec_near(camera.axes().forward, Vec3::new(-1.0, 0.0, 0.0));
+
+        let mut up = test_camera();
+        up.look(0.0, 30.0_f32.to_radians());
+        assert!(up.axes().forward.y > 0.4);
+        assert_near(up.axes().forward.length(), 1.0);
+    }
+
+    #[test]
+    fn pitch_is_clamped_before_flipping_overhead() {
+        let mut camera = test_camera();
+        camera.look(0.0, 10.0);
+        let forward = camera.axes().forward;
+        assert!(forward.y <= MAX_PITCH_DEGREES.to_radians().sin() + 1.0e-4);
+        assert!(forward.y > 0.99);
+        assert!(forward.z < 0.0, "仍应面向前方，而不是翻到背面");
+    }
+
+    #[test]
+    fn orbit_keeps_target_and_distance() {
+        let mut camera = test_camera();
+        let target = camera.target;
+        let distance = (camera.target - camera.origin).length();
+        camera.orbit(45.0_f32.to_radians(), 0.0);
+        assert_eq!(camera.target, target);
+        assert_near((camera.target - camera.origin).length(), distance);
+        assert!(camera.origin.x > 0.0 || camera.origin.z > 0.0);
+        assert_near(camera.axes().forward.length(), 1.0);
+    }
+
+    #[test]
+    fn fly_translate_and_pan_move_both_points_consistently() {
+        let mut camera = test_camera();
+        camera.fly(2.0, 1.0, 0.5);
+        assert_vec_near(camera.origin, Vec3::new(1.0, 0.5, 3.0));
+        assert_vec_near(camera.target, Vec3::new(1.0, 0.5, -2.0));
+
+        let mut panned = test_camera();
+        panned.pan(2.0, 3.0);
+        assert_vec_near(panned.origin, Vec3::new(2.0, 3.0, 5.0));
+
+        let mut walked = test_camera();
+        walked.dolly(0.2);
+        assert_near(walked.origin.z, 4.0);
+        assert_eq!(walked.target, Vec3::ZERO);
+    }
+
+    #[test]
+    fn vertical_camera_does_not_produce_nan() {
+        let camera = Camera::new(Vec3::ZERO, Vec3::Y);
+        let basis = camera.basis(100, 100);
+        assert!(basis.right.is_finite() && basis.up.is_finite());
+        assert_near(basis.right.length(), 45.0_f32.to_radians());
+        let ray = basis.ray(50, 50, 0.0, 0.0);
+        assert!(ray.direction.is_finite());
+        assert_near(ray.direction.length(), 1.0);
+
+        let camera_down = Camera::new(Vec3::ZERO, -Vec3::Y);
+        assert!(camera_down.basis(100, 100).right.is_finite());
+    }
+
+    #[test]
+    fn fov_changes_how_wide_the_image_plane_is() {
+        let mut camera = test_camera();
+        let narrow = camera.basis(400, 400).right.length();
+        camera.fov_degrees = 90.0;
+        let wide = camera.basis(400, 400).right.length();
+        assert_near(wide / narrow, 2.0);
+    }
+}
