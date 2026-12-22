@@ -8,9 +8,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app;
 pub mod camera;
+pub mod history;
 pub mod math;
 pub mod render;
 pub mod rng;
 pub mod sampling;
 pub mod scene;
+pub mod ui;

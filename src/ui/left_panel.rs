@@ -1,0 +1,439 @@
+//! 左侧栏：「场景」与「球体」两个页签。
+//!
+//! 把「换场景」和「改球体」分成两个页签，是为了在有限的侧栏高度里给
+//! 球体列表和属性编辑器留出足够空间；在画面中点击球体时会自动切到「球体」页。
+
+use eframe::egui::{self, RichText, Sense, TextEdit, Ui, Vec2};
+
+use super::theme::*;
+use super::widgets::{self, UiExt};
+use crate::app::{Action, LeftTab, SceneSource, SmallptApp};
+use crate::math::Vec3;
+use crate::scene::Material;
+use crate::scene::library::BUILTIN_SCENES;
+
+/// 画完整左侧栏，返回本帧触发的动作。
+pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
+    let mut actions = Vec::new();
+    tabs(app, ui);
+    ui.add_space(4.0);
+    match app.left_tab {
+        LeftTab::Scene => scene_tab(app, ui, &mut actions),
+        LeftTab::Objects => objects_tab(app, ui, &mut actions),
+    }
+    actions
+}
+
+fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
+    let gap = ui.spacing().item_spacing.x;
+    let width = ((ui.available_width() - gap) / 2.0).max(60.0);
+    let objects_label = format!("球体 · {}", app.scene.spheres.len());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (tab, label) in [
+            (LeftTab::Scene, "场景".to_owned()),
+            (LeftTab::Objects, objects_label),
+        ] {
+            let selected = app.left_tab == tab;
+            let button =
+                egui::Button::new(RichText::new(label).size(13.0).strong()).selected(selected);
+            if ui.add_sized([width, 30.0], button).clicked() {
+                app.left_tab = tab;
+            }
+        }
+    });
+}
+
+// ============================================================================
+// 场景页签
+// ============================================================================
+
+fn scene_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    widgets::section_title(ui, "当前场景");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(&app.scene_title)
+                .size(18.0)
+                .strong()
+                .color(TEXT),
+        );
+        if app.is_modified() {
+            widgets::pill(ui, "已修改", ACCENT);
+        }
+    });
+    ui.label(RichText::new(&app.scene_blurb).size(12.0).color(TEXT_MUTED));
+    ui.add_space(5.0);
+    scene_stats(app, ui);
+    ui.add_space(9.0);
+
+    widgets::section_title(ui, "切换内置场景");
+    let gap = ui.spacing().item_spacing.x;
+    let cell_width = ((ui.available_width() - gap) / 2.0).max(80.0);
+    for chunk in BUILTIN_SCENES.chunks(2) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for entry in chunk {
+                let selected = matches!(
+                    &app.scene_source,
+                    SceneSource::Builtin(id) if *id == entry.id
+                );
+                let button = egui::Button::new(RichText::new(entry.short_title).size(12.5))
+                    .selected(selected);
+                if ui
+                    .add_sized([cell_width, 30.0], button)
+                    .on_hover_text(format!("{}\n{}", entry.title, entry.blurb))
+                    .clicked()
+                {
+                    actions.push(Action::LoadBuiltin(entry.id));
+                }
+            }
+        });
+    }
+
+    if let SceneSource::File(path) = &app.scene_source {
+        ui.add_space(4.0);
+        widgets::pill(ui, "外部 .scn 文件", BLUE);
+        widgets::hint(ui, &path.display().to_string());
+    }
+
+    ui.add_space(9.0);
+    if ui
+        .add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new("打开 .scn 文件…"),
+        )
+        .clicked()
+    {
+        actions.push(Action::RequestOpenScene);
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let width = ((ui.available_width() - gap) / 2.0).max(60.0);
+        let restore = ui
+            .add_enabled_ui(app.is_modified(), |ui| {
+                ui.add_sized([width, 27.0], egui::Button::new("还原场景"))
+            })
+            .inner
+            .clicked();
+        if restore {
+            actions.push(Action::RestoreScene);
+        }
+        let reset_view = ui
+            .add_enabled_ui(app.is_modified(), |ui| {
+                ui.add_sized([width, 27.0], egui::Button::new("恢复初始视角"))
+            })
+            .inner
+            .clicked();
+        if reset_view {
+            actions.push(Action::ResetView);
+        }
+    });
+
+    ui.add_space(10.0);
+    widgets::card(ui, |ui| {
+        ui.label(
+            RichText::new("关于这些场景")
+                .size(12.5)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(2.0);
+        widgets::hint(
+            ui,
+            "6 个内置场景的 .scn 文本与原版 SmallptGPU 逐字节一致。世界里只有球体——房间的墙、地板和天花板，其实都是半径一万的巨型球面。切换内置场景会重置编辑历史与采样。",
+        );
+    });
+}
+
+fn scene_stats(app: &SmallptApp, ui: &mut Ui) {
+    let total = app.scene.spheres.len();
+    let lights = app.scene.emissive_count();
+    ui.horizontal(|ui| {
+        widgets::pill(ui, &format!("{total} 个球体"), TEXT);
+        widgets::pill(ui, &format!("{lights} 个光源"), ACCENT);
+    });
+    ui.horizontal(|ui| {
+        for material in Material::ALL {
+            let count = app
+                .scene
+                .spheres
+                .iter()
+                .filter(|sphere| sphere.material == material)
+                .count();
+            if count > 0 {
+                widgets::pill(
+                    ui,
+                    &format!("{} {count}", material.label()),
+                    material_color(material),
+                );
+            }
+        }
+    });
+}
+
+// ============================================================================
+// 球体页签
+// ============================================================================
+
+fn objects_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    // 球体编辑器内容较多：外层滚动保证「微调步长」与快捷键提示在小窗口里也够得着；
+    // 内层（球体列表）是独立的滚动区，滚轮会先滚列表，到头后再滚外层。
+    egui::ScrollArea::vertical()
+        .id_salt("objects_tab_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| objects_tab_contents(app, ui, actions));
+}
+
+fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        ui.add(
+            TextEdit::singleline(&mut app.sphere_filter)
+                .hint_text("筛选：编号或材质，如 7、镜面")
+                .desired_width(f32::INFINITY),
+        );
+        if !app.sphere_filter.is_empty() && ui.small_button("清除").clicked() {
+            app.sphere_filter.clear();
+        }
+    });
+    widgets::hint(ui, "在列表或画面中点击可选中球体；[ / ] 前后切换。");
+    ui.add_space(3.0);
+
+    let needle = app.sphere_filter.trim().to_lowercase();
+    let filtered: Vec<usize> = app
+        .scene
+        .spheres
+        .iter()
+        .enumerate()
+        .filter(|(index, sphere)| {
+            needle.is_empty()
+                || index.to_string().contains(&needle)
+                || sphere.material.label().to_lowercase().contains(&needle)
+        })
+        .map(|(index, _)| index)
+        .collect();
+
+    let selected_now = app.selected_sphere;
+    let mut reveal = app.reveal_selected;
+    let mut clicked_row: Option<usize> = None;
+    {
+        let spheres = &app.scene.spheres;
+        let filtered_ref = &filtered;
+        egui::ScrollArea::vertical()
+            .id_salt("sphere_list")
+            .max_height(160.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if filtered_ref.is_empty() {
+                    ui.label(
+                        RichText::new("没有符合筛选条件的球体")
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                    );
+                    return;
+                }
+                for &index in filtered_ref {
+                    let sphere = &spheres[index];
+                    let selected = selected_now == Some(index);
+                    let dot_color = if sphere.is_emissive() {
+                        ACCENT
+                    } else {
+                        material_color(sphere.material)
+                    };
+                    let response = ui
+                        .horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 3.0, dot_color);
+                            ui.selectable_label(
+                                selected,
+                                RichText::new(format!(
+                                    "#{index}  {}  ·  r {:.2}",
+                                    sphere.material.label(),
+                                    sphere.radius
+                                ))
+                                .size(12.5)
+                                .color(if selected {
+                                    ACCENT_BRIGHT
+                                } else {
+                                    TEXT
+                                }),
+                            )
+                            .on_hover_text(format!(
+                                "球心 ({:.2}, {:.2}, {:.2}){}\n材质：{}",
+                                sphere.center.x,
+                                sphere.center.y,
+                                sphere.center.z,
+                                if sphere.is_emissive() {
+                                    "  ·  发光"
+                                } else {
+                                    ""
+                                },
+                                sphere.material.description()
+                            ))
+                        })
+                        .inner;
+                    if reveal && selected {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                        reveal = false;
+                    }
+                    if response.clicked() {
+                        clicked_row = Some(index);
+                    }
+                }
+            });
+    }
+    if let Some(index) = clicked_row {
+        app.selected_sphere = Some(index);
+    }
+    app.reveal_selected = false;
+
+    ui.add_space(6.0);
+    widgets::section_title(ui, "选中球体");
+    let Some(index) = app.selected_sphere else {
+        widgets::card(ui, |ui| {
+            ui.label(
+                RichText::new("还没有选中球体")
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.add_space(2.0);
+            widgets::hint(
+                ui,
+                "在列表里点一个球，或者直接在画面里左键点击球体——选中的球会在画面上出现一个琥珀色瞄准圈。",
+            );
+        });
+        return;
+    };
+    if index >= app.scene.spheres.len() {
+        app.selected_sphere = None;
+        return;
+    }
+    let original_sphere = app.pristine.spheres.get(index).cloned();
+    let sphere = &mut app.scene.spheres[index];
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("球体 #{index}"))
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        widgets::pill(ui, sphere.material.label(), material_color(sphere.material));
+        if sphere.is_emissive() {
+            widgets::pill(ui, "光源", ACCENT);
+        }
+    });
+    ui.add_space(2.0);
+
+    // ---------- 材质 ----------
+    ui.label(RichText::new("材质").size(12.0).color(TEXT_MUTED));
+    ui.horizontal(|ui| {
+        for material in Material::ALL {
+            let selected = sphere.material == material;
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(material.label()).size(12.5))
+                        .selected(selected),
+                )
+                .on_hover_text(material.description())
+                .clicked()
+            {
+                sphere.material = material;
+            }
+        }
+    });
+    widgets::hint(ui, sphere.material.description());
+    ui.add_space(5.0);
+
+    // ---------- 半径与球心 ----------
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("半径").size(12.5).color(TEXT_MUTED));
+        ui.add(
+            egui::DragValue::new(&mut sphere.radius)
+                .speed(0.1)
+                .range(0.01..=100_000.0)
+                .max_decimals(2),
+        );
+    });
+    ui.label(RichText::new("球心").size(12.5).color(TEXT_MUTED));
+    ui.vec3_row(&mut sphere.center, 0.5, -100_000.0..=100_000.0, 2);
+    ui.add_space(5.0);
+
+    // ---------- 颜色 ----------
+    ui.label(
+        RichText::new("颜色（反照率 / 染色）")
+            .size(12.5)
+            .color(TEXT_MUTED),
+    );
+    let mut rgb = sphere.color.to_array();
+    ui.horizontal(|ui| {
+        if ui.color_edit_button_rgb(&mut rgb).changed() {
+            sphere.color = Vec3::from_array(rgb);
+        }
+        ui.label(
+            RichText::new(format!(
+                "R {:.2}   G {:.2}   B {:.2}",
+                rgb[0], rgb[1], rgb[2]
+            ))
+            .size(11.5)
+            .color(TEXT_MUTED),
+        );
+    });
+    ui.add_space(5.0);
+
+    // ---------- 自发光 ----------
+    ui.label(
+        RichText::new("自发光（0 = 不发光）")
+            .size(12.5)
+            .color(TEXT_MUTED),
+    );
+    ui.vec3_row(&mut sphere.emission, 0.2, 0.0..=100.0, 2);
+    let emissive = sphere.is_emissive();
+    ui.horizontal(|ui| {
+        if emissive {
+            if ui.small_button("熄灭").clicked() {
+                sphere.emission = Vec3::ZERO;
+            }
+            ui.label(
+                RichText::new("这个球体同时是一盏灯")
+                    .size(11.0)
+                    .color(ACCENT),
+            );
+        } else if ui.small_button("设为白光 12").clicked() {
+            sphere.emission = Vec3::splat(12.0);
+        }
+    });
+    ui.add_space(5.0);
+    ui.separator();
+    ui.add_space(3.0);
+
+    // ---------- 快捷操作与微调步长 ----------
+    ui.horizontal(|ui| {
+        if ui.button("聚焦选中 (F)").clicked() {
+            actions.push(Action::FocusSelected);
+        }
+        let changed = original_sphere
+            .as_ref()
+            .is_some_and(|original| original != sphere);
+        if ui
+            .add_enabled(changed, egui::Button::new("恢复此球"))
+            .on_hover_text("把这个球恢复成场景刚加载时的参数，不影响其他球体")
+            .clicked()
+            && let Some(original) = original_sphere
+        {
+            *sphere = original;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("微调步长").size(12.0).color(TEXT_MUTED));
+        ui.add(
+            egui::DragValue::new(&mut app.nudge_step)
+                .speed(0.05)
+                .range(0.05..=50.0)
+                .max_decimals(2),
+        );
+    });
+    widgets::hint(ui, "Shift + 方向键：在画面平面内移动所选球体");
+    widgets::hint(ui, "Shift + PgUp / PgDn：沿世界 Y 轴上下移动");
+}

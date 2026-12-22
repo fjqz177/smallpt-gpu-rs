@@ -1,0 +1,264 @@
+//! 浮窗：快捷键帮助、关于、错误提示与底部 Toast。
+
+use std::cell::Cell;
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2,
+};
+
+use super::theme::*;
+use super::widgets::{self, shortcut_row};
+use crate::app::{SmallptApp, ToastTone};
+
+/// 绘制所有当前打开的浮窗。
+pub fn show(app: &mut SmallptApp, ctx: &egui::Context) {
+    show_help(app, ctx);
+    show_about(app, ctx);
+    show_error(app, ctx);
+    show_toast(app, ctx);
+}
+
+fn show_help(app: &mut SmallptApp, ctx: &egui::Context) {
+    if !app.help_open {
+        return;
+    }
+    let mut open = true;
+    let close_clicked = Cell::new(false);
+    let window_height = (ctx.content_rect().height() - 100.0).clamp(360.0, 820.0);
+    egui::Window::new("快捷键与操作")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([660.0, window_height])
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((window_height - 120.0).max(220.0))
+                .show(ui, |ui| {
+                    help_contents(ui);
+                    ui.add_space(6.0);
+                    if ui.button("知道了").clicked() {
+                        close_clicked.set(true);
+                    }
+                });
+        });
+    if !open || close_clicked.get() {
+        app.help_open = false;
+    }
+}
+
+fn help_contents(ui: &mut Ui) {
+    ui.label(
+        RichText::new("新的操作方式")
+            .size(20.0)
+            .strong()
+            .color(TEXT),
+    );
+    ui.add_space(2.0);
+    widgets::hint(
+        ui,
+        "与原版相比，我们保留「WASD 飞行 + 方向键环顾」的直觉，但把选球、编辑、撤销、保存都重新设计成了更一致的现代桌面操作。所有单键快捷键只在输入框没有聚焦时生效。",
+    );
+    ui.add_space(6.0);
+
+    widgets::section_title(ui, "相机与鼠标");
+    shortcut_row(
+        ui,
+        &["W", "A", "S", "D"],
+        "前进 / 后退、左右平移（按住 Shift 提速 3 倍）",
+    );
+    shortcut_row(ui, &["Q", "E"], "下降 / 上升（沿世界 Y 轴）");
+    shortcut_row(ui, &["方向键"], "原地环顾：← → 转向、↑ ↓ 抬头 / 低头");
+    shortcut_row(ui, &["右键拖动"], "绕注视点轨道环绕");
+    shortcut_row(ui, &["中键拖动"], "平移相机（也可以 Shift + 右键拖动）");
+    shortcut_row(ui, &["滚轮"], "朝注视点推近 / 拉远");
+    shortcut_row(ui, &["Home"], "恢复场景的初始视角");
+    ui.add_space(6.0);
+
+    widgets::section_title(ui, "选择与编辑球体");
+    shortcut_row(
+        ui,
+        &["左键单击画面"],
+        "拾取并选中球体，自动切到左侧「球体」页",
+    );
+    shortcut_row(ui, &["[", "]"], "选择上一个 / 下一个球体");
+    shortcut_row(ui, &["F"], "把相机聚焦到选中的球体");
+    shortcut_row(ui, &["Shift", "方向键"], "在画面平面内微调选中球体的位置");
+    shortcut_row(ui, &["Shift", "PgUp / PgDn"], "沿世界 Y 轴移动选中的球体");
+    shortcut_row(
+        ui,
+        &["Ctrl+Z"],
+        "撤销上一步（450ms 内的连续拖动合并为一步）",
+    );
+    shortcut_row(ui, &["Ctrl+Y"], "重做（也可以 Ctrl+Shift+Z）");
+    shortcut_row(ui, &["Esc"], "关闭弹窗 → 退出专注模式 → 取消选择");
+    ui.add_space(6.0);
+
+    widgets::section_title(ui, "渲染");
+    shortcut_row(ui, &["Space"], "暂停 / 继续渲染；已达标时则从头开始");
+    shortcut_row(ui, &["R"], "清空累积，从样本 0 重新开始采样");
+    shortcut_row(ui, &["单步 +1 样本"], "暂停时在右侧点按，只追加一个新样本");
+    shortcut_row(
+        ui,
+        &["目标采样数"],
+        "设为 0 表示无限细化；达到目标会自动暂停",
+    );
+    ui.add_space(6.0);
+
+    widgets::section_title(ui, "文件与视图");
+    shortcut_row(ui, &["Ctrl+S"], "把当前显示画面保存成 PNG");
+    shortcut_row(ui, &["Ctrl+O"], "打开磁盘上的 .scn 场景文件");
+    shortcut_row(ui, &["Ctrl+B"], "切换专注模式（隐藏左右侧栏）");
+    shortcut_row(ui, &["H / F1"], "打开 / 关闭本快捷键表");
+    shortcut_row(ui, &["Ctrl+Q"], "退出程序");
+    ui.add_space(6.0);
+
+    widgets::card(ui, |ui| {
+        ui.label(
+            RichText::new("与 C++ 原版的键位区别")
+                .size(12.5)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(2.0);
+        widgets::hint(
+            ui,
+            "原版用 +/- 选球、数字键移球、PageUp/PageDown 移注视点、n/m/v/b 调多设备权重。Rust 版改成了：列表/画面点选 + [ ] 切换、Shift+方向键移球；每台设备的权重不再是手工参数——单 GPU 渐进渲染由自适应帧预算调度；色调映射与采样统计则放进了右侧面板。",
+        );
+    });
+}
+
+fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
+    if !app.about_open {
+        return;
+    }
+    let mut open = true;
+    let close_clicked = Cell::new(false);
+    egui::Window::new("关于 SmallptGPU · Rust")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([600.0, 540.0])
+        .show(ctx, |ui| {
+            ui.label(RichText::new("SmallptGPU · Rust").size(22.0).strong().color(TEXT));
+            ui.label(
+                RichText::new("一个可以读懂的 GPU 路径追踪教学演示")
+                    .size(13.0)
+                    .color(ACCENT),
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            ui.label(RichText::new("算法血统").size(13.0).strong().color(TEXT));
+            widgets::hint(
+                ui,
+                "Kevin Beason 的 smallpt（2008）→ David Bucciarelli 的 SmallptGPU2（2009）→ smallpt-gpu-py → 本项目的 Rust 重写与全新界面。原版与移植版都采用 MIT 许可证，署名见仓库 LICENSE。",
+            );
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("这一版有什么").size(13.0).strong().color(TEXT));
+            for line in [
+                "• wgpu 30 + WGSL 计算着色器：不再需要 OpenCL SDK 或 GLUT；一条 cargo run 即可启动。",
+                "• 与 GPU 同构的 CPU 参考实现：教学、自动测试与统计对照都用它；两者的随机数顺序严格一致。",
+                "• 全新 egui 中文界面：场景卡片、球体编辑器、相机控制、色调映射、性能统计、PNG 导出与快捷键帮助。",
+                "• 保留原版算法：EPSILON 0.01、最多 7 次表面交互、45° 平面缩放、Gamma 2.2、玻璃折射率 1.5、DIFF 直接光采样。",
+            ] {
+                ui.label(RichText::new(line).size(12.5).color(TEXT));
+            }
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("外部库").size(13.0).strong().color(TEXT));
+            widgets::hint(
+                ui,
+                "eframe / egui（界面）· wgpu（计算）· bytemuck（GPU 数据布局）· image（PNG）· rfd（系统文件对话框）· anyhow / log / env_logger（错误与日志）· pollster（仅测试）。",
+            );
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new(format!("版本 {} · MIT License", env!("CARGO_PKG_VERSION")))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            if ui.button("关闭").clicked() {
+                close_clicked.set(true);
+            }
+        });
+    if !open || close_clicked.get() {
+        app.about_open = false;
+    }
+}
+
+fn show_error(app: &mut SmallptApp, ctx: &egui::Context) {
+    let Some(error) = app.error.clone() else {
+        return;
+    };
+    let mut dismissed = false;
+    egui::Window::new(error.title.as_str())
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            ui.label(RichText::new(&error.detail).size(13.0).color(TEXT));
+            ui.add_space(8.0);
+            if ui.button("知道了").clicked() {
+                dismissed = true;
+            }
+        });
+    if dismissed {
+        app.error = None;
+    }
+}
+
+fn show_toast(app: &mut SmallptApp, ctx: &egui::Context) {
+    let Some(toast) = app.toast.as_ref() else {
+        return;
+    };
+    let born = toast.born;
+    let text = toast.text.clone();
+    let tone = toast.tone;
+    let age = born.elapsed();
+    const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+    if age >= TOAST_LIFETIME {
+        app.toast = None;
+        return;
+    }
+    ctx.request_repaint_after(TOAST_LIFETIME - age);
+
+    let color = match tone {
+        ToastTone::Info => TEAL,
+        ToastTone::Success => GREEN,
+        ToastTone::Warn => ACCENT,
+    };
+
+    egui::Area::new(egui::Id::unique("smallpt_toast"))
+        .anchor(Align2::CENTER_BOTTOM, [0.0, -42.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(BG_CARD_HOVER)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 3.5, color);
+                        ui.label(RichText::new(text).size(12.5).color(TEXT));
+                    });
+                });
+        });
+}
+
+/// 供 UI 内部使用的透明色，避免各处手写。
+#[allow(dead_code)]
+const _TRANSPARENT: Color32 = Color32::TRANSPARENT;

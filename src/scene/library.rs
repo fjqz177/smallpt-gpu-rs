@@ -14,6 +14,8 @@ pub struct BuiltinScene {
     pub id: &'static str,
     /// 界面上显示的中文标题。
     pub title: &'static str,
+    /// 场景选择按钮上用的短标题（受侧栏宽度限制）。
+    pub short_title: &'static str,
     /// 一句话介绍，帮助学习者挑选场景。
     pub blurb: &'static str,
     /// 与 C++ 原版逐字节相同的 `.scn` 文本。
@@ -33,36 +35,42 @@ pub const BUILTIN_SCENES: [BuiltinScene; 6] = [
     BuiltinScene {
         id: "cornell",
         title: "康奈尔盒",
+        short_title: "康奈尔盒",
         blurb: "经典起点：红绿漫反射墙、镜面球、玻璃球，加上顶部白色面光。",
         source: include_str!("../../scenes/cornell.scn"),
     },
     BuiltinScene {
         id: "simple",
         title: "三原色球",
+        short_title: "三原色球",
         blurb: "大地面上的红、绿、蓝三颗漫反射球，头顶一盏白色灯，适合观察色溢。",
         source: include_str!("../../scenes/simple.scn"),
     },
     BuiltinScene {
         id: "caustic",
         title: "焦散 · 玻璃球",
+        short_title: "玻璃球",
         blurb: "一颗透明玻璃球把顶光折射并汇聚到地面，观察焦散的好例子。",
         source: include_str!("../../scenes/caustic.scn"),
     },
     BuiltinScene {
         id: "caustic3",
         title: "焦散 · 三色玻璃",
+        short_title: "三色玻璃",
         blurb: "红、绿、蓝三颗折射球，用来观察介质的染色与聚光。",
         source: include_str!("../../scenes/caustic3.scn"),
     },
     BuiltinScene {
         id: "cornell_large",
         title: "康奈尔盒 · 宽厅",
+        short_title: "宽厅",
         blurb: "把康奈尔盒的墙壁和相机一同拉远，看看同一套光照在更大空间里的效果。",
         source: include_str!("../../scenes/cornell_large.scn"),
     },
     BuiltinScene {
         id: "complex",
         title: "复杂花园 · 783 球",
+        short_title: "复杂花园",
         blurb: "原版自带的压力测试：由不同大小的球递归堆成的花园，只有一个发光球。",
         source: include_str!("../../scenes/complex.scn"),
     },

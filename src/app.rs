@@ -1,0 +1,963 @@
+//! 应用状态与行为：把场景编辑、GPU 渲染、撤销历史与界面粘合在一起。
+//!
+//! # 分层约定
+//!
+//! - `ui` 模块只负责「画」和收集用户操作，不直接管理 GPU 生命周期；
+//! - `app` 负责「做什么」：切场景、撤销、保存 PNG、根据脏状态重建 GPU 资源；
+//! - 渲染器 `render::gpu` 什么都不知道，只接受场景、相机、分辨率与种子。
+//!
+//! # 一次界面刷新的完整流程
+//!
+//! ```text
+//! 1. 处理键盘快捷键（相机移动、选球、撤销……）
+//! 2. 画顶部栏、左右面板、视口；编辑操作直接改 `scene` / `settings`
+//! 3. 统一处理菜单/按钮产生的 Action（打开文件、保存图片……）
+//! 4. sync_after_ui：自动发现场景变化 → 记入历史 → 上传 GPU → 清空累积
+//! 5. 推进渲染：按时间预算自适应地采样若干次，更新显示纹理
+//! ```
+//!
+//! 之所以把「场景是否改变」做成**自动比较**，而不是要求每个控件记得调用
+//! `notify_changed()`：少写很多易漏的样板代码，滑条、视角拖拽、撤销、菜单
+//! 所有入口都会走同一条同步路径。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result};
+use eframe::egui;
+use eframe::egui_wgpu;
+
+use crate::history::EditHistory;
+use crate::math::Vec3;
+use crate::render::gpu::{DEFAULT_SEED, GpuRenderer};
+use crate::render::tonemap::{DEFAULT_EXPOSURE_EV, DEFAULT_GAMMA, ToneMap};
+use crate::scene::{self, BuiltinScene, Scene};
+
+/// 初始渲染宽度（4:3，兼顾画面与交互流畅度）。
+pub(crate) const INITIAL_WIDTH: u32 = 960;
+/// 初始渲染高度。
+pub(crate) const INITIAL_HEIGHT: u32 = 720;
+/// 界面允许的最小渲染边长。
+pub(crate) const MIN_UI_DIMENSION: u32 = 160;
+/// 界面允许的最大渲染边长（GpuRenderer 本身支持到 8192）。
+pub(crate) const MAX_UI_DIMENSION: u32 = 2048;
+/// 每个样本大致占用的 GPU 帧预算（毫秒）的默认值。
+pub const DEFAULT_FRAME_BUDGET_MS: f32 = 12.0;
+
+/// 分辨率快捷预设（宽、高、说明）。
+pub(crate) const RESOLUTION_PRESETS: &[(u32, u32, &str)] = &[
+    (640, 480, "640 × 480 · 轻巧"),
+    (800, 600, "800 × 600 · 经典"),
+    (960, 720, "960 × 720 · 推荐"),
+    (1024, 768, "1024 × 768 · 原版默认"),
+    (1280, 960, "1280 × 960 · 高清"),
+    (1600, 1200, "1600 × 1200 · 大图"),
+    (1920, 1440, "1920 × 1440 · 海报"),
+];
+
+/// 左侧栏当前显示的页签。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeftTab {
+    /// 场景库：内置场景卡片、简介、统计与还原。
+    Scene,
+    /// 球体：筛选列表与选中球体的属性编辑器。
+    Objects,
+}
+
+/// 影响画面、但不需要重新采样就能生效的显示设置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DisplaySettings {
+    pub tone_map: ToneMap,
+    pub exposure_ev: f32,
+    pub gamma: f32,
+}
+
+/// 渲染设置。宽高或种子变化会重启采样；色调映射参数只影响显示；
+/// `frame_budget_ms` 只影响调度节奏。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RenderSettings {
+    pub width: u32,
+    pub height: u32,
+    pub seed: u32,
+    pub tone_map: ToneMap,
+    pub exposure_ev: f32,
+    pub gamma: f32,
+    pub frame_budget_ms: f32,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            width: INITIAL_WIDTH,
+            height: INITIAL_HEIGHT,
+            seed: DEFAULT_SEED,
+            tone_map: ToneMap::Clamp,
+            exposure_ev: DEFAULT_EXPOSURE_EV,
+            gamma: DEFAULT_GAMMA,
+            frame_budget_ms: DEFAULT_FRAME_BUDGET_MS,
+        }
+    }
+}
+
+impl RenderSettings {
+    /// 提取只需重绘显示纹理的那部分参数。
+    pub fn display(&self) -> DisplaySettings {
+        DisplaySettings {
+            tone_map: self.tone_map,
+            exposure_ev: self.exposure_ev,
+            gamma: self.gamma,
+        }
+    }
+}
+
+/// 当前场景来自哪里：内置场景 id，或用户打开的磁盘文件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SceneSource {
+    Builtin(&'static str),
+    File(PathBuf),
+}
+
+/// 提示条的语义（决定颜色）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastTone {
+    Info,
+    Success,
+    Warn,
+}
+
+/// 屏幕底部临时出现的提示消息。
+#[derive(Clone, Debug)]
+pub(crate) struct Toast {
+    pub text: String,
+    pub tone: ToastTone,
+    pub born: Instant,
+}
+
+/// 需要用户确认的错误弹窗内容。
+#[derive(Clone, Debug)]
+pub(crate) struct UiError {
+    pub title: String,
+    pub detail: String,
+}
+
+/// 界面通过按钮/菜单/快捷键发出的「动作」请求。
+///
+/// 数值编辑直接改字段；凡是需要复合操作（读写文件、切换场景、重置累积）
+/// 都走这里，统一在 `apply_action` 里处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    LoadBuiltin(&'static str),
+    RequestOpenScene,
+    RequestSavePng,
+    RestoreScene,
+    ResetView,
+    Undo,
+    Redo,
+    ResetSamples,
+    ToggleRunning,
+    StepSample,
+    FocusSelected,
+    RerollSeed,
+    ToggleFocusMode,
+    OpenHelp,
+    OpenAbout,
+    Quit,
+}
+
+/// 整个桌面应用的全部状态。
+pub struct SmallptApp {
+    // ---------- 场景与编辑历史 ----------
+    pub(crate) scene: Scene,
+    /// 场景刚加载时的原样副本（未修改），用于「还原场景 / 还原视角」以及显示「已修改」。
+    pub(crate) pristine: Scene,
+    pub(crate) scene_source: SceneSource,
+    pub(crate) scene_title: String,
+    pub(crate) scene_blurb: String,
+    pub(crate) history: EditHistory,
+    pub(crate) selected_sphere: Option<usize>,
+    pub(crate) left_tab: LeftTab,
+    pub(crate) sphere_filter: String,
+    pub(crate) reveal_selected: bool,
+    pub(crate) nudge_step: f32,
+
+    // ---------- 渲染状态 ----------
+    pub(crate) settings: RenderSettings,
+    /// 用户希望继续渲染吗？`true` 时每帧推进采样。
+    pub(crate) running: bool,
+    /// 目标采样数；0 表示无限细化，不自动停止。
+    pub(crate) target_samples: u32,
+    /// 暂停时也允许「单步」渲染一个样本（用于刷新编辑后的预览）。
+    pub(crate) pending_single_step: bool,
+    /// 场景/相机已改变，需要重新上传并清空累积。
+    pub(crate) pending_scene_upload: bool,
+    /// 下一次自动批处理期望采样几个样本；会根据实测耗时调整。
+    pub(crate) next_batch: u32,
+    /// GPU 实际渲染耗时的累计（不含界面绘制与等待用户的时间）。
+    pub(crate) render_time: Duration,
+    /// 最近一批样本的 GPU+同步耗时（毫秒）。
+    pub(crate) last_batch_ms: f32,
+    /// 最近一批样本包含几个样本。
+    pub(crate) last_batch_samples: u32,
+
+    // ---------- GPU 与 egui 贴图句柄 ----------
+    pub(crate) gpu: GpuRenderer,
+    pub(crate) render_state: egui_wgpu::RenderState,
+    pub(crate) texture_id: egui::TextureId,
+    pub(crate) registered_size: (u32, u32),
+    /// 调整分辨率时换下了旧贴图；旧 TextureId 延迟到下一帧才释放，
+    /// 因为当前帧的绘制指令可能还引用着它。
+    pub(crate) deferred_texture_frees: Vec<egui::TextureId>,
+    pub(crate) applied_size: (u32, u32),
+    pub(crate) applied_seed: u32,
+    pub(crate) applied_display: DisplaySettings,
+    pub(crate) adapter_name: String,
+    pub(crate) backend_label: String,
+
+    // ---------- 纯界面状态 ----------
+    pub(crate) help_open: bool,
+    pub(crate) about_open: bool,
+    pub(crate) focus_mode: bool,
+    pub(crate) toast: Option<Toast>,
+    pub(crate) error: Option<UiError>,
+}
+
+impl SmallptApp {
+    /// eframe 创建应用实例时调用：准备主题、GPU 资源与默认的康奈尔盒场景。
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
+        crate::ui::theme::install(&cc.egui_ctx);
+
+        let render_state = cc
+            .wgpu_render_state
+            .clone()
+            .context("eframe 没有提供 wgpu 渲染状态（请确认启用了 wgpu 后端）")?;
+        let info = render_state.adapter.get_info();
+        let adapter_name = info.name.clone();
+        let backend_label = format!("{:?}", info.backend);
+
+        let default_scene = scene::default_scene();
+        let scene = default_scene.load();
+        let settings = RenderSettings::default();
+
+        let mut gpu = GpuRenderer::new(
+            Arc::new(render_state.device.clone()),
+            Arc::new(render_state.queue.clone()),
+            settings.width,
+            settings.height,
+        );
+        gpu.set_seed(settings.seed);
+        gpu.set_scene(&scene, settings.width, settings.height);
+        let texture_id = render_state.renderer.write().register_native_texture(
+            &render_state.device,
+            gpu.display_view(),
+            wgpu::FilterMode::Linear,
+        );
+
+        let applied_display = settings.display();
+        Ok(Self {
+            scene: scene.clone(),
+            pristine: scene.clone(),
+            scene_source: SceneSource::Builtin(default_scene.id),
+            scene_title: default_scene.title.to_owned(),
+            scene_blurb: default_scene.blurb.to_owned(),
+            history: EditHistory::new(scene),
+            selected_sphere: None,
+            left_tab: LeftTab::Scene,
+            sphere_filter: String::new(),
+            reveal_selected: false,
+            nudge_step: 1.0,
+
+            settings: settings.clone(),
+            running: true,
+            target_samples: 0,
+            pending_single_step: false,
+            pending_scene_upload: false,
+            next_batch: 1,
+            render_time: Duration::ZERO,
+            last_batch_ms: 0.0,
+            last_batch_samples: 0,
+
+            gpu,
+            render_state,
+            texture_id,
+            registered_size: (settings.width, settings.height),
+            deferred_texture_frees: Vec::new(),
+            applied_size: (settings.width, settings.height),
+            applied_seed: settings.seed,
+            applied_display,
+            adapter_name,
+            backend_label,
+
+            help_open: false,
+            about_open: false,
+            focus_mode: false,
+            toast: None,
+            error: None,
+        })
+    }
+
+    /// 当前是否已经达到用户设置的目标采样数。
+    pub(crate) fn is_complete(&self) -> bool {
+        self.target_samples > 0 && self.gpu.sample_count() >= self.target_samples
+    }
+
+    /// 顶部状态标签用的文字与颜色语义。
+    pub(crate) fn state_label(&self) -> &'static str {
+        if self.is_complete() {
+            "已完成"
+        } else if self.running {
+            "渲染中"
+        } else {
+            "已暂停"
+        }
+    }
+
+    /// 场景是否相对刚加载时被修改过。
+    pub(crate) fn is_modified(&self) -> bool {
+        self.scene != self.pristine
+    }
+
+    /// 在屏幕底部弹出一条提示消息。
+    pub(crate) fn set_toast(&mut self, text: impl Into<String>, tone: ToastTone) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            tone,
+            born: Instant::now(),
+        });
+    }
+
+    /// 处理一个来自界面的动作。
+    pub(crate) fn apply_action(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::LoadBuiltin(id) => {
+                if let Some(entry) = scene::library::find_builtin(id) {
+                    self.load_builtin(entry);
+                }
+            }
+            Action::RequestOpenScene => self.open_scene_dialog(ctx),
+            Action::RequestSavePng => self.save_png_dialog(ctx),
+            Action::RestoreScene => {
+                self.scene = self.pristine.clone();
+                self.selected_sphere = None;
+                self.set_toast("已还原场景到刚加载时的样子（可以撤销）", ToastTone::Info);
+            }
+            Action::ResetView => {
+                self.scene.camera = self.pristine.camera.clone();
+                self.set_toast("已恢复场景的初始视角（可以撤销）", ToastTone::Info);
+            }
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::ResetSamples => {
+                self.restart_sampling(ctx);
+                self.set_toast("已清空累积，从头开始采样", ToastTone::Info);
+            }
+            Action::ToggleRunning => self.toggle_running(ctx),
+            Action::StepSample => {
+                if !self.running && !self.is_complete() {
+                    self.pending_single_step = true;
+                    ctx.request_repaint();
+                }
+            }
+            Action::FocusSelected => self.focus_selected(ctx),
+            Action::RerollSeed => self.reroll_seed(),
+            Action::ToggleFocusMode => self.focus_mode = !self.focus_mode,
+            Action::OpenHelp => self.help_open = true,
+            Action::OpenAbout => self.about_open = true,
+            Action::Quit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// 切换到一个内置场景：重置相机/球体、历史与采样累积，并开始渲染。
+    fn load_builtin(&mut self, entry: &'static BuiltinScene) {
+        let scene = entry.load();
+        self.scene = scene.clone();
+        self.pristine = scene.clone();
+        self.history.reset(scene);
+        self.scene_source = SceneSource::Builtin(entry.id);
+        self.scene_title = entry.title.to_owned();
+        self.scene_blurb = entry.blurb.to_owned();
+        self.selected_sphere = None;
+        self.sphere_filter.clear();
+        self.reveal_selected = false;
+        self.pending_scene_upload = true;
+        self.pending_single_step = false;
+        self.running = true;
+        self.set_toast(format!("已切换到「{}」", entry.title), ToastTone::Success);
+    }
+
+    /// 从磁盘读取 `.scn` 并把它设为当前场景。
+    fn load_scene_from_path(&mut self, path: &Path) -> std::result::Result<(), String> {
+        let loaded = scene::load_scene(path).map_err(|error| error.to_string())?;
+        let title = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("外部场景")
+            .to_owned();
+        let blurb = format!("外部场景文件：{}", path.display());
+
+        self.scene = loaded;
+        self.pristine = self.scene.clone();
+        self.history.reset(self.scene.clone());
+        self.scene_source = SceneSource::File(path.to_path_buf());
+        self.scene_title = title;
+        self.scene_blurb = blurb;
+        self.selected_sphere = None;
+        self.sphere_filter.clear();
+        self.reveal_selected = false;
+        self.pending_scene_upload = true;
+        self.pending_single_step = false;
+        self.running = true;
+        Ok(())
+    }
+
+    fn open_scene_dialog(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .set_title("打开 Smallpt 场景（.scn）")
+            .add_filter("Smallpt 场景", &["scn"])
+            .pick_file();
+        let Some(path) = picked else {
+            return;
+        };
+        match self.load_scene_from_path(&path) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("场景文件");
+                log::info!("已加载外部场景：{}", path.display());
+                self.set_toast(format!("已打开 {name}"), ToastTone::Success);
+            }
+            Err(message) => {
+                self.error = Some(UiError {
+                    title: "无法打开场景文件".to_owned(),
+                    detail: message,
+                });
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// 给保存对话框用的默认文件名，例如 `smallpt_cornell_960x720_64spp.png`。
+    fn default_png_name(&self) -> String {
+        let stem = match &self.scene_source {
+            SceneSource::Builtin(id) => (*id).to_owned(),
+            SceneSource::File(path) => path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("scene")
+                .to_owned(),
+        };
+        let safe_stem: String = stem
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let (width, height) = self.gpu.size();
+        format!(
+            "smallpt_{safe_stem}_{width}x{height}_{}spp.png",
+            self.gpu.sample_count().max(1)
+        )
+    }
+
+    fn save_png_dialog(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .set_title("保存渲染结果（PNG）")
+            .add_filter("PNG 图像", &["png"])
+            .set_file_name(self.default_png_name())
+            .save_file();
+        let Some(mut path) = picked else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+
+        match self.write_png(&path) {
+            Ok(()) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("PNG");
+                log::info!("已保存 PNG：{}", path.display());
+                self.set_toast(
+                    format!(
+                        "已保存 {name} · {}×{} · {} spp",
+                        self.gpu.size().0,
+                        self.gpu.size().1,
+                        self.gpu.sample_count()
+                    ),
+                    ToastTone::Success,
+                );
+            }
+            Err(message) => {
+                self.error = Some(UiError {
+                    title: "无法保存 PNG".to_owned(),
+                    detail: message,
+                });
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// 把当前**显示纹理**（已经过色调映射与伽马编码）读回并写出 PNG。
+    fn write_png(&self, path: &Path) -> std::result::Result<(), String> {
+        let (width, height) = self.gpu.size();
+        let rgba = self.gpu.read_display_rgba8();
+        let image = image::RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| "GPU 读回的像素字节数与分辨率不匹配".to_owned())?;
+        image
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|error| format!("写入 PNG 失败：{error}"))
+    }
+
+    /// 撤销一步。
+    fn undo(&mut self) {
+        let mut working = self.scene.clone();
+        if self.history.undo(&mut working) {
+            self.scene = working;
+            self.pending_scene_upload = true;
+            self.set_toast("已撤销", ToastTone::Info);
+        }
+    }
+
+    /// 重做一步。
+    fn redo(&mut self) {
+        let mut working = self.scene.clone();
+        if self.history.redo(&mut working) {
+            self.scene = working;
+            self.pending_scene_upload = true;
+            self.set_toast("已重做", ToastTone::Info);
+        }
+    }
+
+    /// 清空累积并从样本 0 重新开始采样。
+    fn restart_sampling(&mut self, ctx: &egui::Context) {
+        self.gpu.clear_accumulation();
+        self.render_time = Duration::ZERO;
+        self.last_batch_ms = 0.0;
+        self.last_batch_samples = 0;
+        self.next_batch = 1;
+        self.pending_single_step = false;
+        self.running = true;
+        ctx.request_repaint();
+    }
+
+    /// 主按钮 / 空格键的行为：暂停 ↔ 继续；若已经完成目标则重新开始。
+    fn toggle_running(&mut self, ctx: &egui::Context) {
+        if self.running {
+            self.running = false;
+            self.set_toast("已暂停渲染（空格继续）", ToastTone::Info);
+        } else if self.is_complete() {
+            self.restart_sampling(ctx);
+            self.set_toast("重新开始采样", ToastTone::Info);
+        } else {
+            self.running = true;
+        }
+        ctx.request_repaint();
+    }
+
+    /// 在列表里前后切换选中的球体（首尾循环）。
+    pub(crate) fn select_adjacent(&mut self, delta: i32) {
+        let count = self.scene.spheres.len();
+        if count == 0 {
+            return;
+        }
+        let index = match self.selected_sphere {
+            Some(current) => {
+                let count = count as i32;
+                (((current as i32 + delta) % count + count) % count) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    count - 1
+                }
+            }
+        };
+        self.selected_sphere = Some(index);
+        self.left_tab = LeftTab::Objects;
+        self.reveal_selected = true;
+    }
+
+    /// 把相机拉到选中球体正前方（保持当前观察方向，距离取半径的 3.2 倍）。
+    ///
+    /// 房间墙壁这种半径上万的「巨型球」不适合当聚焦对象，会给出提示并保持不动。
+    fn focus_selected(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.selected_sphere else {
+            self.set_toast("先在画面里点选一个球体，或按 [ / ] 选择", ToastTone::Info);
+            return;
+        };
+        let Some(sphere) = self.scene.spheres.get(index) else {
+            self.selected_sphere = None;
+            return;
+        };
+        if sphere.radius > 500.0 {
+            self.set_toast(
+                "这个球体是房间的墙壁（半径太大），不适合聚焦",
+                ToastTone::Warn,
+            );
+            return;
+        }
+
+        let forward = (self.scene.camera.target - self.scene.camera.origin).normalized_or_zero();
+        // 相机起点与注视点重合时没有方向可用，退回到原版默认的「看向 -Z」。
+        let forward = if forward.length_sq() > 0.5 {
+            forward
+        } else {
+            Vec3::new(0.0, 0.0, -1.0)
+        };
+        let distance = (sphere.radius * 3.2).clamp(3.0, 800.0);
+        let center = sphere.center;
+        self.scene.camera.origin = center - forward * distance;
+        self.scene.camera.target = center;
+        self.set_toast(format!("已聚焦到球体 #{index}"), ToastTone::Info);
+        ctx.request_repaint();
+    }
+
+    /// 用当前时间混合出一个新的随机种子（不引入额外随机数依赖）。
+    fn reroll_seed(&mut self) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let mixed = (nanos as u32) ^ ((nanos >> 32) as u32).rotate_left(13) ^ 0x9E37_79B9;
+        self.settings.seed = if mixed == 0 { 1 } else { mixed };
+        self.set_toast(
+            format!("已换一组随机种子：{}", self.settings.seed),
+            ToastTone::Info,
+        );
+    }
+
+    /// 延迟释放被替换下来的 egui 贴图（见字段注释）。
+    pub(crate) fn free_retired_textures(&mut self) {
+        if self.deferred_texture_frees.is_empty() {
+            return;
+        }
+        let mut renderer = self.render_state.renderer.write();
+        for id in self.deferred_texture_frees.drain(..) {
+            renderer.free_texture(&id);
+        }
+    }
+
+    fn reregister_texture(&mut self) {
+        let new_id = self.render_state.renderer.write().register_native_texture(
+            &self.render_state.device,
+            self.gpu.display_view(),
+            wgpu::FilterMode::Linear,
+        );
+        let old = std::mem::replace(&mut self.texture_id, new_id);
+        self.deferred_texture_frees.push(old);
+        self.registered_size = self.gpu.size();
+    }
+
+    /// 每帧 UI 结束后调用：自动检测场景/设置变化，把该同步给 GPU 的全部同步过去。
+    pub(crate) fn sync_after_ui(&mut self, ctx: &egui::Context) {
+        let was_complete = self.is_complete();
+        if self.history.track(&self.scene, Instant::now()) {
+            self.pending_scene_upload = true;
+        }
+        if let Some(index) = self.selected_sphere
+            && index >= self.scene.spheres.len()
+        {
+            self.selected_sphere = None;
+        }
+
+        let size = (self.settings.width, self.settings.height);
+        let size_changed = self.applied_size != size;
+        let seed_changed = self.applied_seed != self.settings.seed;
+        if self.pending_scene_upload || size_changed || seed_changed {
+            self.gpu.set_seed(self.settings.seed);
+            self.gpu.set_scene(&self.scene, size.0, size.1);
+            if self.registered_size != size {
+                self.reregister_texture();
+            }
+            self.applied_size = size;
+            self.applied_seed = self.settings.seed;
+            self.pending_scene_upload = false;
+            self.render_time = Duration::ZERO;
+            self.last_batch_ms = 0.0;
+            self.last_batch_samples = 0;
+            self.next_batch = 1;
+
+            if was_complete {
+                // 已完成目标后继续编辑，视为想重新开始收敛。
+                self.running = true;
+            } else if !self.running {
+                // 暂停中编辑：给 1 个样本的新预览，但仍然保持暂停。
+                self.pending_single_step = true;
+            }
+            ctx.request_repaint();
+        }
+
+        let display = self.settings.display();
+        if display != self.applied_display {
+            self.gpu
+                .set_tone_mapping(display.tone_map, display.exposure_ev, display.gamma);
+            self.applied_display = display;
+            ctx.request_repaint();
+        }
+    }
+
+    /// 每帧最后一步：推进渲染（或在暂停时完成一次「单步预览」）。
+    pub(crate) fn render_step(&mut self, ctx: &egui::Context) {
+        if self.running && self.is_complete() {
+            self.running = false;
+        }
+        let rendering = self.running;
+        if !rendering && !self.pending_single_step {
+            return;
+        }
+
+        let mut request = if rendering { self.next_batch.max(1) } else { 1 };
+        if self.target_samples > 0 {
+            let remaining = self.target_samples.saturating_sub(self.gpu.sample_count());
+            request = request.min(remaining.max(1));
+        }
+
+        let start = Instant::now();
+        self.gpu.render_samples(request);
+        let elapsed = start.elapsed();
+        self.render_time += elapsed;
+        self.last_batch_ms = elapsed.as_secs_f32() * 1000.0;
+        self.last_batch_samples = request;
+        self.pending_single_step = false;
+
+        if rendering {
+            // 自适应批大小：让每批的 GPU 时间贴近 frame_budget_ms。
+            // 系数夹在 [0.5, 4] 内避免剧烈震荡；下一批限制在 1..=512 个样本。
+            let budget = self.settings.frame_budget_ms.clamp(2.0, 60.0);
+            let measured = self.last_batch_ms.max(0.05);
+            let scale = (budget / measured).clamp(0.5, 4.0);
+            let next = (self.next_batch.max(1) as f32 * scale).round() as u32;
+            self.next_batch = next.clamp(1, 512);
+
+            if self.target_samples > 0 && self.gpu.sample_count() >= self.target_samples {
+                self.running = false;
+                self.set_toast(
+                    format!("已达到目标 {} spp，渲染自动暂停", self.target_samples),
+                    ToastTone::Success,
+                );
+            }
+        }
+        // 无论继续渲染还是暂停预览，都请求下一帧：前者为了持续采样，后者为了让新贴图显示出来。
+        ctx.request_repaint();
+    }
+
+    /// 处理所有键盘快捷键与「按住」类相机操作。
+    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+
+        let save = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
+        let open = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)));
+        let quit = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Q)));
+
+        // 有弹窗时，快捷键只负责关闭弹窗，避免误触后面的操作。
+        if self.help_open || self.about_open || self.error.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.help_open = false;
+                self.about_open = false;
+                self.error = None;
+            } else if self.help_open
+                && ctx.input(|i| i.key_pressed(Key::F1) || i.key_pressed(Key::H))
+            {
+                self.help_open = false;
+            }
+            return;
+        }
+
+        if save {
+            self.apply_action(Action::RequestSavePng, ctx);
+            return;
+        }
+        if open {
+            self.apply_action(Action::RequestOpenScene, ctx);
+            return;
+        }
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // 正在输入框里打字（如球体筛选、数字编辑）时，单键快捷键全部让路。
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        let mut redo_modifiers = Modifiers::COMMAND;
+        redo_modifiers.shift = true;
+        let redo = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(redo_modifiers, Key::Z))
+                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+        });
+        let undo = !redo
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))
+            });
+        let toggle_focus = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B)));
+        if redo {
+            self.apply_action(Action::Redo, ctx);
+            return;
+        }
+        if undo {
+            self.apply_action(Action::Undo, ctx);
+            return;
+        }
+        if toggle_focus {
+            self.apply_action(Action::ToggleFocusMode, ctx);
+        }
+
+        let (space, r, f, home, h, f1, esc, prev_obj, next_obj) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::R),
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::H),
+                i.key_pressed(Key::F1),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::OpenBracket),
+                i.key_pressed(Key::CloseBracket),
+            )
+        });
+        if h || f1 {
+            self.help_open = true;
+        }
+        if space {
+            self.toggle_running(ctx);
+        }
+        if r {
+            self.restart_sampling(ctx);
+            self.set_toast("采样已重置，从头开始累积", ToastTone::Info);
+        }
+        if f {
+            self.focus_selected(ctx);
+        }
+        if home {
+            self.scene.camera = self.pristine.camera.clone();
+            ctx.request_repaint();
+        }
+        if prev_obj {
+            self.select_adjacent(-1);
+        }
+        if next_obj {
+            self.select_adjacent(1);
+        }
+        if esc {
+            if self.focus_mode {
+                self.focus_mode = false;
+            } else if self.selected_sphere.is_some() {
+                self.selected_sphere = None;
+            }
+        }
+
+        // ---------- 按住生效的相机 / 球体操作 ----------
+        let held = ctx.input(|i| HeldKeys {
+            dt: i.stable_dt.min(0.05),
+            shift: i.modifiers.shift,
+            blocked: i.modifiers.command || i.modifiers.alt,
+            w: i.key_down(Key::W),
+            s: i.key_down(Key::S),
+            a: i.key_down(Key::A),
+            d: i.key_down(Key::D),
+            q: i.key_down(Key::Q),
+            e: i.key_down(Key::E),
+            left: i.key_down(Key::ArrowLeft),
+            right: i.key_down(Key::ArrowRight),
+            up: i.key_down(Key::ArrowUp),
+            down: i.key_down(Key::ArrowDown),
+            page_up: i.key_down(Key::PageUp),
+            page_down: i.key_down(Key::PageDown),
+        });
+        if held.blocked || self.help_open || self.about_open {
+            return;
+        }
+
+        let dt = held.dt;
+        let mut moved = false;
+
+        // W/S 前后、A/D 左右、E/Q 升降；按住 Shift 加速 3 倍。
+        let forward = i32::from(held.w) - i32::from(held.s);
+        let strafe = i32::from(held.d) - i32::from(held.a);
+        let lift = i32::from(held.e) - i32::from(held.q);
+        if forward != 0 || strafe != 0 || lift != 0 {
+            let speed = if held.shift { 90.0 } else { 30.0 };
+            self.scene.camera.fly(
+                forward as f32 * speed * dt,
+                strafe as f32 * speed * dt,
+                lift as f32 * speed * dt,
+            );
+            moved = true;
+        }
+
+        if held.shift {
+            // Shift + 方向键：在相机平行画面内微调选中球体；Shift + PgUp/PgDn 沿世界 Y 轴。
+            if let Some(index) = self.selected_sphere
+                && let Some(sphere) = self.scene.spheres.get_mut(index)
+            {
+                let axes = self.scene.camera.axes();
+                let step = self.nudge_step;
+                let x = (i32::from(held.right) - i32::from(held.left)) as f32 * step;
+                let y = (i32::from(held.up) - i32::from(held.down)) as f32 * step;
+                let z = (i32::from(held.page_up) - i32::from(held.page_down)) as f32 * step;
+                let delta = axes.right * x + axes.up * y + Vec3::Y * z;
+                if delta != Vec3::ZERO {
+                    sphere.center += delta;
+                    moved = true;
+                }
+            }
+        } else {
+            // 方向键原地环顾：←/→ 偏航，↑/↓ 俯仰（俯仰有限位，不会翻过头顶）。
+            let yaw = (i32::from(held.left) - i32::from(held.right)) as f32 * 1.35 * dt;
+            let pitch = (i32::from(held.up) - i32::from(held.down)) as f32 * 1.05 * dt;
+            if yaw != 0.0 || pitch != 0.0 {
+                self.scene.camera.look(yaw, pitch);
+                moved = true;
+            }
+        }
+
+        if moved {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// 一帧里读取到的、需要「按住持续生效」的按键状态。
+struct HeldKeys {
+    dt: f32,
+    shift: bool,
+    blocked: bool,
+    w: bool,
+    s: bool,
+    a: bool,
+    d: bool,
+    q: bool,
+    e: bool,
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+    page_up: bool,
+    page_down: bool,
+}
+
+impl eframe::App for SmallptApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::ui::draw(self, ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        crate::ui::theme::BG_DEEP.to_normalized_gamma_f32()
+    }
+}

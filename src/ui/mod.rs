@@ -1,0 +1,164 @@
+//! 界面层：只负责「画」与收集操作，具体行为由 [`crate::app::SmallptApp`] 实现。
+//!
+//! # 界面结构
+//!
+//! ```text
+//! ┌──────────────────────────────────────────────────────────────┐
+//! │ 品牌 · 文件/场景/渲染/视图/帮助  · 撤销/重做 · 状态胶囊       │  top_bar
+//! ├───────────────┬──────────────────────────────┬───────────────┤
+//! │ 场景 / 球体    │                              │ 渲染控制       │
+//! │ 左侧页签       │        中央视口（GPU 贴图）    │ 色调、相机     │  left / right
+//! │               │        选球、轨道、平移       │ 统计、高级     │
+//! ├───────────────┴──────────────────────────────┴───────────────┤
+//! │ GPU 型号 · 当前选中的球体             操作提示           底栏 │
+//! └──────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! 每帧的顺序：处理快捷键 → 画所有面板并收集 `Action` → 执行动作 →
+//! `sync_after_ui` 同步 GPU → 浮窗/Toast → `render_step` 推进采样。
+
+pub(crate) mod dialogs;
+pub(crate) mod left_panel;
+pub(crate) mod right_panel;
+pub(crate) mod theme;
+pub(crate) mod top_bar;
+pub(crate) mod viewport;
+pub(crate) mod widgets;
+
+use eframe::egui::{self, Margin, RichText, Ui};
+
+use crate::app::{Action, SmallptApp};
+use theme::*;
+
+/// 某个渲染状态（渲染中 / 已暂停 / 已完成）对应的强调色。
+pub(crate) fn state_color(app: &SmallptApp) -> egui::Color32 {
+    if app.is_complete() {
+        GREEN
+    } else if app.running {
+        ACCENT
+    } else {
+        TEXT_MUTED
+    }
+}
+
+/// 根界面：按顺序绘制各个面板并驱动本帧的状态同步与渲染推进。
+pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+
+    // 调整分辨率后换下来的旧贴图要晚一帧释放，避免本帧的绘制指令引用已删除的 TextureId。
+    app.free_retired_textures();
+    app.handle_shortcuts(&ctx);
+
+    let mut actions: Vec<Action> = Vec::new();
+
+    egui::Panel::top("smallpt_top_bar")
+        .exact_size(54.0)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(BG_PANEL)
+                .inner_margin(Margin::symmetric(14, 0)),
+        )
+        .show(ui, |ui| {
+            actions.extend(top_bar::show(app, ui));
+        });
+
+    egui::Panel::bottom("smallpt_status_bar")
+        .exact_size(26.0)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(BG_PANEL)
+                .inner_margin(Margin::symmetric(14, 0)),
+        )
+        .show(ui, |ui| {
+            status_bar(app, ui);
+        });
+
+    if !app.focus_mode {
+        egui::Panel::left("smallpt_left_panel")
+            .resizable(false)
+            .exact_size(300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| {
+                actions.extend(left_panel::show(app, ui));
+            });
+
+        egui::Panel::right("smallpt_right_panel")
+            .resizable(false)
+            .exact_size(316.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| {
+                actions.extend(right_panel::show(app, ui));
+            });
+    }
+
+    egui::CentralPanel::no_frame()
+        .frame(
+            egui::Frame::new()
+                .fill(BG_DEEP)
+                .inner_margin(Margin::same(0)),
+        )
+        .show(ui, |ui| {
+            viewport::show(app, ui);
+        });
+
+    for action in actions {
+        app.apply_action(action, &ctx);
+    }
+    app.sync_after_ui(&ctx);
+
+    dialogs::show(app, &ctx);
+    app.render_step(&ctx);
+}
+
+/// 底栏：GPU 身份、当前选中的球体与鼠标操作提示。
+fn status_bar(app: &SmallptApp, ui: &mut Ui) {
+    ui.horizontal_centered(|ui| {
+        ui.label(RichText::new("GPU").size(11.0).strong().color(TEAL));
+        ui.label(
+            RichText::new(format!("{}  ·  {}", app.adapter_name, app.backend_label))
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+        ui.label(RichText::new("│").size(11.0).color(BORDER_STRONG));
+        ui.add_space(4.0);
+        if let Some(index) = app.selected_sphere
+            && let Some(sphere) = app.scene.spheres.get(index)
+        {
+            ui.label(
+                RichText::new(format!(
+                    "已选 #{index} {}  ·  球心 ({:.1}, {:.1}, {:.1})  ·  半径 {:.2}",
+                    sphere.material.label(),
+                    sphere.center.x,
+                    sphere.center.y,
+                    sphere.center.z,
+                    sphere.radius
+                ))
+                .size(11.5)
+                .color(ACCENT_BRIGHT),
+            );
+        } else {
+            ui.label(RichText::new("未选择球体").size(11.5).color(TEXT_DIM));
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("左键 选球  ·  右键 环绕  ·  中键 平移  ·  滚轮 推拉  ·  H 帮助")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+        });
+    });
+}
