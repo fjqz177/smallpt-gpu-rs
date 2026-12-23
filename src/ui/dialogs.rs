@@ -60,7 +60,7 @@ fn help_contents(ui: &mut Ui) {
     ui.add_space(2.0);
     widgets::hint(
         ui,
-        "与原版相比，我们保留「WASD 飞行 + 方向键环顾」的直觉，但把选球、编辑、撤销、保存都重新设计成了更一致的现代桌面操作。所有单键快捷键只在输入框没有聚焦时生效。",
+        "与原版相比，我们保留「WASD 飞行 + 方向键环顾」的直觉；鼠标导航与 Blender 的默认键位一致：中键环绕、Shift+中键平移、Ctrl+中键缩放、滚轮缩放。所有单键快捷键只在输入框没有聚焦时生效。",
     );
     ui.add_space(6.0);
 
@@ -72,9 +72,24 @@ fn help_contents(ui: &mut Ui) {
     );
     shortcut_row(ui, &["Q", "E"], "下降 / 上升（沿世界 Y 轴）");
     shortcut_row(ui, &["方向键"], "原地环顾：← → 转向、↑ ↓ 抬头 / 低头");
-    shortcut_row(ui, &["右键拖动"], "绕注视点轨道环绕");
-    shortcut_row(ui, &["中键拖动"], "平移相机（也可以 Shift + 右键拖动）");
-    shortcut_row(ui, &["滚轮"], "朝注视点推近 / 拉远");
+    shortcut_row(
+        ui,
+        &["中键拖动"],
+        "环绕相机：向右拖视线右转，向上拖视线抬高（绕注视点）",
+    );
+    shortcut_row(ui, &["Shift", "中键拖动"], "平移相机（画面 1:1 跟随鼠标）");
+    shortcut_row(ui, &["Ctrl", "中键拖动"], "缩放：向上拖推近，向下拖拉远");
+    shortcut_row(ui, &["滚轮"], "以注视点为中心缩放；Shift + 滚轮竖直平移");
+    shortcut_row(
+        ui,
+        &["中键拖动中", "右键"],
+        "取消本次导航，视角回到拖拽之前",
+    );
+    shortcut_row(
+        ui,
+        &["右键单击画面"],
+        "打开视图上下文菜单（聚焦、恢复视角、采样控制等）",
+    );
     shortcut_row(ui, &["Home"], "恢复场景的初始视角");
     ui.add_space(6.0);
 
@@ -114,6 +129,11 @@ fn help_contents(ui: &mut Ui) {
     shortcut_row(ui, &["Ctrl+O"], "打开磁盘上的 .scn 场景文件");
     shortcut_row(ui, &["Ctrl+B"], "切换专注模式（隐藏左右侧栏）");
     shortcut_row(ui, &["H / F1"], "打开 / 关闭本快捷键表");
+    shortcut_row(
+        ui,
+        &["F12"],
+        "打开 / 关闭「运行日志」窗口（帮助 → 运行日志…）",
+    );
     shortcut_row(ui, &["Ctrl+Q"], "退出程序");
     ui.add_space(6.0);
 
@@ -165,9 +185,9 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
 
             ui.label(RichText::new("这一版有什么").size(13.0).strong().color(TEXT));
             for line in [
-                "• wgpu 30 + WGSL 计算着色器：不再需要 OpenCL SDK 或 GLUT；一条 cargo run 即可启动。",
+                "• wgpu 30 + WGSL 计算着色器：不再需要 OpenCL SDK 或 GLUT；单个 exe 即可启动，不再弹出控制台窗口。",
                 "• 与 GPU 同构的 CPU 参考实现：教学、自动测试与统计对照都用它；两者的随机数顺序严格一致。",
-                "• 全新 egui 中文界面：场景卡片、球体编辑器、相机控制、色调映射、性能统计、PNG 导出与快捷键帮助。",
+                "• 全新 egui 中文界面：场景卡片、球体编辑器、相机控制、色调映射、性能统计、PNG 导出、内置运行日志与快捷键帮助。",
                 "• 保留原版算法：EPSILON 0.01、最多 7 次表面交互、45° 平面缩放、Gamma 2.2、玻璃折射率 1.5、DIFF 直接光采样。",
             ] {
                 ui.label(RichText::new(line).size(12.5).color(TEXT));
@@ -177,7 +197,7 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
             ui.label(RichText::new("外部库").size(13.0).strong().color(TEXT));
             widgets::hint(
                 ui,
-                "eframe / egui（界面）· wgpu（计算）· bytemuck（GPU 数据布局）· image（PNG）· rfd（系统文件对话框）· anyhow / log / env_logger（错误与日志）· pollster（仅测试）。",
+                "eframe / egui（界面）· wgpu（计算）· bytemuck（GPU 数据布局）· image（PNG）· rfd（系统文件对话框）· anyhow / log / env_filter / jiff（错误与日志）· pollster（仅测试）。",
             );
             ui.add_space(6.0);
 

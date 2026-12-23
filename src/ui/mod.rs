@@ -19,6 +19,7 @@
 
 pub(crate) mod dialogs;
 pub(crate) mod left_panel;
+pub(crate) mod logs;
 pub(crate) mod right_panel;
 pub(crate) mod theme;
 pub(crate) mod top_bar;
@@ -108,7 +109,7 @@ pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
                 .inner_margin(Margin::same(0)),
         )
         .show(ui, |ui| {
-            viewport::show(app, ui);
+            actions.extend(viewport::show(app, ui));
         });
 
     for action in actions {
@@ -116,6 +117,7 @@ pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
     }
     app.sync_after_ui(&ctx);
 
+    logs::show(app, &ctx);
     dialogs::show(app, &ctx);
     app.render_step(&ctx);
 }
@@ -155,9 +157,11 @@ fn status_bar(app: &SmallptApp, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(14.0);
             ui.label(
-                RichText::new("左键 选球  ·  右键 环绕  ·  中键 平移  ·  滚轮 推拉  ·  H 帮助")
-                    .size(11.0)
-                    .color(TEXT_DIM),
+                RichText::new(
+                    "中键 环绕  ·  Shift+中键 平移  ·  Ctrl+中键 缩放  ·  滚轮 缩放  ·  H 帮助",
+                )
+                .size(11.0)
+                .color(TEXT_DIM),
             );
         });
     });

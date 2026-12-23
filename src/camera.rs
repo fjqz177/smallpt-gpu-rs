@@ -181,6 +181,33 @@ impl Camera {
         self.origin += offset * clamped;
     }
 
+    /// 沿视线方向推近 / 拉远视图：`factor < 1` 推近，`factor > 1` 拉远。
+    ///
+    /// `view_distance` 是「注视深度」：相机沿视线到当前画面焦点的距离。smallpt 风格
+    /// 场景的 `target` 往往只是相机前方 1 个单位的方向锚点（真正的几何在几百个单位外），
+    /// 如果拿 `|target - origin|` 当缩放尺度，滚轮就几乎推不动画面。所以这里把
+    /// `origin` 与 `target` **一起**沿视线平移 `view_distance * (1 - factor)`：
+    /// 视线方向不变，`target` 相对相机的位置也不变，画面则按接近 Blender 缩放的手感
+    /// 朝屏幕中心进退。调用方每帧用当前中心射线的命中距离重新算 `view_distance` 即可。
+    ///
+    /// 单次倍率限制在 0.1..=10，一帧内最多前进到注视点前 10% 的位置，不会一下穿过
+    /// 正在看的表面。
+    pub fn zoom(&mut self, factor: f32, view_distance: f32) {
+        if !factor.is_finite()
+            || factor <= 0.0
+            || !view_distance.is_finite()
+            || view_distance <= 0.0
+        {
+            return;
+        }
+        let forward = (self.target - self.origin).normalized_or_zero();
+        if forward.length_sq() < 0.5 {
+            return;
+        }
+        let step = view_distance * (1.0 - factor.clamp(0.1, 10.0));
+        self.translate(forward * step);
+    }
+
     /// 原地旋转相机而不改变位置与距离的辅助函数（供 UI 的拖拽操作复用）。
     ///
     /// 返回的是旋转后的单位前向向量。
@@ -374,6 +401,46 @@ mod tests {
         walked.dolly(0.2);
         assert_near(walked.origin.z, 4.0);
         assert_eq!(walked.target, Vec3::ZERO);
+    }
+
+    #[test]
+    fn zoom_moves_the_camera_along_the_view_without_turning() {
+        let mut camera = test_camera();
+        let target = camera.target;
+        let before = camera.axes().forward;
+        let original_offset = target - camera.origin;
+        camera.zoom(0.5, 100.0);
+        assert_vec_near(camera.origin, Vec3::new(0.0, 0.0, -45.0));
+        assert_vec_near(camera.target, Vec3::new(0.0, 0.0, -50.0));
+        // origin 与 target 同向平移，因此方向和「方向锚点」的相对位置都不变。
+        assert_near(
+            (camera.target - camera.origin).length(),
+            original_offset.length(),
+        );
+        assert_vec_near(camera.axes().forward, before);
+
+        camera.zoom(2.0, 100.0);
+        assert_vec_near(camera.origin, Vec3::new(0.0, 0.0, 55.0));
+        assert_vec_near(camera.target, Vec3::new(0.0, 0.0, 50.0));
+        assert_vec_near(camera.axes().forward, before);
+    }
+
+    #[test]
+    fn zoom_ignores_invalid_inputs_and_clamps_its_step() {
+        let mut camera = test_camera();
+        let untouched = camera.clone();
+        camera.zoom(0.0, 100.0);
+        camera.zoom(-1.0, 100.0);
+        camera.zoom(f32::NAN, 100.0);
+        camera.zoom(0.5, 0.0);
+        camera.zoom(0.5, f32::NAN);
+        assert_eq!(camera, untouched);
+
+        // 一次极端滚轮最多前进 90%，不会越过注视点。
+        camera.zoom(0.000_001, 10.0);
+        assert_vec_near(camera.origin, Vec3::new(0.0, 0.0, -4.0));
+        assert_vec_near(camera.target, Vec3::new(0.0, 0.0, -9.0));
+        assert!(camera.axes().forward.is_finite());
     }
 
     #[test]

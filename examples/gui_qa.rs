@@ -16,12 +16,18 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (150, "03_focus.png"),
     (182, "04_paused.png"),
     (207, "05_selected.png"),
-    (238, "06_orbit.png"),
-    (270, "07_simple_scene.png"),
-    (294, "08_cpu_reference.png"),
+    (228, "06_orbit.png"),
+    (242, "06a_cancel.png"),
+    (266, "06b_pan.png"),
+    (290, "06c_zoom.png"),
+    (320, "06d_wheel_zoom.png"),
+    (356, "07_simple_scene.png"),
+    (378, "08_cpu_reference.png"),
+    (406, "09_log_window.png"),
+    (432, "10_context_menu.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 308;
+const CLOSE_AT_FRAME: u32 = 440;
 
 struct QaApp {
     inner: SmallptApp,
@@ -67,11 +73,20 @@ fn tap_with_modifiers(
 }
 
 fn pointer_button(pos: Pos2, button: PointerButton, pressed: bool) -> egui::Event {
+    pointer_button_with_modifiers(pos, button, pressed, Modifiers::NONE)
+}
+
+fn pointer_button_with_modifiers(
+    pos: Pos2,
+    button: PointerButton,
+    pressed: bool,
+    modifiers: Modifiers,
+) -> egui::Event {
     egui::Event::PointerButton {
         pos,
         button,
         pressed,
-        modifiers: Modifiers::NONE,
+        modifiers,
     }
 }
 
@@ -95,12 +110,12 @@ impl eframe::App for QaApp {
             _ => {}
         }
 
-        // 右键水平拖动 60 个逻辑点，测试「绕注视点环绕」。
+        // Blender 式导航：中键水平拖动 60 个逻辑点，测试「绕注视点环绕」。
         let drag_start = Pos2::new(700.0, 470.0);
         if frame == 212 {
             events.push(Event::PointerMoved(drag_start));
         } else if frame == 213 {
-            events.push(pointer_button(drag_start, PointerButton::Secondary, true));
+            events.push(pointer_button(drag_start, PointerButton::Middle, true));
         } else if (214..=222).contains(&frame) {
             let step = f32::from((frame - 213) as u16) * 6.0;
             events.push(Event::PointerMoved(Pos2::new(
@@ -109,27 +124,128 @@ impl eframe::App for QaApp {
             )));
         } else if frame == 223 {
             let end = Pos2::new(drag_start.x + 60.0, drag_start.y);
+            events.push(pointer_button(end, PointerButton::Middle, false));
+        }
+
+        // 中键拖动中按右键取消：应该回到 06_orbit 结束时的相机（06a 应与 06 像素一致）。
+        if frame == 230 {
+            events.push(Event::PointerMoved(drag_start));
+        } else if frame == 231 {
+            events.push(pointer_button(drag_start, PointerButton::Middle, true));
+        } else if (232..=236).contains(&frame) {
+            let step = f32::from((frame - 231) as u16) * 6.0;
+            events.push(Event::PointerMoved(Pos2::new(
+                drag_start.x + step,
+                drag_start.y,
+            )));
+        } else if frame == 237 {
+            let end = Pos2::new(drag_start.x + 30.0, drag_start.y);
+            events.push(pointer_button(end, PointerButton::Secondary, true));
+        } else if frame == 238 {
+            let end = Pos2::new(drag_start.x + 30.0, drag_start.y);
+            events.push(pointer_button(end, PointerButton::Middle, false));
             events.push(pointer_button(end, PointerButton::Secondary, false));
+        }
+
+        // Shift + 中键拖动：平移相机。
+        if frame == 246 {
+            events.push(Event::PointerMoved(drag_start));
+        } else if frame == 247 {
+            events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+            events.push(pointer_button_with_modifiers(
+                drag_start,
+                PointerButton::Middle,
+                true,
+                Modifiers::SHIFT,
+            ));
+        } else if (248..=256).contains(&frame) {
+            let step = f32::from((frame - 247) as u16) * 6.0;
+            events.push(Event::PointerMoved(Pos2::new(
+                drag_start.x + step,
+                drag_start.y,
+            )));
+        } else if frame == 257 {
+            let end = Pos2::new(drag_start.x + 60.0, drag_start.y);
+            events.push(pointer_button_with_modifiers(
+                end,
+                PointerButton::Middle,
+                false,
+                Modifiers::SHIFT,
+            ));
+            events.push(Event::ModifiersChanged(Modifiers::NONE));
+        }
+
+        // Ctrl + 中键向上拖动：以注视点为中心缩放（推近）。
+        if frame == 270 {
+            events.push(Event::PointerMoved(drag_start));
+        } else if frame == 271 {
+            events.push(Event::ModifiersChanged(Modifiers::CTRL));
+        } else if frame == 272 {
+            events.push(pointer_button_with_modifiers(
+                drag_start,
+                PointerButton::Middle,
+                true,
+                Modifiers::CTRL,
+            ));
+        } else if (273..=280).contains(&frame) {
+            let step = f32::from((frame - 272) as u16) * 5.0;
+            events.push(Event::PointerMoved(Pos2::new(
+                drag_start.x,
+                drag_start.y - step,
+            )));
+        } else if frame == 281 {
+            let end = Pos2::new(drag_start.x, drag_start.y - 45.0);
+            events.push(pointer_button_with_modifiers(
+                end,
+                PointerButton::Middle,
+                false,
+                Modifiers::CTRL,
+            ));
+            events.push(Event::ModifiersChanged(Modifiers::NONE));
+        }
+
+        // 滚轮缩放：一格向上（Line +1），等 egui 的平滑滚动把缩放送完。
+        if frame == 294 {
+            events.push(Event::PointerMoved(drag_start));
+        } else if frame == 296 {
+            events.push(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            });
         }
 
         // 点击左侧「场景」页签（约逻辑坐标 79, 79），回到场景库。
         let scene_tab = Pos2::new(79.0, 79.0);
         match frame {
-            246 => events.push(Event::PointerMoved(scene_tab)),
-            247 => events.push(pointer_button(scene_tab, PointerButton::Primary, true)),
-            248 => events.push(pointer_button(scene_tab, PointerButton::Primary, false)),
+            328 => events.push(Event::PointerMoved(scene_tab)),
+            329 => events.push(pointer_button(scene_tab, PointerButton::Primary, true)),
+            330 => events.push(pointer_button(scene_tab, PointerButton::Primary, false)),
             _ => {}
         }
         // 再点击场景网格第一行第二列的「三原色球」（按 1480×920 逻辑布局换算）。
         let simple_card = Pos2::new(221.0, 344.0);
         match frame {
-            254 => events.push(Event::PointerMoved(simple_card)),
-            255 => events.push(pointer_button(simple_card, PointerButton::Primary, true)),
-            256 => events.push(pointer_button(simple_card, PointerButton::Primary, false)),
+            336 => events.push(Event::PointerMoved(simple_card)),
+            337 => events.push(pointer_button(simple_card, PointerButton::Primary, true)),
+            338 => events.push(pointer_button(simple_card, PointerButton::Primary, false)),
             _ => {}
         }
         // C：用 CPU 参考实现渲染当前场景的小图（教学对照弹窗）。
-        tap(events, frame, 274, Key::C);
+        tap(events, frame, 360, Key::C);
+        // 关闭 CPU 对照弹窗后，F12 打开运行日志窗口；再关闭并右键打开视图菜单。
+        tap(events, frame, 384, Key::Escape);
+        tap(events, frame, 390, Key::F12);
+        tap(events, frame, 412, Key::Escape);
+        if frame == 420 {
+            events.push(Event::PointerMoved(drag_start));
+        } else if frame == 421 {
+            events.push(pointer_button(drag_start, PointerButton::Secondary, true));
+        } else if frame == 422 {
+            events.push(pointer_button(drag_start, PointerButton::Secondary, false));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -169,7 +285,7 @@ fn save_screenshot(image: &egui::ColorImage, path: &Path) -> Result<(), String> 
 }
 
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    smallpt_gpu_rs::logging::install();
 
     let out_dir = PathBuf::from("target/qa");
     std::fs::create_dir_all(&out_dir)?;
@@ -179,7 +295,10 @@ fn main() -> anyhow::Result<()> {
             .with_title("Smallpt GPU · QA 自动验收")
             .with_app_id("smallpt-gpu-rs-qa")
             .with_inner_size([1480.0, 920.0])
-            .with_min_inner_size([1120.0, 720.0]),
+            .with_min_inner_size([1120.0, 720.0])
+            // QA 的硬编码坐标和截图以 1480×920 逻辑窗口为基准；不同显示器上不要让
+            // eframe 把它钳制到屏幕大小，否则坐标和截图都会随环境漂移。
+            .with_clamp_size_to_monitor_size(false),
         renderer: eframe::Renderer::Wgpu,
         centered: true,
         system_font_fallback: true,

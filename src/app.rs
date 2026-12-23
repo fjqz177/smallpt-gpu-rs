@@ -172,6 +172,7 @@ pub(crate) enum Action {
     ToggleFocusMode,
     OpenHelp,
     OpenAbout,
+    OpenLog,
     Quit,
 }
 
@@ -227,6 +228,10 @@ pub struct SmallptApp {
     // ---------- 纯界面状态 ----------
     pub(crate) help_open: bool,
     pub(crate) about_open: bool,
+    pub(crate) log_open: bool,
+    pub(crate) log_level: log::LevelFilter,
+    pub(crate) log_search: String,
+    pub(crate) log_auto_scroll: bool,
     pub(crate) focus_mode: bool,
     pub(crate) toast: Option<Toast>,
     pub(crate) error: Option<UiError>,
@@ -236,6 +241,8 @@ pub struct SmallptApp {
 impl SmallptApp {
     /// eframe 创建应用实例时调用：准备主题、GPU 资源与默认的康奈尔盒场景。
     pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
+        // 主程序入口已调用；这里再兜一次底，保证任何嵌入方创建应用时日志也能被采集。
+        crate::logging::install();
         crate::ui::theme::install(&cc.egui_ctx);
 
         let render_state = cc
@@ -265,6 +272,14 @@ impl SmallptApp {
         );
 
         let applied_display = settings.display();
+        log::info!("图形设备：{} · {}", adapter_name, backend_label);
+        log::info!(
+            "初始化渲染器：默认场景「{}」，{}×{}，种子 {}",
+            default_scene.title,
+            settings.width,
+            settings.height,
+            settings.seed
+        );
         Ok(Self {
             scene: scene.clone(),
             pristine: scene.clone(),
@@ -301,6 +316,10 @@ impl SmallptApp {
 
             help_open: false,
             about_open: false,
+            log_open: false,
+            log_level: log::LevelFilter::Info,
+            log_search: String::new(),
+            log_auto_scroll: true,
             focus_mode: false,
             toast: None,
             error: None,
@@ -376,6 +395,7 @@ impl SmallptApp {
             Action::ToggleFocusMode => self.focus_mode = !self.focus_mode,
             Action::OpenHelp => self.help_open = true,
             Action::OpenAbout => self.about_open = true,
+            Action::OpenLog => self.log_open = true,
             Action::Quit => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -387,6 +407,7 @@ impl SmallptApp {
     /// 切换到一个内置场景：重置相机/球体、历史与采样累积，并开始渲染。
     fn load_builtin(&mut self, entry: &'static BuiltinScene) {
         let scene = entry.load();
+        let sphere_count = scene.spheres.len();
         self.scene = scene.clone();
         self.pristine = scene.clone();
         self.history.reset(scene);
@@ -399,6 +420,7 @@ impl SmallptApp {
         self.pending_scene_upload = true;
         self.pending_single_step = false;
         self.running = true;
+        log::info!("切换到内置场景「{}」（{sphere_count} 个球体）", entry.title);
         if entry.id == "complex" && self.settings.width > 800 {
             self.set_toast(
                 format!(
@@ -456,6 +478,7 @@ impl SmallptApp {
                 self.set_toast(format!("已打开 {name}"), ToastTone::Success);
             }
             Err(message) => {
+                log::error!("无法打开场景文件 {}：{message}", path.display());
                 self.error = Some(UiError {
                     title: "无法打开场景文件".to_owned(),
                     detail: message,
@@ -520,6 +543,7 @@ impl SmallptApp {
                 );
             }
             Err(message) => {
+                log::error!("无法保存 PNG {}：{message}", path.display());
                 self.error = Some(UiError {
                     title: "无法保存 PNG".to_owned(),
                     detail: message,
@@ -565,6 +589,7 @@ impl SmallptApp {
         self.next_batch = 1;
         self.pending_single_step = false;
         self.running = true;
+        log::info!("采样已清空，从样本 0 重新开始");
         ctx.request_repaint();
     }
 
@@ -572,12 +597,14 @@ impl SmallptApp {
     fn toggle_running(&mut self, ctx: &egui::Context) {
         if self.running {
             self.running = false;
+            log::info!("渲染已暂停");
             self.set_toast("已暂停渲染（空格继续）", ToastTone::Info);
         } else if self.is_complete() {
             self.restart_sampling(ctx);
             self.set_toast("重新开始采样", ToastTone::Info);
         } else {
             self.running = true;
+            log::info!("继续渲染");
         }
         ctx.request_repaint();
     }
@@ -649,6 +676,7 @@ impl SmallptApp {
             .unwrap_or(0);
         let mixed = (nanos as u32) ^ ((nanos >> 32) as u32).rotate_left(13) ^ 0x9E37_79B9;
         self.settings.seed = if mixed == 0 { 1 } else { mixed };
+        log::info!("已换一组随机种子：{}", self.settings.seed);
         self.set_toast(
             format!("已换一组随机种子：{}", self.settings.seed),
             ToastTone::Info,
@@ -698,6 +726,7 @@ impl SmallptApp {
             samples,
             elapsed,
         });
+        log::info!("CPU 参考快照完成：{width}×{height} × {samples} spp，用时 {elapsed:.2?}");
         self.set_toast(
             format!("CPU 参考快照完成：{width}×{height} × {samples} spp，用时 {elapsed:.2?}"),
             ToastTone::Info,
@@ -812,6 +841,7 @@ impl SmallptApp {
 
             if self.target_samples > 0 && self.gpu.sample_count() >= self.target_samples {
                 self.running = false;
+                log::info!("已达到目标 {} spp，渲染自动暂停", self.target_samples);
                 self.set_toast(
                     format!("已达到目标 {} spp，渲染自动暂停", self.target_samples),
                     ToastTone::Success,
@@ -834,16 +864,24 @@ impl SmallptApp {
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Q)));
 
         // 有弹窗时，快捷键只负责关闭弹窗，避免误触后面的操作。
-        if self.help_open || self.about_open || self.error.is_some() || self.cpu_preview.is_some() {
+        if self.help_open
+            || self.about_open
+            || self.log_open
+            || self.error.is_some()
+            || self.cpu_preview.is_some()
+        {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.help_open = false;
                 self.about_open = false;
+                self.log_open = false;
                 self.error = None;
                 self.cpu_preview = None;
             } else if self.help_open
                 && ctx.input(|i| i.key_pressed(Key::F1) || i.key_pressed(Key::H))
             {
                 self.help_open = false;
+            } else if self.log_open && ctx.input(|i| i.key_pressed(Key::F12)) {
+                self.log_open = false;
             }
             return;
         }
@@ -890,7 +928,7 @@ impl SmallptApp {
             self.apply_action(Action::ToggleFocusMode, ctx);
         }
 
-        let (space, r, f, c, home, h, f1, esc, prev_obj, next_obj) = ctx.input(|i| {
+        let (space, r, f, c, home, h, f1, f12, esc, prev_obj, next_obj) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::R),
@@ -899,6 +937,7 @@ impl SmallptApp {
                 i.key_pressed(Key::Home),
                 i.key_pressed(Key::H),
                 i.key_pressed(Key::F1),
+                i.key_pressed(Key::F12),
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::OpenBracket),
                 i.key_pressed(Key::CloseBracket),
@@ -906,6 +945,9 @@ impl SmallptApp {
         });
         if h || f1 {
             self.help_open = true;
+        }
+        if f12 {
+            self.log_open = true;
         }
         if space {
             self.toggle_running(ctx);

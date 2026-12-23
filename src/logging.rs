@@ -1,0 +1,184 @@
+//! 应用内运行日志：把原先写到命令行窗口的 `log` 记录带进界面。
+//!
+//! 设计很克制：
+//! - 一个全局 [`Log`] 实现把记录写入最多 [`MAX_ENTRIES`] 条的环形缓冲，
+//!   「帮助 → 运行日志…」窗口直接读取这份快照；
+//! - 仍可通过 `RUST_LOG` 过滤模块与级别（默认 `info`），旧的调试习惯不用改；
+//! - 不向 stdout / stderr 写任何东西，release 版因此可以以 Windows GUI 子系统
+//!   启动，不会附带一个控制台窗口。
+//!
+//! 缓冲是进程内共享的 `Mutex`。即使锁中毒也拿回内部数据继续用，写日志不应导致程序崩溃。
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, Once, OnceLock};
+
+use log::{Level, LevelFilter, Log, Metadata, Record};
+
+/// 内存里最多保留的日志条数；超出后丢弃最旧的一条。
+pub const MAX_ENTRIES: usize = 2000;
+
+/// 一条可在界面展示的日志。
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    /// 本地时间（`HH:MM:SS.mmm`）。
+    pub time: String,
+    pub level: Level,
+    /// 去掉 crate 前缀后的模块路径，例如 `app`、`ui::logs`。
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct Store {
+    entries: VecDeque<LogEntry>,
+    revision: u64,
+}
+
+impl Store {
+    fn push_stamped(&mut self, level: Level, target: &str, message: String, time: String) {
+        if self.entries.len() >= MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(LogEntry {
+            time,
+            level,
+            target: short_target(target),
+            message,
+        });
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn push(&mut self, level: Level, target: &str, message: String) {
+        self.push_stamped(level, target, message, local_time());
+    }
+}
+
+fn short_target(target: &str) -> String {
+    target
+        .strip_prefix("smallpt_gpu_rs::")
+        .unwrap_or(target)
+        .to_owned()
+}
+
+/// 用 jiff 取系统本地时间；任何失败都退化为占位符，日志格式不能因此崩。
+fn local_time() -> String {
+    let Ok(now) = jiff::ZonedDateTime::try_from(std::time::SystemTime::now()) else {
+        return "--:--:--.---".to_owned();
+    };
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond()
+    )
+}
+
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+
+fn store() -> &'static Mutex<Store> {
+    STORE.get_or_init(|| Mutex::new(Store::default()))
+}
+
+fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+/// 取当前日志快照（从旧到新）。界面绘制日志窗口时调用。
+pub fn entries() -> Vec<LogEntry> {
+    with_store(|store| store.entries.iter().cloned().collect())
+}
+
+/// 日志缓冲的修改计数；界面可据此缓存快照。
+pub fn revision() -> u64 {
+    with_store(|store| store.revision)
+}
+
+/// 清空内存中的日志。等同于「清空」按钮，不卸载全局日志器。
+pub fn clear() {
+    with_store(|store| {
+        store.entries.clear();
+        store.revision = store.revision.wrapping_add(1);
+    });
+}
+
+struct UiLogger {
+    filter: env_filter::Filter,
+}
+
+impl Log for UiLogger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.filter.enabled(metadata)
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if !self.filter.matches(record) {
+            return;
+        }
+        let level = record.level();
+        let target = record.target().to_owned();
+        let message = record.args().to_string();
+        with_store(|store| store.push(level, &target, message));
+    }
+
+    fn flush(&self) {}
+}
+
+/// 安装应用内日志器。重复调用没有副作用；若宿主已经装了别的全局日志器，则不抢。
+pub fn install() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let spec = std::env::var("RUST_LOG")
+            .ok()
+            .filter(|spec| !spec.trim().is_empty())
+            // 默认只让本项目的 info 进日志窗口，第三方 crate 留 warn/error，
+            // 免得 wgpu / egui 的启动细节淹没了真正有用的运行记录。
+            .unwrap_or_else(|| "warn,smallpt_gpu_rs=info".to_owned());
+        let mut builder = env_filter::Builder::new();
+        if builder.try_parse(&spec).is_err() {
+            builder.filter_level(LevelFilter::Info);
+        }
+        let filter = builder.build();
+        let logger: &'static dyn Log = Box::leak(Box::new(UiLogger { filter }));
+        if log::set_logger(logger).is_ok() {
+            // 真正的级别/模块过滤由 UiLogger::enabled 完成，这样模块级 directive 也能放开 debug。
+            log::set_max_level(LevelFilter::Trace);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_keeps_newest_entries_and_drops_the_oldest() {
+        let mut store = Store::default();
+        for index in 0..MAX_ENTRIES + 5 {
+            store.push_stamped(
+                Level::Info,
+                "smallpt_gpu_rs::app",
+                format!("message {index}"),
+                "12:00:00.000".to_owned(),
+            );
+        }
+        assert_eq!(store.entries.len(), MAX_ENTRIES);
+        assert_eq!(store.entries.front().unwrap().message, "message 5");
+        assert_eq!(
+            store.entries.back().unwrap().message,
+            format!("message {}", MAX_ENTRIES + 4)
+        );
+        assert_eq!(store.entries.front().unwrap().target, "app");
+        assert_eq!(store.revision, (MAX_ENTRIES + 5) as u64);
+    }
+
+    #[test]
+    fn short_target_only_strips_our_crate_prefix() {
+        assert_eq!(short_target("smallpt_gpu_rs::ui::logs"), "ui::logs");
+        assert_eq!(short_target("smallpt_gpu_rs"), "smallpt_gpu_rs");
+        assert_eq!(short_target("other_crate::thing"), "other_crate::thing");
+    }
+}

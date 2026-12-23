@@ -54,13 +54,14 @@
 | 层 | 文件 | 职责 | 不做什么 |
 |---|---|---|---|
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
-| 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly` | 不拥有像素缓冲 |
+| 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
 | 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、6 个内置场景 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
-| 入口 | `main.rs`、`lib.rs` | 窗口参数、日志、模块导出 | 业务逻辑都在库里 |
+| 入口 | `main.rs`、`lib.rs` | 窗口参数、模块导出 | 业务逻辑都在库里 |
+| 启动配套 | `logging.rs`、`windowing.rs` | 应用内环形日志、按屏幕比例计算并居中默认窗口 | 不接触场景与渲染资源 |
 
 ## 3. 坐标系、相机与像素
 
@@ -340,7 +341,7 @@ next_batch  = round(next_batch * scale).clamp(1, 512)
 | 渲染设置 | `settings: RenderSettings`（宽高、种子、色调映射、EV、Gamma、帧预算） | 数值编辑直接改这些字段 |
 | 运行状态 | `running`, `target_samples`, `pending_single_step`, `pending_scene_upload`, `next_batch`, `render_time` … | `render_step` 与 `sync_after_ui` 读写 |
 | GPU | `gpu: GpuRenderer`, `render_state`（eframe 的 wgpu 状态）, `texture_id` | 尺寸变化时重注册贴图 |
-| 界面局部 | `help_open`, `about_open`, `focus_mode`, `toast`, `error`, `cpu_preview` | 纯 UI 状态 |
+| 界面局部 | `help_open`, `about_open`, `log_open`, `log_level`, `log_search`, `log_auto_scroll`, `focus_mode`, `toast`, `error`, `cpu_preview` | 纯 UI 状态（日志窗口的筛选与滚动偏好也在这里） |
 
 ### 6.2 一帧的时序
 
@@ -375,7 +376,7 @@ sequenceDiagram
 
 需要复合行为的操作都被枚举成 `Action`（如 `LoadBuiltin`、`RequestOpenScene`、`RequestSavePng`、
 `Undo/Redo`、`ResetSamples`、`ToggleRunning`、`StepSample`、`FocusSelected`、`RerollSeed`、
-`OpenCpuPreview`、`ToggleFocusMode`、`OpenHelp/OpenAbout`、`Quit`）。
+`OpenCpuPreview`、`ToggleFocusMode`、`OpenHelp/OpenAbout/OpenLog`、`Quit`）。
 **简单数值编辑不经过 Action**——egui 控件直接改 `scene` / `settings`，而 `sync_after_ui`
 用 `Scene ==` 自动发现变化，统一做「记历史 → 上传 GPU → 清累积」。
 这避免了「某控件忘了调用 notify」这类经典 bug。
@@ -387,7 +388,27 @@ sequenceDiagram
 新的编辑清空重做栈。`undo/redo` 用 `mem::replace` 交换当前场景并把另一份压入相反栈。
 `sync_after_ui` 会把撤销后的场景当作普通改动同步给 GPU。
 
-### 6.5 键盘快捷键
+### 6.5 鼠标导航与键盘快捷键
+
+鼠标导航在 `ui/viewport.rs`，键位对齐 Blender 的默认 3D 视口：**中键拖动**环绕，
+**Shift+中键**平移，**Ctrl+中键**缩放，**滚轮**缩放（Blender 默认以视图中心而非鼠标位置
+为缩放中心），**Shift+滚轮**竖直平移。左键单击仍是画面拾取；右键单击打开视图上下文菜单
+（聚焦、恢复初始视角、暂停/继续、重新采样、专注模式、`FocusSelected` 等走 `Action`）；
+中键拖拽期间按右键会取消这次导航并把相机恢复成拖拽前快照（`NavigationDrag` 存在
+egui 临时数据里）。
+
+拖拽方向遵循屏幕坐标的直觉：向右拖视线右转，向左拖左转，向上拖抬高视线（相机绕
+注视点向下走），向下拖压低视线；`orbit_from_drag()` 对水平、竖直位移都取反，并有两个
+回归测试钉住「上下不再颠倒、左右保持原样」。
+
+这里有一个 smallpt 特有的坑：`camera.target` 常常只是相机前方 1 个单位的方向锚点，而
+场景几何在几百个单位外（Cornell 的 target 距离约 1，画面中心射线命中约 205）。所以
+平移/缩放不能像普通 look-at 相机那样用 `|target - origin|` 当尺度：
+`view_focus_distance()` 从画面中心发一条 CPU 射线取得真实命中深度（打空时退回 target
+距离），平移的 `units_per_point = fov_rad * depth / image_height` 才能 1:1 跟手；
+`Camera::zoom(factor, view_distance)` 则把 origin 与 target **一起**沿视线平移
+`view_distance * (1 - factor)`，于是方向不变、单次倍率夹在 0.1..=10，画面真的会进退。
+环绕仍绕 `camera.target`（方向锚点）旋转，保持原来的「原地环顾」手感。
 
 实现在 `SmallptApp::handle_shortcuts`，优先处理弹窗、文件快捷键与撤销；若
 `ctx.egui_wants_keyboard_input()`（正在文字输入）则让路。相机飞行/环顾与球体微调通过
@@ -413,6 +434,28 @@ sequenceDiagram
 `ColorImage`，`ctx.load_texture` 后用普通 `Window` 显示。它阻塞 UI 的时间很短
 （本机三原色球 240×180×4 约 13 ms），并明确标明“仅教学对照”；场景、显示设置或种子变化时
 旧快照被丢弃。这也是用视觉方式再次确认 CPU 与 GPU 的算法同构。
+
+### 6.8 应用内日志与启动窗口
+
+- **无控制台单 exe**：`main.rs` 顶部 `#![cfg_attr(windows, windows_subsystem = "windows")]`，
+  Windows 加载器不再给 exe 配控制台窗口；`log` 仍照常工作，只是目的地换成了
+  `logging.rs` 的进程内环形缓冲。
+- **日志存储**：`logging::install()` 只装一次全局 logger，用 `env_filter` 解析 `RUST_LOG`
+  （默认 `warn,smallpt_gpu_rs=info`，所以 wgpu 的启动细节只留 warning/error）。每条记录
+  保存本地时间（jiff `HH:MM:SS.mmm`）、级别、去掉 crate 前缀的模块路径和消息；最多
+  `MAX_ENTRIES = 2000` 条，超限丢最旧。`entries()` 给界面快照，`revision()` 可做缓存键，
+  `clear()` 清空。`ui/logs.rs` 的普通 `egui::Window` 支持 4 档级别筛选、关键字搜索
+  （消息/模块）、自动滚动（`ScrollArea::stick_to_bottom`）、复制显示项、清空；`F12`
+  或「帮助 → 运行日志…」开关，Esc 关闭。日志不落盘、不向 stdout/stderr 输出。
+- **窗口默认几何**：`windowing::initial_inner_size(monitor_w, monitor_h)` 是纯函数，
+  客户区宽高都取显示器的 85%，并用 `MIN_WINDOW_WIDTH/HEIGHT = 1024×640` 托底；
+  `centered_outer_position()` 按**外框**尺寸居中（标题栏不会把视觉中心带偏）。
+  `apply_default_geometry(cc)` 在 `eframe` 的 creator 回调里、第一帧显示前读取
+  `current_monitor()` 的逻辑尺寸（物理像素 ÷ `window.scale_factor() × egui zoom`），
+  用刚创建的窗口「外框−客户区」估装饰厚度，再发 `ViewportCommand::InnerSize` 与
+  `OuterPosition`。eframe 本来就会隐藏窗口直到第一帧画完，所以不会先闪占位尺寸；
+  拿不到显示器信息时退回 `NativeOptions::centered + 1480×920` 占位。`main.rs` 的
+  占位尺寸不再是实际默认值，只作回退。
 
 ## 7. CPU 参考实现与对拍
 
@@ -476,7 +519,8 @@ sequenceDiagram
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 8 个状态的注入事件 + 截图（见 README） |
+| 真实窗口验收 | `examples/gui_qa.rs` | 15 个状态的注入事件 + 截图（见 README） |
+| 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 
 ### 9.1 添加一个内置场景
@@ -499,9 +543,10 @@ sequenceDiagram
 
 ### 9.3 调试建议
 
-- `RUST_LOG=debug` 可以看到 wgpu/eframe 的适配器选择与驱动日志（`env_logger` 已初始化）。
+- `RUST_LOG=debug` 可以让 wgpu/eframe 的适配器选择与驱动日志也进入应用内「运行日志」
+  （默认只收本 crate 的 info 与其它 crate 的 warn/error；日志不再输出到终端）。
 - 着色器校验失败时，wgpu 会在 `create_shader_module` 处报错并带 WGSL 行列号；改完
   `shader.wgsl` 先跑 `cargo test gpu_and_cpu_agree -- --nocapture`。
 - 想观察统计数字可跑 `cargo test gpu_benchmark_probe --release -- --ignored --nocapture`。
 - 界面改动后若 QA 脚本点偏了，先看 `target/qa/` 的截图，再更新 `examples/gui_qa.rs` 里的逻辑坐标
-  （脚本假设 1480×920 的逻辑窗口）。
+  （脚本固定 1480×920 逻辑窗口，并关闭 `clamp_size_to_monitor_size` 以免随显示器漂移）。

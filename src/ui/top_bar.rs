@@ -220,5 +220,13 @@ fn help_menu(ui: &mut Ui, actions: &mut Vec<Action>) {
             actions.push(Action::OpenAbout);
             ui.close();
         }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("运行日志…").shortcut_text("F12"))
+            .clicked()
+        {
+            actions.push(Action::OpenLog);
+            ui.close();
+        }
     });
 }
