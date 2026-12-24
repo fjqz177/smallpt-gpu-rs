@@ -1,0 +1,17 @@
+# 作者额外场景 · wada（Kevin Beason · smallpt extraScenes.txt · 2008-12-04）
+# 来源：http://www.kevinbeason.com/smallpt/extraScenes.txt
+# 原 C++ 表达式已按 double 求值后写入 f32。fov 与 tracer 是本项目的可选扩展：
+#   fov 29.421383 还原 smallpt 原版 0.5135 rad 视口缩放；tracer smallpt 选用 Kevin Beason 原版 smallpt 的路径追踪语义。
+# 五颗 R=60 球围成的彩色镜厅。原版 smallpt 相机在 (50,52,295.6)；offset 140 让射线起点落进玻璃前球内部。
+camera 50 52 295.6  50 51.957388 294.6
+fov 29.421383
+tracer smallpt
+offset 140
+size 7
+sphere 100000 50 100 0 3 3 3 0 0 0 0
+sphere 100000 50 -100129.28 0 0 0 0 0.1 0.1 0.1 0
+sphere 60 110 75.44102 62 0 0 0 0.999 0.2997 0.2997 1
+sphere 60 -10 75.44102 62 0 0 0 0.2997 0.999 0.2997 1
+sphere 60 50 -28.482033 62 0 0 0 0.2997 0.2997 0.999 1
+sphere 60 50 40.8 -7.2820325 0 0 0 0.52947 0.52947 0.52947 1
+sphere 60 50 40.8 131.28203 0 0 0 0.999 0.999 0.999 2

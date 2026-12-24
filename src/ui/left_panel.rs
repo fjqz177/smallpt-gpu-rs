@@ -49,6 +49,15 @@ fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
 // ============================================================================
 
 fn scene_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    // 场景从 6 个扩到 14 个（含 8 个 extraScenes）后，卡片列表变长；用滚动区保证
+    // 小窗口里也能看到底部说明。和 objects_tab 一样，外层滚动包住整页内容。
+    egui::ScrollArea::vertical()
+        .id_salt("scene_tab_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| scene_tab_contents(app, ui, actions));
+}
+
+fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     widgets::section_title(ui, "当前场景");
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -140,7 +149,7 @@ fn scene_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.add_space(2.0);
         widgets::hint(
             ui,
-            "6 个内置场景的 .scn 文本与原版 SmallptGPU 逐字节一致。世界里只有球体——房间的墙、地板和天花板，其实都是半径一万的巨型球面。切换内置场景会重置编辑历史与采样。",
+            "前 6 个内置场景的 .scn 与 SmallptGPU 逐字节一致；后 8 个来自 Kevin Beason 的 extraScenes，用 .scn 的 tracer smallpt 行选用原版 smallpt 语义。世界里只有球体——房间的墙、地板和天花板，其实都是半径一万的巨型球面。切换内置场景会重置编辑历史与采样。",
         );
     });
 }

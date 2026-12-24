@@ -1,9 +1,12 @@
 //! 原版 `.scn` 场景文本的解析器。
 //!
-//! # 文件格式（与 C++ 原版完全兼容）
+//! # 文件格式（与 C++ 原版兼容，另有一个可选扩展）
 //!
 //! ```text
 //! camera  ox oy oz  tx ty tz
+//! fov     degrees              （可选；省略时为 45）
+//! tracer  gpu | smallpt        （可选；省略时为 gpu）
+//! offset  distance             （可选；射线起点前移距离，省略时为 0.1）
 //! size    n
 //! sphere  rad  px py pz  er eg eb  cr cg cb  material
 //! ...重复 n 行...
@@ -11,6 +14,12 @@
 //!
 //! 其中 `camera` 是起点与注视点，`sphere` 依次是：
 //! 半径 → 球心 → 自发光 → 颜色 → 材质编号（0 漫反射 / 1 镜面 / 2 折射）。
+//! `fov` 是本项目新增的可选行，用度数给出相机平面缩放；原版 SmallptGPU 的场景缺省
+//! 45°，Kevin Beason 的 extraScenes 则沿用 smallpt 原版的 0.5135 rad ≈ 29.421383°。
+//! `tracer` 也是可选扩展：`gpu` 是默认的 SmallptGPU 显式光采样语义；`smallpt` 复刻
+//! Kevin Beason 原版 smallpt 的路径追踪语义（不使用直接光采样、发光不门控、俄罗斯轮盘），
+//! 供 `extraScenes` 这类为原版 smallpt 写的场景使用。`offset` 对应原版相机射线
+//! `cam.o + d * 140` 里的 140（其它场景缺省 0.1）。三条可选行谁先谁后都可以。
 //!
 //! 相比原版的 `fscanf`，这里做了几件对学习者更友好的事：
 //!
@@ -25,7 +34,7 @@ use std::path::{Path, PathBuf};
 use crate::camera::Camera;
 use crate::math::Vec3;
 
-use super::{Material, Scene, Sphere};
+use super::{Material, Scene, Sphere, TracingMode};
 
 /// 场景文本格式错误，带出错行号（从 1 开始；与某一行无关时为 `None`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,10 +119,14 @@ pub const MAX_SPHERES: usize = 1_000_000;
 /// 语法说明与错误策略见模块顶部文档。
 pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
     // 过滤空行与 # 注释，保留真实的「原始行号」用于报错。
-    let mut lines = source.lines().enumerate().filter_map(|(index, raw)| {
-        let code = raw.split('#').next().unwrap_or("").trim();
-        (!code.is_empty()).then_some((index + 1, code))
-    });
+    let mut lines = source
+        .lines()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let code = raw.split('#').next().unwrap_or("").trim();
+            (!code.is_empty()).then_some((index + 1, code))
+        })
+        .peekable();
 
     // ---------- 1. camera ----------
     let (camera_line, camera_text) = lines
@@ -147,7 +160,7 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
     for (index, name) in camera_names.iter().enumerate() {
         camera_values[index] = parse_f32(camera_tokens[1 + index], camera_line, name)?;
     }
-    let camera = Camera::new(
+    let mut camera = Camera::new(
         Vec3::new(camera_values[0], camera_values[1], camera_values[2]),
         Vec3::new(camera_values[3], camera_values[4], camera_values[5]),
     );
@@ -158,7 +171,93 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
         ));
     }
 
-    // ---------- 2. size ----------
+    // ---------- 2. 可选头部扩展：fov / tracer / offset，顺序任意 ----------
+    let mut fov_seen = false;
+    let mut tracer_seen = false;
+    let mut offset_seen = false;
+    let mut tracing_mode = TracingMode::default();
+    while let Some((header_line, header_text)) = lines.peek().copied() {
+        let keyword = header_text.split_whitespace().next().unwrap_or("");
+        if keyword == "fov" {
+            lines.next();
+            if fov_seen {
+                return Err(SceneParseError::at(header_line, "fov 已经出现过一次"));
+            }
+            fov_seen = true;
+            let fov_tokens: Vec<&str> = header_text.split_whitespace().collect();
+            if fov_tokens.len() != 2 {
+                return Err(SceneParseError::at(
+                    header_line,
+                    format!(
+                        "fov 需要且只能有 1 个角度参数（单位：度），实际有 {} 个",
+                        fov_tokens.len() - 1
+                    ),
+                ));
+            }
+            let fov = parse_f32(fov_tokens[1], header_line, "视场角 fov")?;
+            if !(fov > 0.0 && fov < 180.0) {
+                return Err(SceneParseError::at(
+                    header_line,
+                    format!("fov 必须在 0° 与 180° 之间（不含端点），当前为 {fov}°"),
+                ));
+            }
+            camera.fov_degrees = fov;
+        } else if keyword == "tracer" {
+            lines.next();
+            if tracer_seen {
+                return Err(SceneParseError::at(header_line, "tracer 已经出现过一次"));
+            }
+            tracer_seen = true;
+            let tracer_tokens: Vec<&str> = header_text.split_whitespace().collect();
+            if tracer_tokens.len() != 2 {
+                return Err(SceneParseError::at(
+                    header_line,
+                    format!(
+                        "tracer 需要且只能有 1 个名字（gpu 或 smallpt），实际有 {} 个参数",
+                        tracer_tokens.len() - 1
+                    ),
+                ));
+            }
+            tracing_mode = match tracer_tokens[1] {
+                "gpu" => TracingMode::ExplicitLights,
+                "smallpt" => TracingMode::ClassicSmallpt,
+                other => {
+                    return Err(SceneParseError::at(
+                        header_line,
+                        format!("未知的 tracer `{other}`（可用：gpu、smallpt）"),
+                    ));
+                }
+            };
+        } else if keyword == "offset" {
+            lines.next();
+            if offset_seen {
+                return Err(SceneParseError::at(header_line, "offset 已经出现过一次"));
+            }
+            offset_seen = true;
+            let offset_tokens: Vec<&str> = header_text.split_whitespace().collect();
+            if offset_tokens.len() != 2 {
+                return Err(SceneParseError::at(
+                    header_line,
+                    format!(
+                        "offset 需要且只能有 1 个距离参数（射线起点沿视线前移），实际有 {} 个",
+                        offset_tokens.len() - 1
+                    ),
+                ));
+            }
+            let offset = parse_f32(offset_tokens[1], header_line, "射线起点前移距离 offset")?;
+            if offset < 0.0 {
+                return Err(SceneParseError::at(
+                    header_line,
+                    format!("offset 必须是非负数，当前为 {offset}"),
+                ));
+            }
+            camera.ray_start_offset = offset;
+        } else {
+            break;
+        }
+    }
+
+    // ---------- 3. size ----------
     let (size_line, size_text) = lines
         .next()
         .ok_or_else(|| SceneParseError::at(camera_line, "camera 之后缺少 `size <球体数量>` 行"))?;
@@ -191,7 +290,7 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
         ));
     }
 
-    // ---------- 3. sphere × n ----------
+    // ---------- 4. sphere × n ----------
     let mut spheres = Vec::with_capacity(sphere_count);
     for sphere_index in 0..sphere_count {
         let Some((line_no, text)) = lines.next() else {
@@ -255,7 +354,7 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
         });
     }
 
-    // ---------- 4. 多余的尾随内容 ----------
+    // ---------- 5. 多余的尾随内容 ----------
     if let Some((line_no, text)) = lines.next() {
         let preview: String = text.chars().take(48).collect();
         return Err(SceneParseError::at(
@@ -264,7 +363,9 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
         ));
     }
 
-    Ok(Scene::new(camera, spheres))
+    let mut scene = Scene::new(camera, spheres);
+    scene.tracing_mode = tracing_mode;
+    Ok(scene)
 }
 
 /// 解析一个十进制浮点数，并拒绝 NaN / Inf（它们会让求交和累积悄悄失效）。
@@ -326,6 +427,8 @@ mod tests {
         assert_eq!(scene.camera.origin, Vec3::new(0.0, 0.0, 5.0));
         assert_eq!(scene.camera.target, Vec3::ZERO);
         assert_eq!(scene.camera.fov_degrees, 45.0);
+        assert_eq!(scene.camera.ray_start_offset, 0.1);
+        assert_eq!(scene.tracing_mode, TracingMode::ExplicitLights);
         assert_eq!(scene.spheres.len(), 1);
         let sphere = &scene.spheres[0];
         assert_eq!(sphere.radius, 1.0);
@@ -333,6 +436,121 @@ mod tests {
         assert_eq!(sphere.color, Vec3::new(0.75, 0.25, 0.25));
         assert_eq!(sphere.material, Material::Diffuse);
         assert!(!sphere.is_emissive());
+    }
+
+    #[test]
+    fn optional_fov_line_overrides_the_default_plane_scale() {
+        let source = "# smallpt 原版视口：0.5135 rad\ncamera 50 52 295.6 50 51.957388 294.6\n\
+            # fov 是本项目的可选扩展\nfov 29.421383\nsize 0\n";
+        let scene = parse_scene(source).unwrap();
+        assert_eq!(scene.camera.fov_degrees, 29.421383);
+        let plane_scale = scene.camera.fov_degrees.to_radians();
+        assert!(
+            (plane_scale - 0.5135).abs() < 1.0e-6,
+            "fov 应还原原版的 0.5135 弧度平面缩放，实际 {plane_scale}"
+        );
+    }
+
+    #[test]
+    fn fov_line_requires_exactly_one_angle() {
+        for bad in ["fov", "fov 30 extra"] {
+            let error = parse_scene(&format!("camera 0 0 5 0 0 0\n{bad}\nsize 0\n")).unwrap_err();
+            assert_eq!(error.line, Some(2));
+            assert!(
+                error.message.contains("需要且只能有 1 个角度参数"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn fov_line_rejects_out_of_range_and_non_finite_angles() {
+        for bad in ["0", "180", "-1", "NaN", "inf"] {
+            let error =
+                parse_scene(&format!("camera 0 0 5 0 0 0\nfov {bad}\nsize 0\n")).unwrap_err();
+            assert_eq!(error.line, Some(2));
+            assert!(
+                error.message.contains("fov 必须在") || error.message.contains("必须是有限数"),
+                "{bad}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn fov_line_still_reports_non_numeric_tokens() {
+        let error = parse_scene("camera 0 0 5 0 0 0\nfov wide\nsize 0\n").unwrap_err();
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("视场角 fov"));
+        assert!(error.message.contains("`wide`"));
+    }
+
+    #[test]
+    fn tracer_line_selects_classic_smallpt_in_either_header_order() {
+        for header in [
+            "tracer smallpt\nfov 29.421383",
+            "fov 29.421383\ntracer smallpt",
+        ] {
+            let source = format!("camera 0 0 5 0 0 0\n{header}\nsize 0\n");
+            let scene = parse_scene(&source).unwrap();
+            assert_eq!(scene.tracing_mode, TracingMode::ClassicSmallpt);
+            assert_eq!(scene.camera.fov_degrees, 29.421383);
+        }
+        let gpu = parse_scene("camera 0 0 5 0 0 0\ntracer gpu\nsize 0\n").unwrap();
+        assert_eq!(gpu.tracing_mode, TracingMode::ExplicitLights);
+    }
+
+    #[test]
+    fn offset_line_sets_the_camera_ray_advance() {
+        let source = "camera 50 52 295.6 50 51.957388 294.6\n\
+            fov 29.421383\ntracer smallpt\noffset 140\nsize 0\n";
+        let scene = parse_scene(source).unwrap();
+        assert_eq!(scene.camera.ray_start_offset, 140.0);
+        assert_eq!(scene.camera.fov_degrees, 29.421383);
+        assert_eq!(scene.tracing_mode, TracingMode::ClassicSmallpt);
+
+        let zero = parse_scene("camera 0 0 5 0 0 0\noffset 0\nsize 0\n").unwrap();
+        assert_eq!(zero.camera.ray_start_offset, 0.0);
+    }
+
+    #[test]
+    fn offset_line_rejects_negative_and_non_numeric_values() {
+        let error = parse_scene("camera 0 0 5 0 0 0\noffset -1\nsize 0\n").unwrap_err();
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("offset 必须是非负数"));
+
+        let error = parse_scene("camera 0 0 5 0 0 0\noffset far\nsize 0\n").unwrap_err();
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("射线起点前移距离 offset"));
+
+        let error = parse_scene("camera 0 0 5 0 0 0\noffset\nsize 0\n").unwrap_err();
+        assert!(error.message.contains("offset 需要且只能有 1 个距离参数"));
+    }
+
+    #[test]
+    fn tracer_line_rejects_unknown_names_and_extra_tokens() {
+        for bad in ["tracer", "tracer smallpt extra"] {
+            let error = parse_scene(&format!("camera 0 0 5 0 0 0\n{bad}\nsize 0\n")).unwrap_err();
+            assert_eq!(error.line, Some(2));
+            assert!(error.message.contains("tracer 需要且只能有 1 个名字"));
+        }
+        let error = parse_scene("camera 0 0 5 0 0 0\ntracer mystery\nsize 0\n").unwrap_err();
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("未知的 tracer `mystery`"));
+        assert!(error.message.contains("gpu、smallpt"));
+    }
+
+    #[test]
+    fn duplicate_header_lines_are_rejected() {
+        for (line, message) in [
+            ("fov 45\nfov 30", "fov 已经出现过一次"),
+            ("tracer gpu\ntracer gpu", "tracer 已经出现过一次"),
+        ] {
+            let error = parse_scene(&format!("camera 0 0 5 0 0 0\n{line}\nsize 0\n")).unwrap_err();
+            assert_eq!(error.line, Some(3));
+            assert!(error.message.contains(message), "{}", error.message);
+        }
     }
 
     #[test]

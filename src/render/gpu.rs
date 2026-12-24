@@ -88,7 +88,8 @@ impl From<&Sphere> for GpuSphere {
 
 /// GPU 版本的相机基向量，4 个 `vec4<f32>`，共 64 字节。
 ///
-/// 第 4 个分量 `w` 不参与运算，只为满足 WGSL 的对齐要求而存在。
+/// `origin.w` 存放相机射线起点沿成像平面方向前移的距离（通常 0.1，extraScenes 为 140），
+/// 其余三个 `w` 不参与运算，只为满足 WGSL 的 16 字节对齐要求而存在。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuCamera {
@@ -102,7 +103,12 @@ impl GpuCamera {
     /// 从 CPU 计算好的相机基向量打包成 GPU uniform。
     pub fn from_basis(basis: &CameraBasis) -> Self {
         Self {
-            origin: [basis.origin.x, basis.origin.y, basis.origin.z, 1.0],
+            origin: [
+                basis.origin.x,
+                basis.origin.y,
+                basis.origin.z,
+                basis.ray_start_offset,
+            ],
             forward: [basis.forward.x, basis.forward.y, basis.forward.z, 0.0],
             right: [basis.right.x, basis.right.y, basis.right.z, 0.0],
             up: [basis.up.x, basis.up.y, basis.up.z, 0.0],
@@ -136,7 +142,9 @@ pub struct GpuGlobals {
     pub exposure_ev: f32,
     /// 伽马值。
     pub gamma: f32,
-    _pad: [u32; 3],
+    /// 路径追踪语义编号（[`crate::scene::TracingMode::code`]）。
+    pub tracing_mode: u32,
+    _pad: [u32; 2],
 }
 
 // 编译期确认三个结构体的大小与 WGSL 约定一致。
@@ -185,6 +193,7 @@ pub struct GpuRenderer {
     tone_map: ToneMap,
     exposure_ev: f32,
     gamma: f32,
+    tracing_mode: u32,
     /// 已经成功累积、写入累积缓冲的样本数。也是下一批的起始 `sample_index`。
     sample_count: u32,
 }
@@ -339,6 +348,7 @@ impl GpuRenderer {
             tone_map: ToneMap::Clamp,
             exposure_ev: DEFAULT_EXPOSURE_EV,
             gamma: DEFAULT_GAMMA,
+            tracing_mode: 0,
             sample_count: 0,
         };
 
@@ -421,6 +431,7 @@ impl GpuRenderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&gpu_camera));
         self.sphere_count = gpu_spheres.len() as u32;
+        self.tracing_mode = scene.tracing_mode.code();
 
         self.clear_accumulation();
     }
@@ -632,7 +643,8 @@ impl GpuRenderer {
             tone_map: self.tone_map.code(),
             exposure_ev: self.exposure_ev,
             gamma: self.gamma,
-            _pad: [0; 3],
+            tracing_mode: self.tracing_mode,
+            _pad: [0; 2],
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -839,6 +851,7 @@ mod tests {
         assert_eq!(offset_of!(GpuGlobals, tone_map), 24);
         assert_eq!(offset_of!(GpuGlobals, exposure_ev), 28);
         assert_eq!(offset_of!(GpuGlobals, gamma), 32);
+        assert_eq!(offset_of!(GpuGlobals, tracing_mode), 36);
     }
 
     #[test]
@@ -970,6 +983,88 @@ mod tests {
         assert!(
             correlation > 0.99,
             "GPU 与 CPU 图像相关性过低: {correlation}"
+        );
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_classic_smallpt_statistically() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        // overlap 同时含经典模式的三个关键元素：镜面、玻璃与不门控的发光。
+        // 它没有 wada2 那种对浮点极敏感的万花筒路径，所以适合做逐像素统计对拍。
+        let scene = crate::scene::library::find_builtin("overlap")
+            .expect("extraScenes 的 overlap 应存在")
+            .load();
+        assert_eq!(
+            scene.tracing_mode,
+            crate::scene::TracingMode::ClassicSmallpt,
+            "这个测试必须覆盖经典语义的 shader 分支"
+        );
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+
+        let mut absolute_sum = 0.0_f64;
+        let mut reference_sum = 0.0_f64;
+        let mut gpu_luma = Vec::with_capacity(gpu.len());
+        let mut cpu_luma = Vec::with_capacity(cpu.len());
+        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "像素 {index} 的样本计数不对");
+            let g = Vec3::new(
+                g[0] / samples as f32,
+                g[1] / samples as f32,
+                g[2] / samples as f32,
+            );
+            assert!(g.is_finite() && c.is_finite(), "像素 {index} 出现非有限值");
+            assert!(
+                g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0,
+                "像素 {index} 为负色"
+            );
+            absolute_sum += (g - *c).length() as f64;
+            reference_sum += c.length() as f64;
+            gpu_luma.push(g.x + g.y + g.z);
+            cpu_luma.push(c.x + c.y + c.z);
+        }
+
+        let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
+        let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
+        let mut covariance = 0.0_f64;
+        let mut var_gpu = 0.0_f64;
+        let mut var_cpu = 0.0_f64;
+        for (&g, &c) in gpu_luma.iter().zip(cpu_luma.iter()) {
+            let dg = f64::from(g - mean_gpu);
+            let dc = f64::from(c - mean_cpu);
+            covariance += dg * dc;
+            var_gpu += dg * dg;
+            var_cpu += dc * dc;
+        }
+        let correlation = covariance / (var_gpu * var_cpu).sqrt();
+        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+        eprintln!(
+            "[gpu classic parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}"
+        );
+        assert!(
+            relative_l1 < 0.02,
+            "经典模式的 CPU/GPU 相对误差过大: {relative_l1}"
+        );
+        assert!(
+            correlation > 0.99,
+            "经典模式的 CPU/GPU 相关性过低: {correlation}"
         );
     }
 
@@ -1148,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_renders_all_six_builtin_scenes_without_errors() {
+    fn gpu_renders_all_builtin_scenes_without_errors() {
         let Some(test_gpu) = create_test_gpu() else {
             eprintln!("跳过 GPU 全场景测试：没有可用的 wgpu 适配器");
             return;

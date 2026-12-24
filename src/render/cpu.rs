@@ -43,6 +43,10 @@
 //! - 漫反射命中时先做一次**直接光采样**（遍历所有发光球），颜色乘进路径吞吐量之后再加；
 //! - 发光只在「上一次是镜面弹射」时计入：相机直视光源、镜面反射看到光源、折射后看到光源；
 //!   漫反射命中发光体不加，因为它的贡献已由直接光采样覆盖。
+//!
+//! 以上是默认的 [`TracingMode::ExplicitLights`]（SmallptGPU 语义）。`tracer smallpt`
+//! 的 extraScenes 改用 [`TracingMode::ClassicSmallpt`]：没有直接光采样、发光不门控、
+//! 超过 5 次命中后用俄罗斯轮盘、没有 7 次硬上限；实现见 `radiance_classic_smallpt`。
 
 use std::f32::consts::PI;
 
@@ -50,7 +54,7 @@ use crate::camera::CameraBasis;
 use crate::math::{Ray, Vec3};
 use crate::rng::{Rng, seed_for_pixel};
 use crate::sampling::{sample_cosine_hemisphere, sample_uniform_sphere};
-use crate::scene::{Material, Scene, Sphere};
+use crate::scene::{Material, Scene, Sphere, TracingMode};
 
 /// 光线与表面相交时允许的最近距离，沿用原版的 `EPSILON 0.01`。
 ///
@@ -204,12 +208,25 @@ pub fn sample_lights(scene: &Scene, hit_point: Vec3, normal: Vec3, rng: &mut Rng
 /// 计算一条光线的辐射亮度估计（不含相机抖动；相机射线由调用方生成）。
 ///
 /// 返回值是 RGB 三通道的**线性空间**辐射亮度，还没有做伽马校正或色调映射。
+/// 默认的 [`TracingMode::ExplicitLights`] 走 SmallptGPU 的显式光采样算法
+/// （`radiance_explicit_lights`）；[`TracingMode::ClassicSmallpt`] 走 Kevin Beason
+/// 原版 smallpt 的经典语义（`radiance_classic_smallpt`）。两者分别与 WGSL 的
+/// `radiance` / `radiance_classic` 对应。
+pub fn radiance(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
+    match scene.tracing_mode {
+        TracingMode::ExplicitLights => radiance_explicit_lights(scene, start_ray, rng),
+        TracingMode::ClassicSmallpt => radiance_classic_smallpt(scene, start_ray, rng),
+    }
+}
+
+/// SmallptGPU 的显式光采样路径追踪（本项目默认的语义）。
+///
 /// 返回时这条光路可能：没打中任何东西（背景黑）、打中发光体返回、
 /// 或者弹射次数用完返回当前累积值。
 ///
 /// 吞吐量 `throughput` 记录的是「光线走到这里为止，一路乘上的材质颜色与概率权重」。
 /// 每命中一个表面就把它乘到 `throughput` 上；最终加到 `total` 里的所有光都要乘它。
-pub fn radiance(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
+fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
     let mut ray = start_ray;
     let mut total = Vec3::ZERO;
     let mut throughput = Vec3::ONE;
@@ -320,6 +337,97 @@ pub fn radiance(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
         }
 
         depth += 1;
+    }
+}
+
+/// Kevin Beason 原版 smallpt 的路径追踪语义（迭代版，与 WGSL `radiance_classic` 一致）。
+///
+/// 和默认的 [`radiance_explicit_lights`] 相比，它刻意不调用 [`sample_lights`]：
+/// - 命中发光体后**不**再按上一次弹射类型门控，而是像原版 `obj.e + f.mult(...)`
+///   那样把 `throughput * emission` 直接相加（没有余弦因子），并且光路**继续**传播；
+/// - 漫反射只做余弦半球弹射，靠随机路径自己撞到灯；
+/// - 每次表面命中都先做俄罗斯轮盘：`depth`（从 1 起）超过 5 后，以 `p = max(f)`
+///   的概率继续并令 `f /= p`，否则返回当前表面的 `throughput * emission`；
+/// - 因此没有 [`MAX_DEPTH`] 的硬截断，路径可以继续很多次（只要轮盘让它活下来）。
+///
+/// 原版在玻璃且 `depth ≤ 2` 时会把反射、透射两条分支都求出来加权相加；这里改用与
+/// 显式模式相同的「按 `P = 0.25 + 0.5·Re` 概率选一条并除以该概率」的随机选择。
+/// 两者的期望相同（都是无偏估计），只是不用在 WGSL 里做递归或分支栈；随机数消耗顺序
+/// 与 WGSL 版本严格一致。`extraScenes` 的八个场景用 `tracer smallpt` 选中这条语义。
+fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
+    let mut ray = start_ray;
+    let mut total = Vec3::ZERO;
+    let mut throughput = Vec3::ONE;
+    let mut depth: u32 = 0;
+
+    loop {
+        let Some(hit) = intersect_scene(scene, &ray) else {
+            return total;
+        };
+        let object = &scene.spheres[hit.index];
+        let hit_point = ray.at(hit.t);
+        let normal = (hit_point - object.center).normalize();
+        let cos_in = normal.dot(ray.direction);
+        let nl = if cos_in < 0.0 { normal } else { -normal };
+
+        // 原版：f=obj.c；p=max(f)；if (++depth>5) 用 p 做俄罗斯轮盘。
+        let mut f = object.color;
+        let p = f.x.max(f.y).max(f.z);
+        depth += 1;
+        if depth > 5 {
+            if rng.next_f32() < p {
+                f *= 1.0 / p;
+            } else {
+                return total + throughput * object.emission;
+            }
+        }
+
+        // 原版的 DIFF / SPEC / REFR 三个分支都以 obj.e 开头；没有余弦，也没有门控。
+        total += throughput * object.emission;
+
+        match object.material {
+            Material::Diffuse => {
+                throughput *= f;
+                let new_direction = sample_cosine_hemisphere(nl, rng);
+                ray = Ray::new(hit_point, new_direction);
+            }
+            Material::Specular => {
+                throughput *= f;
+                let new_direction = ray.direction - normal * (2.0 * normal.dot(ray.direction));
+                ray = Ray::new(hit_point, new_direction);
+            }
+            Material::Refractive => {
+                let reflected = ray.direction - normal * (2.0 * normal.dot(ray.direction));
+                let into = normal.dot(nl) > 0.0;
+                let eta = if into { 1.0 / GLASS_IOR } else { GLASS_IOR };
+                let ddn = ray.direction.dot(nl);
+                let cos2t = 1.0 - eta * eta * (1.0 - ddn * ddn);
+
+                if cos2t < 0.0 {
+                    throughput *= f;
+                    ray = Ray::new(hit_point, reflected);
+                } else {
+                    let kk = (if into { 1.0 } else { -1.0 }) * (ddn * eta + cos2t.sqrt());
+                    let transmitted = (ray.direction * eta - normal * kk).normalize();
+                    let a = GLASS_IOR - 1.0;
+                    let b = GLASS_IOR + 1.0;
+                    let r0 = (a * a) / (b * b);
+                    let c = 1.0 - (if into { -ddn } else { transmitted.dot(normal) });
+                    let fresnel = r0 + (1.0 - r0) * c.powi(5);
+                    let p_reflect = 0.25 + 0.5 * fresnel;
+                    let reflect_weight = fresnel / p_reflect;
+                    let transmit_weight = (1.0 - fresnel) / (1.0 - p_reflect);
+
+                    if rng.next_f32() < p_reflect {
+                        throughput *= f * reflect_weight;
+                        ray = Ray::new(hit_point, reflected);
+                    } else {
+                        throughput *= f * transmit_weight;
+                        ray = Ray::new(hit_point, transmitted);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -631,5 +739,52 @@ mod tests {
                 "场景 {id} 全黑"
             );
         }
+    }
+
+    #[test]
+    fn classic_smallpt_extra_scenes_render_finite_values() {
+        for id in [
+            "sky", "nightsky", "island", "vista", "overlap", "wada", "wada2", "forest",
+        ] {
+            let scene = crate::scene::library::find_builtin(id).unwrap().load();
+            assert_eq!(
+                scene.tracing_mode,
+                TracingMode::ClassicSmallpt,
+                "场景 {id} 应该使用经典 smallpt 语义"
+            );
+            let image = render_reference(&scene, 12, 9, 1, 2026);
+            assert!(
+                image
+                    .iter()
+                    .all(|c| c.is_finite() && c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0),
+                "经典场景 {id} 出现了 NaN、负值或无穷大"
+            );
+            assert!(
+                image.iter().any(|c| c.max_component() > 0.0),
+                "经典场景 {id} 全黑"
+            );
+        }
+    }
+
+    #[test]
+    fn classic_mode_emits_after_diffuse_bounce_while_explicit_gates_it() {
+        // 灰球在中间，外面包一层内向发光的天空球：
+        // 相机 → 灰球漫反射一次 → 打回天空。显式模式因门控/直接光采样跳过内向球而全黑，
+        // 经典模式则必须把这层发光（0.5 × 0.25）加进画面。
+        let camera = crate::camera::Camera::new(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO);
+        let ball = Sphere::new(Vec3::ZERO, 1.0, Vec3::new(0.5, 0.5, 0.5), Material::Diffuse);
+        let sky = Sphere {
+            emission: Vec3::new(0.25, 0.25, 0.25),
+            ..Sphere::new(Vec3::ZERO, 100.0, Vec3::ZERO, Material::Diffuse)
+        };
+        let mut scene = Scene::new(camera, vec![ball, sky]);
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, -1.0));
+
+        scene.tracing_mode = TracingMode::ExplicitLights;
+        let explicit = radiance(&scene, ray, &mut Rng::new(7));
+        scene.tracing_mode = TracingMode::ClassicSmallpt;
+        let classic = radiance(&scene, ray, &mut Rng::new(7));
+        assert_eq!(explicit, Vec3::ZERO, "显式模式不应给内向天空球直接光");
+        assert_eq!(classic, Vec3::new(0.125, 0.125, 0.125));
     }
 }

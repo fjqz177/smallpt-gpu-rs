@@ -1,0 +1,17 @@
+# 作者额外场景 · island（Kevin Beason · smallpt extraScenes.txt · 2008-12-04）
+# 来源：http://www.kevinbeason.com/smallpt/extraScenes.txt
+# 原 C++ 表达式已按 double 求值后写入 f32。fov 与 tracer 是本项目的可选扩展：
+#   fov 29.421383 还原 smallpt 原版 0.5135 rad 视口缩放；tracer smallpt 选用 Kevin Beason 原版 smallpt 的路径追踪语义。
+# 海面、晨光、地球/岛屿/草地三层球体。原版 smallpt 相机 (50, 52, 295.6) 与 0.5135 rad 视口缩放。
+camera 50 52 295.6  50 51.957388 294.6
+fov 29.421383
+tracer smallpt
+offset 140
+size 7
+sphere 160 50 580 -1360 200 200 200 0 0 0 0
+sphere 800 50 -900 -9980 20 20 20 0 0 0 0
+sphere 10000 50 -20 -1060 0.0627 0.188 0.569 0.4 0.4 0.4 0
+sphere 800 50 -740 -1060 0 0 0 0.10956 0.894408 0.996 2
+sphere 790 50 -740 -1060 0 0 0 0.24 0.18 0.024 0
+sphere 325 50 -275 -910 0 0 0 0.32 0.24 0.032 0
+sphere 275 50 -225 -893 0 0 0 0.015 0.225 0.015 0

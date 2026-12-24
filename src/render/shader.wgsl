@@ -31,6 +31,7 @@ struct GpuSphere {
 };
 
 // 与 Rust 的 GpuCamera 对应，4 个 vec4 = 64 字节。
+// origin.w 是相机射线起点前移距离（通常 0.1；extraScenes 用 140）。
 // right / up 已经由 CPU 按「原版成像平面公式」缩放好：
 //   right 的长度 = fov_radians * width / height
 //   up 的长度    = fov_radians
@@ -51,7 +52,7 @@ struct Globals {
     tone_map: u32,         // offset 24：0 Clamp / 1 Reinhard / 2 ACES
     exposure_ev: f32,      // offset 28：曝光，单位 EV
     gamma: f32,            // offset 32：伽马值
-    _pad0: u32,            // offset 36
+    tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义
     _pad1: u32,            // offset 40
     _pad2: u32,            // offset 44
 };
@@ -341,6 +342,103 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
     return total;
 }
 
+// Kevin Beason 原版 smallpt 的路径追踪语义（与 cpu.rs 的 radiance_classic_smallpt 对应）。
+// 和上面的 `radiance` 不同：不做直接光采样；发光不按上一次弹射类型门控、且不乘余弦；
+// 漫反射只做余弦半球弹射；超过 5 次弹射后用俄罗斯轮盘决定是否继续。
+// 原版在浅层玻璃处同时求反射+透射两条分支，这里与显式模式一样用菲涅耳概率随机选一条
+// （期望值相同，且 WGSL 不需要递归）；随机数消耗顺序与 CPU 的经典模式严格一致。
+fn radiance_classic(
+    start_origin: vec3<f32>,
+    start_direction: vec3<f32>,
+    rng: ptr<function, Rng>,
+) -> vec3<f32> {
+    var ray_origin = start_origin;
+    var ray_direction = start_direction;
+    var total = vec3<f32>(0.0);
+    var throughput = vec3<f32>(1.0);
+    var depth: u32 = 0u;
+
+    loop {
+        var t = 0.0;
+        let id = intersect_scene(ray_origin, ray_direction, &t);
+        if (id < 0) {
+            return total;
+        }
+
+        let object = spheres[u32(id)];
+        let hit_point = ray_origin + ray_direction * t;
+        let normal = normalize(hit_point - object.center);
+        let cos_in = dot(normal, ray_direction);
+        var nl = normal;
+        if (cos_in >= 0.0) {
+            nl = -normal;
+        }
+
+        var f = object.color;
+        let p = max(f.x, max(f.y, f.z));
+        depth = depth + 1u;
+        if (depth > 5u) {
+            if (rng_next_f32(rng) < p) {
+                f = f * (1.0 / p);
+            } else {
+                return total + throughput * object.emission;
+            }
+        }
+
+        // 原版三个材质分支都以 obj.e 开头；没有余弦，也没有门控。
+        total = total + throughput * object.emission;
+
+        if (object.material == 0u) {
+            throughput = throughput * f;
+            let new_direction = sample_cosine_hemisphere(nl, rng);
+            ray_origin = hit_point;
+            ray_direction = new_direction;
+        } else if (object.material == 1u) {
+            throughput = throughput * f;
+            let reflected = ray_direction - normal * (2.0 * dot(normal, ray_direction));
+            ray_origin = hit_point;
+            ray_direction = reflected;
+        } else {
+            let reflected = ray_direction - normal * (2.0 * dot(normal, ray_direction));
+            let into = dot(normal, nl) > 0.0;
+            let eta = select(GLASS_IOR, 1.0 / GLASS_IOR, into);
+            let ddn = dot(ray_direction, nl);
+            let cos2t = 1.0 - eta * eta * (1.0 - ddn * ddn);
+
+            if (cos2t < 0.0) {
+                throughput = throughput * f;
+                ray_origin = hit_point;
+                ray_direction = reflected;
+            } else {
+                let kk = select(-1.0, 1.0, into) * (ddn * eta + sqrt(cos2t));
+                let transmitted = normalize(ray_direction * eta - normal * kk);
+
+                let ratio = (GLASS_IOR - 1.0) / (GLASS_IOR + 1.0);
+                let r0 = ratio * ratio;
+                let c = 1.0 - select(dot(transmitted, normal), -ddn, into);
+                let c2 = c * c;
+                let c4 = c2 * c2;
+                let fresnel = r0 + (1.0 - r0) * (c4 * c);
+
+                let p_reflect = 0.25 + 0.5 * fresnel;
+                let reflect_weight = fresnel / p_reflect;
+                let transmit_weight = (1.0 - fresnel) / (1.0 - p_reflect);
+
+                if (rng_next_f32(rng) < p_reflect) {
+                    throughput = throughput * f * reflect_weight;
+                    ray_origin = hit_point;
+                    ray_direction = reflected;
+                } else {
+                    throughput = throughput * f * transmit_weight;
+                    ray_origin = hit_point;
+                    ray_direction = transmitted;
+                }
+            }
+        }
+    }
+    return total;
+}
+
 // 相机射线：与 camera.rs 的 CameraBasis::ray 完全对应（左上角为像素原点）。
 fn camera_ray(x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
     let inv_width = 1.0 / f32(globals.size.x);
@@ -349,7 +447,7 @@ fn camera_ray(x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
     let kcy = 0.5 - (f32(y) + 0.5 + jitter_y) * inv_height;
 
     let direction = camera.forward.xyz + camera.right.xyz * kcx + camera.up.xyz * kcy;
-    let origin = camera.origin.xyz + direction * 0.1;
+    let origin = camera.origin.xyz + direction * camera.origin.w;
     return Ray(origin, normalize(direction));
 }
 
@@ -378,7 +476,12 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         let jitter_y = rng_next_signed(&rng);
         let ray = camera_ray(gid.x, gid.y, jitter_x, jitter_y);
 
-        let color = radiance(ray.origin, ray.direction, &rng);
+        var color = vec3<f32>(0.0);
+        if (globals.tracing_mode == 1u) {
+            color = radiance_classic(ray.origin, ray.direction, &rng);
+        } else {
+            color = radiance(ray.origin, ray.direction, &rng);
+        }
         accum = vec4<f32>(accum.xyz + color, accum.w + 1.0);
     }
 

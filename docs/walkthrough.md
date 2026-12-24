@@ -151,7 +151,7 @@ cargo test                           # 每一步都应通过（数字见每节�
 - 默认场景 = `cornell`。
 
 **先读**：`parser.rs` 的 `parse_scene`（每一步错误怎么附行号）→ `library.rs` 的 `BUILTIN_SCENES` →
-测试 `all_six_builtin_scenes_parse_with_expected_sizes`。
+测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 14 个场景）。
 
 **可以停下来想想**
 
@@ -322,7 +322,7 @@ Space 暂停、点击选球、右键轨道、点击切场景。
 - 新增 `src/export.rs`：`save_rgba_png(path, width, height, rgba)`；
   `SmallptApp::write_png` 改为先 `gpu.read_display_rgba8()` 再调它；
 - 测试真实写出 2×2 PNG、读回魔术字节与像素；覆盖错误长度、0 宽高、路径不存在；
-- `gpu_renders_all_six_builtin_scenes_without_errors`：6 个场景各 1 spp，检查有限、非负、非全黑
+- `gpu_renders_all_builtin_scenes_without_errors`：6 个场景各 1 spp，检查有限、非负、非全黑
   （打印每场景耗时）；
 - `gpu_benchmark_probe` 标 `#[ignore]`：手动运行才测性能，避免每次 `cargo test` 都被耗时拖慢。
 

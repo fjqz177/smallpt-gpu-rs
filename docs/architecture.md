@@ -56,7 +56,7 @@
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
 | 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
-| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、6 个内置场景 | 不做求交、不接触 GPU |
+| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、14 个内置场景与两种追踪语义 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
@@ -68,8 +68,9 @@
 - 世界空间：右手系，**+Y 朝上**，相机默认朝 **−Z**。
 - 图像坐标：**左上角原点**，行优先（`index = y * width + x`）。原版 GLUT 用左下角原点，
   这里等价地把 `y` 方向取反：`kcy = 0.5 - (y + 0.5 + jitter_y) / height`。
-- 相机只有三个可编辑字段：`origin`、`target`、`fov_degrees`（默认 45）。方向与基向量
-  每次按需派生，避免「改了 target 却忘了更新 dir」：
+- 相机有三个可编辑字段：`origin`、`target`、`fov_degrees`（默认 45），外加一个界面不直接
+  编辑的 `ray_start_offset`（默认 0.1）。方向与基向量每次按需派生，避免「改了 target 却忘了
+  更新 dir」：
 
 ```text
 forward = normalize(target - origin)
@@ -84,13 +85,21 @@ fov_rad = radians(fov_degrees)
 kcx = (x + 0.5 + jx) / width  - 0.5
 kcy = 0.5 - (y + 0.5 + jy) / height
 dir = forward + right_plane * kcx + up_plane * kcy
-ray.origin = camera.origin + dir * 0.1      // 原版的起点前移
+ray.origin = camera.origin + dir * camera.ray_start_offset   // 默认 0.1；extraScenes 多为 140
 ray.direction = normalize(dir)
 ```
 
 **原版视场公式的提醒**：`fov_rad` 被直接当作成像平面半宽缩放，而不是先取
 `tan(fov/2)`。这是 SmallptGPU 的历史写法，我们为了保真照搬。因此标称 45° 对应的实际
 垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。`fov_degrees` 滑块本质上在调这个旧式平面缩放。
+
+**extraScenes 的相机**：Kevin Beason 原版 smallpt 的相机在 `(50,52,295.6)`、视口缩放
+`0.5135 rad`，并把每条相机射线写成 `cam.o + d*140`（`d` 是**未归一化**的成像平面方向）。
+`extraScenes` 的 `.scn` 用可选行 `fov 29.421383` 还原 `0.5135 rad`（f32 的 `to_radians`
+会精确回到 0.5135），用 `offset 140` 设置 `ray_start_offset`，原点仍是 `(50,52,295.6)`
+（`overlap` 例外：作者主页的参考图对应默认 0.1；`offset 140` 会让射线从另一颗玻璃球内部出发）。
+`CameraBasis::ray` 与 WGSL `camera_ray` 都乘未归一化的 `dir`；该偏移打包进 `GpuCamera.origin.w`。
+其中 wada 依赖这个偏移把射线起点放进前端玻璃球内部；缺省的 0.1 保留给原六个场景。
 
 ## 4. 共享的路径追踪算法
 
@@ -174,7 +183,8 @@ Rng.next_u32: state = state*747796405 + 2891336453;
 Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 ```
 
-**要使 CPU 与 GPU 对拍通过，两边必须按完全相同的顺序消耗随机数**：
+**要使 CPU 与 GPU 对拍通过，两边必须按完全相同的顺序消耗随机数**（下面默认语义；
+`tracer smallpt` 的顺序见 §4.5）：
 
 1. 每个样本先 `next_signed()` 两次 → `(jitter_x, jitter_y)`；
 2. 进入 `radiance`；
@@ -201,8 +211,33 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 | 显示 | 写死 Gamma 2.2，`toInt` | 默认 Clamp + 2.2 与原版等价；另可选 Reinhard / ACES、EV 曝光 |
 | 场景文件 | `fscanf` + 简单报错 | 严格解析 + 行号中文报错 + 空行/`#` 注释 + 内嵌内置场景 |
 
-`max depth`、`EPSILON`、相机起点偏移、45° 平面缩放、玻璃 IOR、直接光采样、
+默认语义下 `max depth`、`EPSILON`、相机起点偏移、45° 平面缩放、玻璃 IOR、直接光采样、
 `last_bounce_was_specular` 发光门控这些**保真项均未改动**。
+
+### 4.5 经典 smallpt 语义（`tracer smallpt`）
+
+8 个作者 extraScenes 场景是为**原版 smallpt** 写的，因此 `.scn` 的可选头部行
+`tracer smallpt` 会选择另一条同构实现：CPU 的 `radiance_classic_smallpt` 与 WGSL 的
+`radiance_classic`。不写该行或写 `tracer gpu` 时，仍走上面 §4 的
+SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经典语义的区别：
+
+- 不做直接光采样（不调用 `sample_lights`，也不消耗它的随机数）；
+- 命中发光体后**不**按 `last_bounce_was_specular` 门控：`total += throughput * emission`
+  （没有余弦因子），然后继续按材质弹射；这正是原版 `obj.e + f.mult(radiance(...))`；
+- 漫反射仍按余弦半球采样；
+- 没有 `MAX_DEPTH = 6` 硬上限：每次命中先 `depth += 1`，超过 5 后以 `p = max(color)` 做
+  俄罗斯轮盘——存活时 `throughput *= color / p` 继续，失败时返回 `throughput * emission`；
+- 玻璃仍用 `GLASS_IOR = 1.5` 与同一套 Snell / 菲涅耳公式。原版在 `depth ≤ 2` 时同时求反射、
+  透射两条分支并加权；这里改用与显式模式相同的 `P = 0.25 + 0.5·Re` 概率选一条并除以概率，
+  期望相同且不用在 WGSL 里做递归或分支栈。
+
+随机数顺序在 CPU 与 WGSL 之间仍逐项一致：两次抖动之后，`depth > 5` 先抽一次轮盘，
+DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分支，SPEC 不抽。
+`overlap` 的 64×48×4 spp CPU/GPU 对拍实测 relative L1 ≈ 1.4e-6、相关 1.000000；wada2 那种
+全镜面万花筒对浮点舍入极敏感，统计对拍刻意选了稳定的 overlap（见 §7）。
+
+`.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
+（缺省 0.1），均可按任意顺序写在 `camera` 与 `size` 之间；不写这些行的文件语义完全不变。
 
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
@@ -235,8 +270,9 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 | 32 | `color: Vec3` | `color: vec3<f32>` |
 | 44 | `_pad: f32` | `_pad: f32` |
 
-**`GpuCamera` = 64 B**：`origin`、`forward`、`right`、`up` 各一个 `vec4<f32>`（偏移 0/16/32/48；
-第 4 分量不用）。`right` / `up` 已按 3 节的平面公式缩放好，向量本身不是单位长度。
+**`GpuCamera` = 64 B**：`origin`、`forward`、`right`、`up` 各一个 `vec4<f32>`（偏移 0/16/32/48）。
+`origin.w` 是 `ray_start_offset`（默认 0.1，extraScenes 多为 140）；其余 `w` 不用。`right` / `up`
+已按 3 节的平面公式缩放好，向量本身不是单位长度。
 
 **`GpuGlobals` = 48 B**：
 
@@ -251,7 +287,8 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 | 24 | `tone_map: u32` | 0 Clamp / 1 Reinhard / 2 ACES |
 | 28 | `exposure_ev: f32` | 曝光（EV） |
 | 32 | `gamma: f32` | Gamma（≥ 0.05） |
-| 36–47 | `_pad: [u32; 3]` | 留白到 48 B |
+| 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 |
+| 40–47 | `_pad: [u32; 2]` | 留白到 48 B |
 
 对应的 Rust/WGSL 结构在 `src/render/gpu.rs` 与 `src/render/shader.wgsl` 顶部，两侧字段顺序
 必须一致；`gpu_struct_layouts_match_the_wgsl_contract` 测试逐字段检查偏移。
@@ -268,7 +305,8 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
         rng = Rng(seed_for_pixel(globals.seed, idx, s))
         jx = rng_next_signed(&rng); jy = rng_next_signed(&rng)
         ray = camera_ray(gid.x, gid.y, jx, jy)
-        color = radiance(ray.origin, ray.direction, &rng)
+        color = if globals.tracing_mode == 1
+                    then radiance_classic(...) else radiance(...)
         acc = vec4(acc.xyz + color, acc.w + 1.0)
     accumulation[idx] = acc
 
@@ -481,7 +519,8 @@ egui 临时数据里）。
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
-  读回与 CPU `encode_rgb8` 差 ≤2、空场景、六个内置场景逐个冒烟渲染。
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十四个内置场景逐个冒烟渲染、overlap 的经典语义
+  CPU/GPU 对拍（relative L1 ≈ 1.4e-6、相关 1.000000）。
 
 ## 8. 与 C++ 原版的对应表
 
@@ -522,7 +561,7 @@ egui 临时数据里）。
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
 | 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
-| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、6 个内置场景的球数/灯数 |
+| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、14 个内置场景的球数/灯数/fov/追踪语义、旧文件默认值 |
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
@@ -532,13 +571,14 @@ egui 临时数据里）。
 
 ### 9.1 添加一个内置场景
 
-1. 把 `.scn` 放进 `scenes/`（格式：`camera`、`size`、若干 `sphere` 行）；
+1. 把 `.scn` 放进 `scenes/`（格式：`camera`、可选的 `fov` / `tracer` / `offset`、`size`、
+   若干 `sphere` 行）。不写可选行时就是原来的 45°、显式光采样与 0.1 起点前移；
 2. 在 `scene/library.rs` 的 `BUILTIN_SCENES` 加一项（`id`、`title`、`short_title`、`blurb`、
    `include_str!`）；
 3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
    可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
    `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
-4. 界面场景网格按 2 列布局自动排列（当前 6 个刚好 3 行）。
+4. 界面场景网格按 2 列布局自动排列（当前 14 个刚好 7 行；场景页有滚动区）；
 
 ### 9.2 添加一种材质 / 改算法
 

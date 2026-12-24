@@ -38,6 +38,12 @@ pub struct Camera {
     pub target: Vec3,
     /// 标称视场角（度），默认 45；含义见模块文档。
     pub fov_degrees: f32,
+    /// 相机射线起点沿视线方向前移的距离；默认是原版的 `0.1`。
+    ///
+    /// 原版 smallpt 的相机把射线起点写成 `cam.o + d * 140`（`d` 是未归一化的成像平面
+    /// 方向），`extraScenes` 大多也依赖这个 140 的前移（例如 wada 的相机因此落在玻璃前球
+    /// 内部）。`.scn` 的 `offset <数>` 行可以改这里；overlap 按作者参考图仍用默认 0.1。
+    pub ray_start_offset: f32,
 }
 
 /// 相机在某个分辨率下的完整成像参数。
@@ -58,6 +64,8 @@ pub struct CameraBasis {
     pub right: Vec3,
     /// 已缩放的「上」向量：长度 = 弧度制 fov。
     pub up: Vec3,
+    /// 射线起点沿成像平面方向前移的距离（见 [`Camera::ray_start_offset`]）。
+    pub ray_start_offset: f32,
     /// 渲染目标宽度（像素）。
     pub width: u32,
     /// 渲染目标高度（像素）。
@@ -79,6 +87,7 @@ impl Camera {
             origin,
             target,
             fov_degrees: DEFAULT_FOV_DEGREES,
+            ray_start_offset: CAMERA_RAY_START_OFFSET,
         }
     }
 
@@ -102,6 +111,7 @@ impl Camera {
             forward: axes.forward,
             right,
             up,
+            ray_start_offset: self.ray_start_offset,
             width,
             height,
         }
@@ -233,7 +243,7 @@ impl CameraBasis {
         let kcy = 0.5 - (y as f32 + 0.5 + jitter_y) * inv_height;
 
         let direction = self.forward + self.right * kcx + self.up * kcy;
-        let origin = self.origin + direction * CAMERA_RAY_START_OFFSET;
+        let origin = self.origin + direction * self.ray_start_offset;
         Ray::new(origin, direction.normalize())
     }
 }
@@ -464,5 +474,22 @@ mod tests {
         camera.fov_degrees = 90.0;
         let wide = camera.basis(400, 400).right.length();
         assert_near(wide / narrow, 2.0);
+    }
+
+    #[test]
+    fn ray_start_offset_advances_along_the_unnormalized_plane_direction() {
+        let mut camera = test_camera();
+        camera.ray_start_offset = 140.0;
+        let basis = camera.basis(800, 600);
+        let ray = basis.ray(123, 45, 0.0, 0.0);
+
+        let kcx = (123.0 + 0.5) / 800.0 - 0.5;
+        let kcy = 0.5 - (45.0 + 0.5) / 600.0;
+        let direction = basis.forward + basis.right * kcx + basis.up * kcy;
+        // 原版写的是 cam.o + d*140，d 未归一化；这里必须乘未归一化的 direction。
+        let expected_origin = camera.origin + direction * 140.0;
+        assert_vec_near(ray.origin, expected_origin);
+        assert_vec_near(ray.direction, direction.normalize());
+        assert_eq!(basis.ray_start_offset, 140.0);
     }
 }

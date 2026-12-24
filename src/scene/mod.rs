@@ -72,6 +72,42 @@ impl Material {
     }
 }
 
+/// 场景使用的路径追踪语义。
+///
+/// 默认的 [`TracingMode::ExplicitLights`] 是 SmallptGPU 的算法：漫反射点显式采样所有发光球，
+/// 并只在「上一次弹射是镜面」时把命中发光体的能量加进画面。原版 smallpt 的
+/// [`TracingMode::ClassicSmallpt`] 则不给漫反射做直接光采样：路径靠随机弹射命中发光体，
+/// 发光不按上一次弹射类型门控，超过 5 次弹射后用俄罗斯轮盘决定是否继续。
+///
+/// 两种语义都是无偏的，但同一个场景在两种算法下观感会明显不同。Kevin Beason 的
+/// `extraScenes.txt` 是为原版 smallpt 写的（大量使用内向发光的天空球和近完美镜面），
+/// 所以那八个内置场景用 `tracer smallpt` 显式选择经典语义；其余场景保持默认。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum TracingMode {
+    /// SmallptGPU 的显式光采样算法（本项目默认，原有六个场景都用它）。
+    #[default]
+    ExplicitLights = 0,
+    /// Kevin Beason 原版 smallpt 的路径追踪语义（无直接光采样、发光不门控、俄罗斯轮盘）。
+    ClassicSmallpt = 1,
+}
+
+impl TracingMode {
+    /// `.scn` 与 GPU 全局参数里使用的编号。
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// 给界面与文档使用的简短中文名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            TracingMode::ExplicitLights => "显式光采样",
+            TracingMode::ClassicSmallpt => "原版 smallpt",
+        }
+    }
+}
+
 /// 一个球体：几何、发光、颜色、材质。
 ///
 /// - `radius`：半径（必须大于 0）；
@@ -122,12 +158,18 @@ impl Sphere {
 pub struct Scene {
     pub camera: Camera,
     pub spheres: Vec<Sphere>,
+    /// 这个场景应该用哪一套路径追踪语义（见 [`TracingMode`]）。
+    pub tracing_mode: TracingMode,
 }
 
 impl Scene {
     /// 用相机和球体列表组装一个场景。
     pub fn new(camera: Camera, spheres: Vec<Sphere>) -> Self {
-        Self { camera, spheres }
+        Self {
+            camera,
+            spheres,
+            tracing_mode: TracingMode::default(),
+        }
     }
 
     /// 球体数量。

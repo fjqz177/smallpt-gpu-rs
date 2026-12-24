@@ -1,0 +1,19 @@
+# 作者额外场景 · sky（Kevin Beason · smallpt extraScenes.txt · 2008-12-04）
+# 来源：http://www.kevinbeason.com/smallpt/extraScenes.txt
+# 原 C++ 表达式已按 double 求值后写入 f32。fov 与 tracer 是本项目的可选扩展：
+#   fov 29.421383 还原 smallpt 原版 0.5135 rad 视口缩放；tracer smallpt 选用 Kevin Beason 原版 smallpt 的路径追踪语义。
+# Picogen 灵感：两个巨大暖色天体、天空穹顶、山脉与镜球/玻璃球。原版 smallpt 相机 (50, 52, 295.6) 与 0.5135 rad 视口缩放。
+camera 50 52 295.6  50 51.957388 294.6
+fov 29.421383
+tracer smallpt
+offset 140
+size 9
+sphere 1600 3000 0 6000 37.44 33.696 29.952 0 0 0 0
+sphere 1560 3500 0 7000 149.76 74.88 7.488 0 0 0 0
+sphere 10000 50 40.8 -1060 0.0003064416 0.009607094 0.13883157 0.175 0.175 0.25 0
+sphere 100000 50 -100000 0 0 0 0 0.3 0.3 0.3 0
+sphere 110000 50 -110048.5 0 3.6 2 0.2 0 0 0 0
+sphere 40000 50 -40030 -3000 0 0 0 0.2 0.2 0.2 0
+sphere 26.5 22 26.5 42 0 0 0 0.596 0.596 0.596 1
+sphere 13 75 13 82 0 0 0 0.9216 0.9216 0.9216 2
+sphere 22 87 22 24 0 0 0 0.4176 0.4176 0.4176 2

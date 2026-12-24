@@ -1,4 +1,5 @@
-//! 内置场景库：把原版 SmallptGPU 的 6 个 `.scn` 场景直接编进程序。
+//! 内置场景库：把原版 SmallptGPU 的 6 个 `.scn` 场景与 Kevin Beason 的 8 个
+//! `extraScenes` 场景一起编进程序。
 //!
 //! 用 `include_str!` 嵌入的好处是：无论从哪个目录双击启动程序，内置场景都找得到，
 //! 不会出现原版那种「必须先 `cd` 到 scenes 目录」的问题。
@@ -18,7 +19,8 @@ pub struct BuiltinScene {
     pub short_title: &'static str,
     /// 一句话介绍，帮助学习者挑选场景。
     pub blurb: &'static str,
-    /// 与 C++ 原版逐字节相同的 `.scn` 文本。
+    /// 编进二进制的 `.scn` 文本。前六个与 SmallptGPU 的 `.scn` 逐字节相同；
+    /// 后八个是把 Kevin Beason `extraScenes.txt` 的 C++ 表达式求值后写成的 `.scn`。
     pub source: &'static str,
 }
 
@@ -30,8 +32,10 @@ impl BuiltinScene {
     }
 }
 
-/// 原版 SmallptGPU 的六个场景。顺序即界面列表顺序：第一个是默认的康奈尔盒。
-pub const BUILTIN_SCENES: [BuiltinScene; 6] = [
+/// 14 个内置场景。顺序即界面列表顺序：前六个来自原版 SmallptGPU，后八个来自
+/// Kevin Beason 的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)。
+/// 第一个仍是默认的康奈尔盒。
+pub const BUILTIN_SCENES: [BuiltinScene; 14] = [
     BuiltinScene {
         id: "cornell",
         title: "康奈尔盒",
@@ -74,6 +78,62 @@ pub const BUILTIN_SCENES: [BuiltinScene; 6] = [
         blurb: "原版自带的压力测试：由不同大小的球递归堆成的花园，只有一个发光球。球体很多，建议用 640×480 或更低的分辨率。",
         source: include_str!("../../scenes/complex.scn"),
     },
+    BuiltinScene {
+        id: "sky",
+        title: "天空 · 镜球与玻璃",
+        short_title: "天空镜球",
+        blurb: "作者 extraScenes 的 sky：Picogen 启发的天空穹顶、两轮巨大暖色天光，以及一镜两玻璃三颗球。",
+        source: include_str!("../../scenes/sky.scn"),
+    },
+    BuiltinScene {
+        id: "nightsky",
+        title: "夜空 · 月亮与星",
+        short_title: "夜空星光",
+        blurb: "作者 extraScenes 的 nightsky：月亮与三颗星照亮池塘、山丘和小屋。",
+        source: include_str!("../../scenes/nightsky.scn"),
+    },
+    BuiltinScene {
+        id: "island",
+        title: "岛屿 · 海与晨光",
+        short_title: "海岛日出",
+        blurb: "作者 extraScenes 的 island：水、陆地、岛屿与草地四层球体，太阳在远方升起。",
+        source: include_str!("../../scenes/island.scn"),
+    },
+    BuiltinScene {
+        id: "vista",
+        title: "远景 · 山湖云",
+        short_title: "山湖远景",
+        blurb: "作者 extraScenes 的 vista：雪山、云朵、湖面、草地与一颗透明球，共 24 个球体。",
+        source: include_str!("../../scenes/vista.scn"),
+    },
+    BuiltinScene {
+        id: "overlap",
+        title: "重叠 · 镜面球内",
+        short_title: "重叠球体",
+        blurb: "作者 extraScenes 的 overlap：三颗相互交叠的球，站在半径 300 的镜面球里看玻璃与暖灯。",
+        source: include_str!("../../scenes/overlap.scn"),
+    },
+    BuiltinScene {
+        id: "wada",
+        title: "wada · 彩色镜厅 (R=60)",
+        short_title: "镜厅 I",
+        blurb: "作者 extraScenes 的 wada：五颗 R=60 球围成的彩色镜厅；相机位于玻璃前球内部。",
+        source: include_str!("../../scenes/wada.scn"),
+    },
+    BuiltinScene {
+        id: "wada2",
+        title: "wada2 · 蓝调镜厅 (R=120)",
+        short_title: "镜厅 II",
+        blurb: "作者 extraScenes 的 wada2：R=120 的蓝调镜厅，球体自带微弱冷色发光。",
+        source: include_str!("../../scenes/wada2.scn"),
+    },
+    BuiltinScene {
+        id: "forest",
+        title: "森林 · 镜墙与白昼",
+        short_title: "森林",
+        blurb: "作者 extraScenes 的 forest：白昼、镜面围墙与三层树冠的森林。",
+        source: include_str!("../../scenes/forest.scn"),
+    },
 ];
 
 /// 默认打开的场景（列表里的第一个：康奈尔盒）。
@@ -90,22 +150,55 @@ pub fn find_builtin(id: &str) -> Option<&'static BuiltinScene> {
 mod tests {
     use super::*;
 
+    /// (id, 球数, 光源数, 标称 fov 度数, 射线起点前移距离)。前 6 个是原版 SmallptGPU 场景；
+    /// 后 8 个来自作者 extraScenes.txt，fov 29.421383° 对应 smallpt 原版的 0.5135 rad。
+    /// 除 overlap 用默认 0.1 以复现作者参考图外，其余 extraScenes 用原版的 140。
+    const EXPECTED: [(&str, usize, usize, f32, f32); 14] = [
+        ("cornell", 9, 1, 45.0, 0.1),
+        ("simple", 5, 1, 45.0, 0.1),
+        ("caustic", 3, 1, 45.0, 0.1),
+        ("caustic3", 5, 1, 45.0, 0.1),
+        ("cornell_large", 9, 1, 45.0, 0.1),
+        ("complex", 783, 1, 45.0, 0.1),
+        ("sky", 9, 4, 29.421383, 140.0),
+        ("nightsky", 12, 5, 29.421383, 140.0),
+        ("island", 7, 3, 29.421383, 140.0),
+        ("vista", 24, 2, 29.421383, 140.0),
+        ("overlap", 3, 1, 29.421383, 0.1),
+        ("wada", 7, 1, 29.421383, 140.0),
+        ("wada2", 5, 3, 29.421383, 140.0),
+        ("forest", 13, 1, 29.421383, 140.0),
+    ];
+
     #[test]
-    fn all_six_builtin_scenes_parse_with_expected_sizes() {
-        let expected_counts = [
-            ("cornell", 9, 1),
-            ("simple", 5, 1),
-            ("caustic", 3, 1),
-            ("caustic3", 5, 1),
-            ("cornell_large", 9, 1),
-            ("complex", 783, 1),
-        ];
-        assert_eq!(BUILTIN_SCENES.len(), expected_counts.len());
-        for (entry, (id, spheres, lights)) in BUILTIN_SCENES.iter().zip(expected_counts) {
+    fn all_builtin_scenes_parse_with_expected_sizes() {
+        assert_eq!(BUILTIN_SCENES.len(), EXPECTED.len());
+        for (index, (entry, (id, spheres, lights, fov, offset))) in
+            BUILTIN_SCENES.iter().zip(EXPECTED).enumerate()
+        {
             assert_eq!(entry.id, id);
             let scene = entry.load();
             assert_eq!(scene.sphere_count(), spheres, "场景 {id} 的球体数量不对");
             assert_eq!(scene.emissive_count(), lights, "场景 {id} 的光源数量不对");
+            assert!(
+                (scene.camera.fov_degrees - fov).abs() < 1.0e-5,
+                "场景 {id} 的 fov 应为 {fov}，实际 {}",
+                scene.camera.fov_degrees
+            );
+            assert!(
+                (scene.camera.ray_start_offset - offset).abs() < 1.0e-5,
+                "场景 {id} 的 ray_start_offset 应为 {offset}，实际 {}",
+                scene.camera.ray_start_offset
+            );
+            let expected_mode = if index < 6 {
+                crate::scene::TracingMode::ExplicitLights
+            } else {
+                crate::scene::TracingMode::ClassicSmallpt
+            };
+            assert_eq!(
+                scene.tracing_mode, expected_mode,
+                "场景 {id} 的追踪语义不对"
+            );
             assert!(scene.camera.origin.is_finite());
         }
     }
@@ -133,12 +226,56 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_scene_has_one_emissive_light() {
+    fn every_builtin_scene_has_a_positive_radius_light() {
         for entry in &BUILTIN_SCENES {
             let scene = entry.load();
             let lights: Vec<_> = scene.spheres.iter().filter(|s| s.is_emissive()).collect();
-            assert_eq!(lights.len(), 1, "场景 {} 应有且仅有一盏灯", entry.id);
-            assert!(lights[0].radius > 0.0);
+            assert!(!lights.is_empty(), "场景 {} 至少应有一盏灯", entry.id);
+            assert!(lights.iter().all(|light| light.radius > 0.0));
         }
+    }
+
+    #[test]
+    fn extra_scene_expressions_were_evaluated_faithfully() {
+        let sky = find_builtin("sky").unwrap().load();
+        assert_eq!(sky.spheres[0].radius, 1600.0);
+        assert_eq!(
+            sky.spheres[0].center,
+            crate::math::Vec3::new(3000.0, 0.0, 6000.0)
+        );
+        assert_eq!(
+            sky.spheres[0].emission,
+            crate::math::Vec3::new(37.44, 33.696, 29.952)
+        );
+
+        let wada2 = find_builtin("wada2").unwrap().load();
+        let front = &wada2.spheres[4];
+        assert!(
+            (front.radius - 718.51697).abs() < 1.0e-2,
+            "wada2 的前球半径应由 R*2*sqrt(2/3) 的公式求得，实际 {}",
+            front.radius
+        );
+        assert_eq!(front.center.y, 28.0);
+        assert!((front.center.z + 3.3197265).abs() < 1.0e-4);
+
+        let forest = find_builtin("forest").unwrap().load();
+        assert_eq!(forest.spheres.len(), 13);
+        assert_eq!(forest.spheres[1].center.y, -98.0);
+        assert_eq!(forest.spheres[6].radius, 4.0);
+    }
+
+    #[test]
+    fn wada_camera_is_inside_the_front_glass_sphere() {
+        let wada = find_builtin("wada").unwrap().load();
+        let front_glass = &wada.spheres[6];
+        assert_eq!(front_glass.material, crate::scene::Material::Refractive);
+        assert_eq!(wada.camera.ray_start_offset, 140.0);
+        let forward = (wada.camera.target - wada.camera.origin).normalize();
+        let ray_start = wada.camera.origin + forward * wada.camera.ray_start_offset;
+        let distance = (ray_start - front_glass.center).length();
+        assert!(
+            distance < front_glass.radius,
+            "wada 的射线起点必须像原版那样前移 140、落在玻璃前球内部（距球心 {distance}）"
+        );
     }
 }
