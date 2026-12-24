@@ -294,6 +294,7 @@ fn main() -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Smallpt GPU · QA 自动验收")
             .with_app_id("smallpt-gpu-rs-qa")
+            .with_icon(smallpt_gpu_rs::branding::window_icon()?)
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1120.0, 720.0])
             // QA 的硬编码坐标和截图以 1480×920 逻辑窗口为基准；不同显示器上不要让

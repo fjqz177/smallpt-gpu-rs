@@ -25,10 +25,11 @@
   目标采样数、撤销/重做、色调映射、实时统计、CPU 对照快照、PNG 导出、快捷键帮助表。
 - **按独立桌面程序的方式启动**：release 的单个 exe 使用 Windows GUI 子系统，双击/启动
   都不会附带命令行窗口；原本打到控制台的日志收进「帮助 → 运行日志…」（`F12`）。
-  窗口每次按当前显示器逻辑尺寸的 85% 打开，并以外框中心对齐屏幕中心。
+  资源管理器与任务栏里都显示正式的应用图标；窗口每次按当前显示器逻辑尺寸的 85% 打开，
+  并以外框中心对齐屏幕中心。
 - **为了学习而写**：中文模块文档与逐段注释；纯 Rust CPU 参考实现可以逐行对照
   WGSL；同一种子下两条路径使用**相同的随机数与采样顺序**，并有自动对拍测试。
-- **可复现、可验证**：97 个测试、15 个“真实窗口 + 注入事件”的界面验收截图、
+- **可复现、可验证**：98 个测试、15 个“真实窗口 + 注入事件”的界面验收截图、
   一个手动 GPU 性能探针；每个提交都是可编译、可测试的小里程碑。
 
 ## 界面预览
@@ -82,6 +83,10 @@ cargo build --release
 
 - **不再弹控制台**：`src/main.rs` 在 Windows 上启用 `windows_subsystem = "windows"`；
   release 构建是一个无控制台的 GUI exe。`cargo run --release` 后也不会多出一个黑色窗口。
+- **自带图标**：`assets/app-icon.svg` 是康奈尔盒主题的可编辑源稿；`build.rs` 用
+  `winresource` 把包含 7 个尺寸的 `app-icon.ico` 写进 exe，`src/branding.rs` 解码同一
+  套视觉的 512px PNG 交给 eframe 设置窗口/任务栏图标，顶栏也用这枚图标取代了旧 S 方标。
+  资产清单与重新生成方法见 [`assets/README.md`](assets/README.md)。
 - **默认窗口几何**：启动时读取当前显示器的逻辑尺寸（物理像素 ÷ 系统缩放），客户区宽、高
   都取 **85%**，最小可用尺寸为 1024×640；再用「窗口外框」中心对齐显示器中心。
   例如 1920×1080 @100% → 1632×918，2560×1600 @150% → 1451×907。
@@ -148,7 +153,7 @@ cargo build --release
 
 ## 界面导览
 
-- **顶部栏**：品牌区、中文菜单（文件 / 场景 / 渲染 / 视图 / 帮助）、撤销/重做按钮、
+- **顶部栏**：康奈尔盒图标品牌区、中文菜单（文件 / 场景 / 渲染 / 视图 / 帮助）、撤销/重做按钮、
   右侧实时状态胶囊（`渲染中 / 已暂停 / 已完成 · N spp`）。
 - **左侧「场景」页**：当前场景标题与简介、球体/光源/材质统计、6 个内置场景卡片
   （悬停可看完整简介）、「打开 .scn 文件…」、还原场景、恢复初始视角。
@@ -189,6 +194,7 @@ smallpt-gpu-rs/
 │  ├─ history.rs              快照式撤销/重做（450ms 合并、64 步上限）
 │  ├─ export.rs               RGBA8 → PNG 导出
 │  ├─ logging.rs              应用内环形日志（2000 条、RUST_LOG 过滤）
+│  ├─ branding.rs             内嵌应用图标 → 运行时窗口/任务栏图标
 │  ├─ windowing.rs            按屏幕 85% 计算默认窗口尺寸并居中
 │  └─ ui/
 │     ├─ mod.rs               根布局、面板编排、状态栏
@@ -200,8 +206,10 @@ smallpt-gpu-rs/
 │     ├─ viewport.rs          贴图、HUD、鼠标交互、拾取、选中瞄准圈
 │     ├─ logs.rs              「运行日志」窗口：筛选/搜索/复制/清空
 │     └─ dialogs.rs           帮助/关于/错误/CPU 对照/Toast
+├─ assets/                   图标矢量源、512px PNG、多尺寸 ICO 与资产说明
 ├─ scenes/*.scn               原版 SmallptGPU2 的 6 个场景（逐字节一致）
 ├─ examples/gui_qa.rs         真实窗口自动验收脚本（注入事件 + eframe 截图）
+├─ build.rs                   把 app-icon.ico 写入 Windows exe 资源
 ├─ docs/
 │  ├─ architecture.md         架构与数据流图解
 │  ├─ walkthrough.md          按 commit 的分阶段源码导读
@@ -234,7 +242,7 @@ smallpt-gpu-rs/
 ## 测试、验收与性能
 
 ```powershell
-cargo test                                              # 97 个测试通过（+1 个 ignored 性能探针）
+cargo test                                              # 98 个测试通过（+1 个 ignored 性能探针）
 cargo clippy --all-targets -- -D warnings               # 0 警告
 cargo fmt --check
 cargo doc --no-deps                                     # API 文档
@@ -242,7 +250,7 @@ cargo run --release --example gui_qa                    # 真实窗口 15 张截
 cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性能探针
 ```
 
-### 自动化测试覆盖面（97 个）
+### 自动化测试覆盖面（98 个）
 
 - 数学/相机/随机数/采样：向量代数与布局、原版视场缩放、俯仰夹紧、轨道与平移、
   `zoom(factor, view_distance)` 保持方向、倍率夹紧、
@@ -258,7 +266,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 - 导出/历史：真正写出并读回 PNG 的像素核对、错误尺寸与坏路径；撤销/重做、
   450 ms 合并、新编辑清空重做栈、重置、64 步上限。
 - 启动/日志：85% 窗口尺寸（含 1280×960 逻辑屏与最小尺寸托底）、外框居中和副屏偏移；
-  日志环形缓冲只保留最新 2000 条、模块前缀裁剪。
+  日志环形缓冲只保留最新 2000 条、模块前缀裁剪；内嵌图标是 512×512 RGBA PNG，四角透明。
 - 没有可用 GPU 适配器时，GPU 测试会打印“跳过”并正常返回，不会假装通过。
 
 ### 界面自动验收（examples/gui_qa.rs）

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod branding;
 pub mod camera;
 pub mod export;
 pub mod history;

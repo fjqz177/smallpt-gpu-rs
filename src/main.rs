@@ -2,7 +2,7 @@
 //!
 //! 真正的逻辑都在库 crate 里（便于测试），这里只做三件事：
 //! 1. 安装应用内日志器（不向命令行窗口输出）；
-//! 2. 配置窗口（标题、按屏幕比例居中的初始几何、最小尺寸、强制 wgpu 后端）；
+//! 2. 配置窗口（标题、图标、按屏幕比例居中的初始几何、最小尺寸、强制 wgpu 后端）；
 //! 3. 启动 eframe 事件循环并创建 [`smallpt_gpu_rs::app::SmallptApp`]。
 
 // 发布版是一个独立的桌面 exe：以 Windows GUI 子系统启动，不再附带控制台窗口。
@@ -20,10 +20,12 @@ fn main() -> anyhow::Result<()> {
     smallpt_gpu_rs::logging::install();
     log::info!("Smallpt GPU {} 启动", env!("CARGO_PKG_VERSION"));
 
+    let window_icon = smallpt_gpu_rs::branding::window_icon().context("解码内嵌应用图标失败")?;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_app_id("smallpt-gpu-rs")
+            .with_icon(window_icon)
             // 占位尺寸：窗口创建后、显示第一帧前，`apply_default_geometry` 会按当前显示器
             // 重新计算；保留它只是为了拿不到显示器信息时 `centered: true` 有个合理回退。
             .with_inner_size([1480.0, 920.0])

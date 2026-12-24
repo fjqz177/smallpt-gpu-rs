@@ -1,6 +1,6 @@
 //! 顶部栏：品牌标识、中文菜单、撤销/重做与实时渲染状态。
 
-use eframe::egui::{self, Align2, CornerRadius, FontId, RichText, Sense, Ui, Vec2};
+use eframe::egui::{self, RichText, Ui, Vec2};
 
 use super::state_color;
 use super::theme::*;
@@ -14,16 +14,10 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
 
     ui.horizontal_centered(|ui| {
         // ---------- 品牌区 ----------
-        let (mark_rect, mark_response) =
-            ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
-        ui.painter()
-            .rect_filled(mark_rect, CornerRadius::same(8), ACCENT);
-        ui.painter().text(
-            mark_rect.center(),
-            Align2::CENTER_CENTER,
-            "S",
-            FontId::new(18.0, egui::FontFamily::Proportional),
-            BG_DEEP,
+        let mark_response = ui.add(
+            egui::Image::new(&app.brand_icon)
+                .fit_to_exact_size(Vec2::splat(28.0))
+                .alt_text("Smallpt GPU 图标"),
         );
         mark_response.on_hover_text("Smallpt GPU · Rust 路径追踪实验室");
 

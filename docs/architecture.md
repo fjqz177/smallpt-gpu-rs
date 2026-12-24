@@ -61,7 +61,7 @@
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
 | 入口 | `main.rs`、`lib.rs` | 窗口参数、模块导出 | 业务逻辑都在库里 |
-| 启动配套 | `logging.rs`、`windowing.rs` | 应用内环形日志、按屏幕比例计算并居中默认窗口 | 不接触场景与渲染资源 |
+| 启动配套 | `logging.rs`、`windowing.rs`、`branding.rs` | 应用内环形日志、按屏幕比例计算并居中默认窗口、解码内嵌品牌图标 | 不接触场景与渲染资源 |
 
 ## 3. 坐标系、相机与像素
 
@@ -440,6 +440,13 @@ egui 临时数据里）。
 - **无控制台单 exe**：`main.rs` 顶部 `#![cfg_attr(windows, windows_subsystem = "windows")]`，
   Windows 加载器不再给 exe 配控制台窗口；`log` 仍照常工作，只是目的地换成了
   `logging.rs` 的进程内环形缓冲。
+- **图标的两条通道**：`assets/app-icon.svg` 是康奈尔盒主题源稿；`build.rs` 用
+  `winresource` 把 16–256px 七尺寸的 `app-icon.ico` 编译进 exe，负责资源管理器、桌面
+  快捷方式看到的图标；`branding::window_icon()` 解码同一视觉的 512px PNG，经
+  `ViewportBuilder::with_icon` 设置打开后的窗口、任务栏与 Alt-Tab 图标。顶栏通过
+  `branding::load_texture()` 引用同一枚 PNG（不额外引入 egui 图片加载器），
+  `examples/gui_qa.rs` 也复用 `window_icon()`。
+  只设置其中一条，exe 与窗口图标就会不一致或回退成默认图标。
 - **日志存储**：`logging::install()` 只装一次全局 logger，用 `env_filter` 解析 `RUST_LOG`
   （默认 `warn,smallpt_gpu_rs=info`，所以 wgpu 的启动细节只留 warning/error）。每条记录
   保存本地时间（jiff `HH:MM:SS.mmm`）、级别、去掉 crate 前缀的模块路径和消息；最多

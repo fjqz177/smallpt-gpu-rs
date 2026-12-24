@@ -8,6 +8,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["path-tracing", "wgpu", "ray-tracing", "egui", "smallpt"]
 categories = ["graphics", "rendering"]
+build = "build.rs"
 
 # 这个项目是一个桌面可执行程序，不发布到 crates.io。
 publish = false
@@ -22,6 +23,9 @@ jiff = { version = "1.1", default-features = false, features = ["std", "tz-syste
 log = "0.4"
 rfd = "0.18"
 wgpu = "30.0"
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
 pollster = "1.0"

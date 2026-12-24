@@ -219,6 +219,8 @@ pub struct SmallptApp {
     /// 调整分辨率时换下了旧贴图；旧 TextureId 延迟到下一帧才释放，
     /// 因为当前帧的绘制指令可能还引用着它。
     pub(crate) deferred_texture_frees: Vec<egui::TextureId>,
+    /// 顶栏 28px 品牌图标；与运行时窗口图标共用 `assets/app-icon.png`。
+    pub(crate) brand_icon: egui::TextureHandle,
     pub(crate) applied_size: (u32, u32),
     pub(crate) applied_seed: u32,
     pub(crate) applied_display: DisplaySettings,
@@ -244,6 +246,7 @@ impl SmallptApp {
         // 主程序入口已调用；这里再兜一次底，保证任何嵌入方创建应用时日志也能被采集。
         crate::logging::install();
         crate::ui::theme::install(&cc.egui_ctx);
+        let brand_icon = crate::branding::load_texture(&cc.egui_ctx)?;
 
         let render_state = cc
             .wgpu_render_state
@@ -308,6 +311,7 @@ impl SmallptApp {
             texture_id,
             registered_size: (settings.width, settings.height),
             deferred_texture_frees: Vec::new(),
+            brand_icon,
             applied_size: (settings.width, settings.height),
             applied_seed: settings.seed,
             applied_display,
