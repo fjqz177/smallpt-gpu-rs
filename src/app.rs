@@ -29,6 +29,7 @@ use anyhow::{Context as _, Result};
 use eframe::egui;
 use eframe::egui_wgpu;
 
+use crate::export;
 use crate::history::EditHistory;
 use crate::math::Vec3;
 use crate::render::gpu::{DEFAULT_SEED, GpuRenderer};
@@ -189,17 +190,75 @@ pub struct QaSnapshot {
     pub toast: Option<String>,
 }
 
-/// 正在后台编码的 PNG 保存任务。
+/// 正在后台编码的图像导出任务（8 位 PNG / 16 位 PNG / 线性 HDR 共用这一条路径）。
 ///
-/// 主线程只做了显存读回（`read_display_rgba8`），最慢的 PNG 编码与落盘在工作线程里；
+/// 主线程只做了显存读回，最慢的编码与落盘在工作线程里；
 /// 每帧用 [`SmallptApp::poll_png_save`] 轮询一次结果，完成后弹 Toast 或错误对话框。
 pub(crate) struct PngSave {
     path: PathBuf,
     file_name: String,
+    kind: ExportKind,
     width: u32,
     height: u32,
     samples: u32,
     receiver: Receiver<Result<(), String>>,
+}
+
+/// 可导出的图像格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    /// 8 位 RGBA PNG：屏幕上看到的显示画面（原版 `toInt` 的等价物）。
+    Png8,
+    /// 16 位 RGB PNG：同样的显示编码，但保留 16 位精度。
+    Png16,
+    /// Radiance `.hdr`：线性辐射亮度，不做色调映射。
+    Hdr,
+}
+
+impl ExportKind {
+    fn dialog_title(self) -> &'static str {
+        match self {
+            ExportKind::Png8 => "保存渲染结果（PNG）",
+            ExportKind::Png16 => "导出 16 位 PNG（显示编码，16 位精度）",
+            ExportKind::Hdr => "导出线性 HDR（Radiance .hdr，无色调映射）",
+        }
+    }
+
+    fn filter(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            ExportKind::Png8 | ExportKind::Png16 => ("PNG 图像", &["png"]),
+            ExportKind::Hdr => ("Radiance HDR", &["hdr"]),
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            ExportKind::Hdr => "hdr",
+            _ => "png",
+        }
+    }
+
+    fn file_name_suffix(self) -> &'static str {
+        match self {
+            ExportKind::Png8 => "",
+            ExportKind::Png16 => "_16bit",
+            ExportKind::Hdr => "_linear",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ExportKind::Png8 => "PNG",
+            ExportKind::Png16 => "16 位 PNG",
+            ExportKind::Hdr => "HDR",
+        }
+    }
+}
+
+/// 交给工作线程的像素数据：8 位 PNG 用显示纹理，其余用线性亮度。
+enum ExportPixels {
+    Display(Vec<u8>),
+    Linear(Vec<Vec3>),
 }
 
 /// 界面通过按钮/菜单/快捷键发出的「动作」请求。
@@ -211,6 +270,8 @@ pub(crate) enum Action {
     LoadBuiltin(&'static str),
     RequestOpenScene,
     RequestSavePng,
+    RequestSavePng16,
+    RequestSaveHdr,
     RestoreScene,
     ResetView,
     Undo,
@@ -505,7 +566,9 @@ impl SmallptApp {
                 }
             }
             Action::RequestOpenScene => self.open_scene_dialog(ctx),
-            Action::RequestSavePng => self.save_png_dialog(ctx),
+            Action::RequestSavePng => self.save_image_dialog(ctx, ExportKind::Png8),
+            Action::RequestSavePng16 => self.save_image_dialog(ctx, ExportKind::Png16),
+            Action::RequestSaveHdr => self.save_image_dialog(ctx, ExportKind::Hdr),
             Action::RestoreScene => {
                 self.scene = self.pristine.clone();
                 self.selected_sphere = None;
@@ -627,8 +690,9 @@ impl SmallptApp {
         ctx.request_repaint();
     }
 
-    /// 给保存对话框用的默认文件名，例如 `smallpt_cornell_960x720_64spp.png`。
-    fn default_png_name(&self) -> String {
+    /// 给保存对话框用的默认文件名，例如 `smallpt_cornell_960x720_64spp.png`、
+    /// `smallpt_cornell_960x720_64spp_linear.hdr`。
+    fn default_image_name(&self, kind: ExportKind) -> String {
         let stem = match &self.scene_source {
             SceneSource::Builtin(id) => (*id).to_owned(),
             SceneSource::File(path) => path
@@ -649,40 +713,82 @@ impl SmallptApp {
             .collect();
         let (width, height) = self.gpu.size();
         format!(
-            "smallpt_{safe_stem}_{width}x{height}_{}spp.png",
-            self.gpu.sample_count().max(1)
+            "smallpt_{safe_stem}_{width}x{height}_{}spp{}.{}",
+            self.gpu.sample_count().max(1),
+            kind.file_name_suffix(),
+            kind.extension()
         )
     }
 
-    fn save_png_dialog(&mut self, ctx: &egui::Context) {
+    /// 从累积缓冲读回逐像素的**线性平均**亮度（xyz 总和 ÷ w 计数）。
+    ///
+    /// 16 位 PNG 与 HDR 导出用；8 位 PNG 走显示纹理，不经过这里。
+    fn read_linear_image(&self) -> Vec<Vec3> {
+        self.gpu
+            .read_accumulation()
+            .into_iter()
+            .map(|pixel| {
+                let inverse = 1.0 / pixel[3].max(1.0);
+                Vec3::new(pixel[0] * inverse, pixel[1] * inverse, pixel[2] * inverse)
+            })
+            .collect()
+    }
+
+    /// 「保存 / 导出」的统一入口：选路径 → 主线程读回 → 工作线程编码并原子落盘。
+    ///
+    /// 主线程只做显存读回（几毫秒），最慢的编码与写盘交给工作线程；
+    /// 结果通过 [`Self::poll_png_save`] 每帧轮询，期间界面照常渲染。
+    fn save_image_dialog(&mut self, ctx: &egui::Context, kind: ExportKind) {
         if self.pending_png_save.is_some() {
-            self.set_toast("上一张 PNG 还在编码，请稍候再保存", ToastTone::Warn);
+            self.set_toast("上一张图还在编码，请稍候再保存", ToastTone::Warn);
             ctx.request_repaint();
             return;
         }
+        let (filter_name, extensions) = kind.filter();
         let picked = rfd::FileDialog::new()
-            .set_title("保存渲染结果（PNG）")
-            .add_filter("PNG 图像", &["png"])
-            .set_file_name(self.default_png_name())
+            .set_title(kind.dialog_title())
+            .add_filter(filter_name, extensions)
+            .set_file_name(self.default_image_name(kind))
             .save_file();
         let Some(mut path) = picked else {
             return;
         };
         if path.extension().is_none() {
-            path.set_extension("png");
+            path.set_extension(kind.extension());
         }
 
-        // 主线程只读回显存（几毫秒），PNG 编码与原子落盘交给工作线程；
-        // 结果通过 poll_png_save 每帧轮询，期间界面照常渲染。
         let (width, height) = self.gpu.size();
         let samples = self.gpu.sample_count();
-        let rgba = self.gpu.read_display_rgba8();
+        let display = self.settings.display();
+        let pixels = match kind {
+            ExportKind::Png8 => ExportPixels::Display(self.gpu.read_display_rgba8()),
+            ExportKind::Png16 | ExportKind::Hdr => ExportPixels::Linear(self.read_linear_image()),
+        };
         let (sender, receiver) = mpsc::channel();
         let job_path = path.clone();
         std::thread::spawn(move || {
-            let result = crate::export::encode_png(width, height, &rgba).and_then(|bytes| {
-                crate::export::write_atomically(&job_path, &bytes)
-                    .map_err(|error| format!("写入 PNG 失败：{error}"))
+            let result = match (&pixels, kind) {
+                (ExportPixels::Display(rgba), ExportKind::Png8) => {
+                    export::encode_png(width, height, rgba)
+                }
+                (ExportPixels::Linear(linear), ExportKind::Png16) => export::encode_png16(
+                    width,
+                    height,
+                    &export::linear_to_rgb16(
+                        linear,
+                        display.tone_map,
+                        display.exposure_ev,
+                        display.gamma,
+                    ),
+                ),
+                (ExportPixels::Linear(linear), ExportKind::Hdr) => {
+                    export::encode_hdr(width, height, &export::flatten_linear(linear))
+                }
+                _ => Err("导出格式与像素数据不匹配".to_owned()),
+            }
+            .and_then(|bytes| {
+                export::write_atomically(&job_path, &bytes)
+                    .map_err(|error| format!("写入 {} 失败：{error}", kind.extension()))
             });
             // 发送失败只说明界面已退出，没什么可补救的。
             let _ = sender.send(result);
@@ -691,13 +797,14 @@ impl SmallptApp {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("PNG")
+            .unwrap_or("图像")
             .to_owned();
-        log::info!("开始在后台编码 PNG：{}", path.display());
+        log::info!("开始在后台导出 {}：{}", kind.label(), path.display());
         self.set_toast(format!("正在编码并保存 {file_name}…"), ToastTone::Info);
         self.pending_png_save = Some(PngSave {
             path,
             file_name,
+            kind,
             width,
             height,
             samples,
@@ -706,7 +813,7 @@ impl SmallptApp {
         ctx.request_repaint();
     }
 
-    /// 每帧轮询后台 PNG 保存：完成就弹 Toast / 错误对话框，未完成就请求下一帧。
+    /// 每帧轮询后台导出：完成就弹 Toast / 错误对话框，未完成就请求下一帧。
     pub(crate) fn poll_png_save(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.pending_png_save else {
             return;
@@ -727,7 +834,7 @@ impl SmallptApp {
             .expect("刚确认有保存任务在等待");
         match result {
             Ok(()) => {
-                log::info!("已保存 PNG：{}", job.path.display());
+                log::info!("已保存 {}：{}", job.kind.label(), job.path.display());
                 self.set_toast(
                     format!(
                         "已保存 {} · {}×{} · {} spp",

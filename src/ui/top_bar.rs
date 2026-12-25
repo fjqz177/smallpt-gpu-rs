@@ -90,9 +90,26 @@ fn file_menu(app: &SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         if ui
             .add(egui::Button::new("保存 PNG…").shortcut_text("Ctrl+S"))
+            .on_hover_text("当前显示画面，8 位 RGBA")
             .clicked()
         {
             actions.push(Action::RequestSavePng);
+            ui.close();
+        }
+        if ui
+            .add(egui::Button::new("导出 16 位 PNG…"))
+            .on_hover_text("同样的显示编码，但保留 16 位精度，适合后期调色")
+            .clicked()
+        {
+            actions.push(Action::RequestSavePng16);
+            ui.close();
+        }
+        if ui
+            .add(egui::Button::new("导出线性 HDR…"))
+            .on_hover_text("Radiance .hdr：线性辐射亮度，不做色调映射，适合合成与重新曝光")
+            .clicked()
+        {
+            actions.push(Action::RequestSaveHdr);
             ui.close();
         }
         ui.separator();

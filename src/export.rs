@@ -1,10 +1,18 @@
-//! PNG 导出的小工具：把 GPU 读回的 RGBA8 字节写成磁盘上的 PNG 文件。
+//! PNG 导出的小工具：把 GPU 读回的像素写成磁盘上的图像文件。
 //!
 //! 单独拆出来是为了三件事：
 //! 1. 让 [`crate::app::SmallptApp`] 的文件对话框逻辑保持简短；
 //! 2. 这段「数据 → 文件」的代码可以不依赖窗口与 GPU 做单元测试；
 //! 3. 把**编码**（纯 CPU，可以放到后台线程）和**落盘**（原子写）拆开：
-//!    界面在主线程读回显存后，把最慢的 PNG 编码交给工作线程，不卡 UI。
+//!    界面在主线程读回显存后，把最慢的编码交给工作线程，不卡 UI。
+//!
+//! # 三种输出
+//!
+//! - [`encode_png`]：8 位 RGBA，就是屏幕上看到的显示画面（原版 `toInt` 的等价物）；
+//! - [`encode_png16`]：16 位 RGB，同样的显示编码但保留 16 位精度，给后期调色留余地；
+//! - [`encode_hdr`]：Radiance `.hdr`，**线性**辐射亮度不做任何色调映射，给合成/调光用。
+//!   后两种从累积缓冲读回线性值（[`crate::render::gpu::GpuRenderer::read_accumulation`]），
+//!   再用 [`linear_to_rgb16`] 做显示编码或直接交给 `image` 的 RGBE 编码器。
 //!
 //! # 原子写
 //!
@@ -15,6 +23,9 @@
 use std::path::{Path, PathBuf};
 
 use image::ImageEncoder as _;
+
+use crate::math::Vec3;
+use crate::render::tonemap::{ToneMap, encode_channel};
 
 /// 把行优先、左上角原点的 RGBA8 像素数据保存为 PNG（同步版：编码 + 原子落盘）。
 ///
@@ -51,6 +62,105 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Strin
         .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|error| format!("PNG 编码失败：{error}"))?;
     Ok(buffer.into_inner())
+}
+
+/// 把 16 位 RGB（每像素 3 个 `u16`，行优先）编码成 16 位 PNG 字节。纯 CPU，适合放进工作线程。
+pub fn encode_png16(width: u32, height: u32, rgb: &[u16]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("图片宽高必须大于 0".to_owned());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| "图片尺寸过大，无法计算像素字节数".to_owned())?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "16 位像素数 {} 与 {}×{} 的 RGB16 期望值 {} 不符",
+            rgb.len(),
+            width,
+            height,
+            expected
+        ));
+    }
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    let encoder = image::codecs::png::PngEncoder::new(&mut buffer);
+    encoder
+        .write_image(
+            bytemuck::cast_slice(rgb),
+            width,
+            height,
+            image::ExtendedColorType::Rgb16,
+        )
+        .map_err(|error| format!("16 位 PNG 编码失败：{error}"))?;
+    Ok(buffer.into_inner())
+}
+
+/// 把**线性** RGB 辐射亮度（每像素 3 个 `f32`，行优先）编码成 Radiance `.hdr`
+/// （RGBE 共享指数，32 位/像素）。不做任何色调映射，保留场景的动态范围。
+pub fn encode_hdr(width: u32, height: u32, rgb_f32: &[f32]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("图片宽高必须大于 0".to_owned());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| "图片尺寸过大，无法计算像素数".to_owned())?;
+    if rgb_f32.len() != expected {
+        return Err(format!(
+            "线性像素数 {} 与 {}×{} 的 RGB 期望值 {} 不符",
+            rgb_f32.len(),
+            width,
+            height,
+            expected
+        ));
+    }
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    let encoder = image::codecs::hdr::HdrEncoder::new(&mut buffer);
+    encoder
+        .write_image(
+            bytemuck::cast_slice(rgb_f32),
+            width,
+            height,
+            image::ExtendedColorType::Rgb32F,
+        )
+        .map_err(|error| format!("HDR 编码失败：{error}"))?;
+    Ok(buffer.into_inner())
+}
+
+/// 逐像素的线性 RGB（行优先），从 GPU 累积缓冲算出的平均值。
+pub type LinearImage = Vec<Vec3>;
+
+/// 把线性亮度做与显示纹理完全相同的编码（曝光 → 色调映射 → Gamma），输出 16 位 RGB。
+///
+/// 与 [`crate::render::tonemap::encode_rgb8`] 走同一个 `encode_channel`，
+/// 所以 16 位 PNG 看起来和 8 位一样，只是量化从 256 级变成 65536 级。
+pub fn linear_to_rgb16(
+    linear: &LinearImage,
+    tone_map: ToneMap,
+    exposure_ev: f32,
+    gamma: f32,
+) -> Vec<u16> {
+    let quantize = |channel: f32| -> u16 {
+        (encode_channel(channel, tone_map, exposure_ev, gamma) * 65535.0 + 0.5) as u16
+    };
+    let mut out = Vec::with_capacity(linear.len() * 3);
+    for color in linear {
+        out.push(quantize(color.x));
+        out.push(quantize(color.y));
+        out.push(quantize(color.z));
+    }
+    out
+}
+
+/// 把逐像素线性 RGB 摊平成 `image` 编码器要的连续 `f32` 切片。
+pub fn flatten_linear(linear: &LinearImage) -> Vec<f32> {
+    let mut out = Vec::with_capacity(linear.len() * 3);
+    for color in linear {
+        out.push(color.x);
+        out.push(color.y);
+        out.push(color.z);
+    }
+    out
 }
 
 /// 原子写：先写同目录的临时文件，再 rename 覆盖目标。
@@ -167,5 +277,76 @@ mod tests {
         let missing_dir = temp_png_path("atomic-missing").join("nested").join("x.png");
         assert!(write_atomically(&missing_dir, b"png").is_err());
         assert!(!missing_dir.exists());
+    }
+
+    #[test]
+    fn encodes_16_bit_png_that_decodes_back_exactly() {
+        let pixels: Vec<u16> = vec![0, 32768, 65535, 12345, 23456, 1];
+        let bytes = encode_png16(2, 1, &pixels).expect("16 位 PNG 应能编码");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .expect("写出的是合法 PNG")
+            .to_rgb16();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.as_raw(), &pixels, "16 位应无损往返");
+
+        assert!(encode_png16(0, 1, &pixels).is_err());
+        assert!(encode_png16(2, 1, &pixels[..5]).is_err());
+    }
+
+    #[test]
+    fn encodes_radiance_hdr_with_scene_linear_values() {
+        // 1.0 以外的值才看得出「没有做色调映射」：HDR 里 12.0 仍是 12.0。
+        let linear = vec![12.0_f32, 0.25, 1.0, 0.0, 3.5, 0.125];
+        let bytes = encode_hdr(2, 1, &linear).expect("HDR 应能编码");
+        assert!(bytes.starts_with(b"#?RADIANCE\n"), "Radiance 魔术字节");
+        assert!(
+            bytes
+                .windows(b"FORMAT=32-bit_rle_rgbe".len())
+                .any(|w| w == b"FORMAT=32-bit_rle_rgbe")
+        );
+
+        let decoder = image::codecs::hdr::HdrDecoder::new(std::io::Cursor::new(&bytes[..]))
+            .expect("解码器应接受这份文件");
+        let decoded = image::DynamicImage::from_decoder(decoder)
+            .expect("应能解码")
+            .to_rgb32f();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        // RGBE 每像素共享一个指数、8 位尾数：小通道相对大通道的误差可达其量级的 1/128，
+        // 所以按像素最大通道设容差，而不是按每个通道自己的相对误差。
+        for (got, want) in decoded
+            .as_raw()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(linear.as_chunks::<3>().0)
+        {
+            let scale = want.iter().fold(0.0_f32, |acc, value| acc.max(value.abs()));
+            for channel in 0..3 {
+                assert!(
+                    (got[channel] - want[channel]).abs() <= scale / 128.0 + 1.0e-9,
+                    "HDR 往返偏差过大：{} vs {}",
+                    got[channel],
+                    want[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linear_to_rgb16_matches_the_display_curve_at_16_bit_precision() {
+        let linear = vec![Vec3::ZERO, Vec3::splat(1.0), Vec3::splat(0.5)];
+        let rgb = linear_to_rgb16(&linear, ToneMap::Clamp, 0.0, 2.2);
+        assert_eq!(&rgb[..3], &[0, 0, 0]);
+        assert_eq!(&rgb[3..6], &[65535, 65535, 65535]);
+        // 与 8 位编码一致：8 位是 186（pow(0.5, 1/2.2) ≈ 0.7297），16 位约为 47833。
+        let expected = (encode_channel(0.5, ToneMap::Clamp, 0.0, 2.2) * 65535.0 + 0.5) as u16;
+        assert_eq!(rgb[6], expected);
+        assert!((186.0 / 255.0 - expected as f32 / 65535.0).abs() < 0.002);
+
+        // 曝光 +1 EV 让 0.5 变成 1.0（截断后满量程）。
+        let brighter = linear_to_rgb16(&linear, ToneMap::Clamp, 1.0, 2.2);
+        assert_eq!(&brighter[3..6], &[65535, 65535, 65535]);
+        assert!(brighter[6] > expected);
     }
 }

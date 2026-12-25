@@ -1320,6 +1320,82 @@ mod tests {
     }
 
     #[test]
+    fn linear_export_from_accumulation_matches_the_display_texture() {
+        // 「导出 16 位 PNG / HDR」从累积缓冲读线性值再编码；16 位版本必须和 8 位显示纹理
+        // 是同一条显示曲线，HDR 则应原样保留线性亮度。
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 导出测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = default_scene().load();
+        let (width, height) = (32u32, 24u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(3);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(2);
+
+        let display = renderer.read_display_rgba8();
+        let linear: Vec<Vec3> = renderer
+            .read_accumulation()
+            .into_iter()
+            .map(|pixel| {
+                let inverse = 1.0 / pixel[3].max(1.0);
+                Vec3::new(pixel[0] * inverse, pixel[1] * inverse, pixel[2] * inverse)
+            })
+            .collect();
+        let rgb16 = crate::export::linear_to_rgb16(&linear, ToneMap::Clamp, 0.0, 2.2);
+        assert_eq!(rgb16.len(), (width * height * 3) as usize);
+        for (index, (sixteen, eight)) in rgb16
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(display.as_chunks::<4>().0)
+            .enumerate()
+        {
+            for channel in 0..3 {
+                let scaled = i32::from(sixteen[channel]);
+                let difference = (scaled - 257 * i32::from(eight[channel])).abs();
+                assert!(
+                    difference <= 257,
+                    "像素 {index} 通道 {channel}: 16 位 {scaled} 与 8 位 {} 不在同一条显示曲线上",
+                    eight[channel]
+                );
+            }
+        }
+
+        let hdr = crate::export::encode_hdr(width, height, &crate::export::flatten_linear(&linear))
+            .expect("HDR 编码应成功");
+        let decoder = image::codecs::hdr::HdrDecoder::new(std::io::Cursor::new(&hdr[..]))
+            .expect("HDR 解码器应接受");
+        let decoded = image::DynamicImage::from_decoder(decoder)
+            .expect("HDR 应能解码")
+            .to_rgb32f();
+        // RGBE 每像素共享一个指数、8 位尾数：量化误差不超过该像素最大通道的 1/128。
+        for (got, want) in decoded
+            .as_raw()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(linear.iter())
+        {
+            let scale = want.max_component();
+            let want = [want.x, want.y, want.z];
+            for channel in 0..3 {
+                assert!(
+                    (got[channel] - want[channel]).abs() <= scale / 128.0 + 1.0e-9,
+                    "HDR 往返偏差过大：{} vs {want:?}",
+                    got[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gpu_renders_all_builtin_scenes_without_errors() {
         let Some(test_gpu) = create_test_gpu() else {
             eprintln!("跳过 GPU 全场景测试：没有可用的 wgpu 适配器");
