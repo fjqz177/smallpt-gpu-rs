@@ -468,6 +468,20 @@ impl SmallptApp {
         }
     }
 
+    /// 渲染开关（右侧主按钮、「渲染」菜单、右键菜单）的统一文案：按下它会做什么。
+    ///
+    /// 三处入口共用一个函数，免得某一处漏掉「已完成 → 重新开始」这个分支
+    /// （右键菜单曾经就漏过：达标后仍显示「继续渲染」，按下去却从头采样）。
+    pub(crate) fn toggle_running_label(&self) -> &'static str {
+        if self.running {
+            "暂停渲染"
+        } else if self.is_complete() {
+            "重新开始"
+        } else {
+            "继续渲染"
+        }
+    }
+
     /// 场景是否相对刚加载时被修改过。
     pub(crate) fn is_modified(&self) -> bool {
         self.scene != self.pristine

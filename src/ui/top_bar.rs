@@ -140,15 +140,8 @@ fn scene_menu(app: &SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
 
 fn render_menu(app: &SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     ui.menu_button("渲染", |ui| {
-        let toggle_label = if app.running {
-            "暂停渲染"
-        } else if app.is_complete() {
-            "重新开始"
-        } else {
-            "继续渲染"
-        };
         if ui
-            .add(egui::Button::new(toggle_label).shortcut_text("Space"))
+            .add(egui::Button::new(app.toggle_running_label()).shortcut_text("Space"))
             .clicked()
         {
             actions.push(Action::ToggleRunning);

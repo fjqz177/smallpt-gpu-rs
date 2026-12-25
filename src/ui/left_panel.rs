@@ -94,9 +94,13 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
                 );
                 let button = egui::Button::new(RichText::new(entry.short_title).size(12.5))
                     .selected(selected);
-                let response = ui
-                    .add_sized([cell_width, 30.0], button)
-                    .on_hover_text(format!("{}\n{}", entry.title, entry.blurb));
+                // on_hover_ui 的闭包只在真的悬停时才排版；on_hover_text(format!(..))
+                // 则每帧都先把字符串拼出来。
+                let response = ui.add_sized([cell_width, 30.0], button).on_hover_ui(|ui| {
+                    ui.set_max_width(320.0);
+                    ui.label(RichText::new(entry.title).strong());
+                    ui.label(RichText::new(entry.blurb).color(TEXT_MUTED));
+                });
                 app.layout_rects.scene_cards.push((entry.id, response.rect));
                 if response.clicked() {
                     actions.push(Action::LoadBuiltin(entry.id));
@@ -273,18 +277,23 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
                                     TEXT
                                 }),
                             )
-                            .on_hover_text(format!(
-                                "球心 ({:.2}, {:.2}, {:.2}){}\n材质：{}",
-                                sphere.center.x,
-                                sphere.center.y,
-                                sphere.center.z,
-                                if sphere.is_emissive() {
-                                    "  ·  发光"
-                                } else {
-                                    ""
-                                },
-                                sphere.material.description()
-                            ))
+                            .on_hover_ui(|ui| {
+                                ui.set_max_width(320.0);
+                                ui.label(format!(
+                                    "球心 ({:.2}, {:.2}, {:.2}){}",
+                                    sphere.center.x,
+                                    sphere.center.y,
+                                    sphere.center.z,
+                                    if sphere.is_emissive() {
+                                        "  ·  发光"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                                ui.label(
+                                    RichText::new(sphere.material.description()).color(TEXT_MUTED),
+                                );
+                            })
                         })
                         .inner;
                     if reveal && selected {

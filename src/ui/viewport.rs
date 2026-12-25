@@ -5,8 +5,8 @@
 //! 画面上的 HUD 小标签与选中球体的瞄准圈也可以画在同一个坐标空间里。
 
 use eframe::egui::{
-    self, Color32, CursorIcon, FontFamily, FontId, PointerButton, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, pos2,
+    self, Color32, CursorIcon, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    Vec2, pos2,
 };
 
 use super::theme::*;
@@ -212,11 +212,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
     }
     if !middle_down && !suppress_menu {
         let has_selection = app.selected_sphere.is_some();
-        let running_label = if app.running {
-            "暂停渲染"
-        } else {
-            "继续渲染"
-        };
+        let running_label = app.toggle_running_label();
         image_response.context_menu(|ui| {
             if ui
                 .add_enabled(
@@ -272,7 +268,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
     paint_chip(
         &painter,
         pos2(image_rect.left() + 10.0, image_rect.top() + 10.0),
-        &title_text,
+        title_text,
         TEXT,
         chip_bg,
     );
@@ -285,7 +281,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         &painter,
         image_rect.right() - 10.0,
         image_rect.top() + 10.0,
-        &samples_text,
+        samples_text,
         TEXT,
         chip_bg,
     );
@@ -320,19 +316,16 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         None
     };
     if let Some((text, color)) = overlay_badge {
-        let galley = painter.layout_no_wrap(
-            text.clone(),
-            FontId::new(12.0, FontFamily::Proportional),
-            color,
-        );
+        // 排版一次：量宽度决定居中位置后，用同一个 galley 画。
+        let galley = widgets::chip_galley(&painter, text, color);
         let chip_width = galley.size().x + 16.0;
-        paint_chip(
+        widgets::paint_chip_galley(
             &painter,
             pos2(
                 image_rect.center().x - chip_width / 2.0,
                 image_rect.top() + 10.0,
             ),
-            &text,
+            galley,
             color,
             Color32::from_rgba_unmultiplied(8, 10, 15, 220),
         );
@@ -373,20 +366,17 @@ fn paint_chip_right(
     painter: &egui::Painter,
     right: f32,
     top: f32,
-    text: &str,
+    text: impl Into<String>,
     text_color: Color32,
     background: Color32,
 ) -> Rect {
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        FontId::new(12.0, FontFamily::Proportional),
-        text_color,
-    );
+    // 只排版一次：量完宽度直接用同一个 galley 画。
+    let galley = widgets::chip_galley(painter, text, text_color);
     let width = galley.size().x + 16.0;
-    paint_chip(
+    widgets::paint_chip_galley(
         painter,
         pos2(right - width, top),
-        text,
+        galley,
         text_color,
         background,
     )
@@ -479,7 +469,7 @@ fn draw_selection_marker(app: &SmallptApp, painter: &egui::Painter, image_rect: 
     } else {
         pos2(screen.x - 105.0, screen.y - 26.0)
     };
-    paint_chip(painter, label_pos, &label, BG_DEEP, ACCENT);
+    paint_chip(painter, label_pos, label, BG_DEEP, ACCENT);
 }
 
 #[cfg(test)]

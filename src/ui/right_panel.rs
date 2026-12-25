@@ -33,15 +33,8 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
 fn render_controls(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     widgets::section_title(ui, "渲染控制");
 
-    let primary_label = if app.running {
-        "暂停渲染"
-    } else if app.is_complete() {
-        "重新开始"
-    } else {
-        "继续渲染"
-    };
     let full_width = ui.available_width();
-    if widgets::primary_button(ui, primary_label, full_width).clicked() {
+    if widgets::primary_button(ui, app.toggle_running_label(), full_width).clicked() {
         actions.push(Action::ToggleRunning);
     }
     ui.add_space(3.0);

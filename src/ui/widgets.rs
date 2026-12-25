@@ -3,9 +3,11 @@
 //! 这些函数只做纯展示，不接触应用状态；让各个面板的代码读起来像「排版」，
 //! 而不是重复的 `Frame::new().fill(...)...` 样板。
 
+use std::sync::Arc;
+
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Painter, Pos2, Rect, Response,
-    RichText, Stroke, Ui, Vec2,
+    self, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Margin, Painter, Pos2, Rect,
+    Response, RichText, Stroke, Ui, Vec2,
 };
 
 use super::theme::*;
@@ -59,23 +61,45 @@ pub fn card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// 在原始 painter 上画一个半透明底色的文字小标签（用于画面上的 HUD 覆盖层）。
-///
-/// 返回标签占用的矩形，方便调用方继续排下一个。
-pub fn paint_chip(
+/// HUD 小标签的字体。
+fn chip_font() -> FontId {
+    FontId::new(12.0, FontFamily::Proportional)
+}
+
+/// 把 HUD 标签文字排版一次。需要先量宽度再决定位置时（右对齐、居中），
+/// 用这个而不是 `paint_chip`，否则同一段文字会排版两遍。
+pub fn chip_galley(painter: &Painter, text: impl Into<String>, text_color: Color32) -> Arc<Galley> {
+    painter.layout_no_wrap(text.into(), chip_font(), text_color)
+}
+
+/// 用已经排好的 galley 画一个半透明底色的文字小标签，返回它占用的矩形。
+pub fn paint_chip_galley(
     painter: &Painter,
     pos: Pos2,
-    text: &str,
+    galley: Arc<Galley>,
     text_color: Color32,
     background: Color32,
 ) -> Rect {
-    let font = FontId::new(12.0, FontFamily::Proportional);
-    let galley = painter.layout_no_wrap(text.to_owned(), font, text_color);
     let size = galley.size() + Vec2::new(16.0, 8.0);
     let rect = Rect::from_min_size(pos, size);
     painter.rect_filled(rect, CornerRadius::same(8), background);
     painter.galley(pos + Vec2::new(8.0, 4.0), galley, text_color);
     rect
+}
+
+/// 在原始 painter 上画一个半透明底色的文字小标签（用于画面上的 HUD 覆盖层）。
+///
+/// 返回标签占用的矩形，方便调用方继续排下一个。
+/// `text` 收 `impl Into<String>`：调用方手里已经有 `String` 时直接移交，不再克隆一次。
+pub fn paint_chip(
+    painter: &Painter,
+    pos: Pos2,
+    text: impl Into<String>,
+    text_color: Color32,
+    background: Color32,
+) -> Rect {
+    let galley = chip_galley(painter, text, text_color);
+    paint_chip_galley(painter, pos, galley, text_color, background)
 }
 
 /// 主行动按钮：暖琥珀填充 + 深色粗体字。
@@ -192,16 +216,17 @@ impl UiExt for Ui {
         let width = ((total - gap * 2.0) / 3.0).max(48.0);
         self.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for (axis, component) in [
-                ("X", &mut value.x),
-                ("Y", &mut value.y),
-                ("Z", &mut value.z),
+            // 前缀用常量：早先每帧对每个分量 format! 一次，三个分量就是三次分配。
+            for (prefix, component) in [
+                ("X ", &mut value.x),
+                ("Y ", &mut value.y),
+                ("Z ", &mut value.z),
             ] {
                 let drag = egui::DragValue::new(component)
                     .speed(speed)
                     .range(range.clone())
                     .max_decimals(decimals)
-                    .prefix(format!("{axis} "));
+                    .prefix(prefix);
                 changed |= ui.add_sized([width, 22.0], drag).changed();
             }
         });
