@@ -179,7 +179,7 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
             ui.label(RichText::new("算法血统").size(font::BODY).strong().color(TEXT));
             widgets::hint(
                 ui,
-                "Kevin Beason 的 smallpt（2008）→ David Bucciarelli 的 SmallptGPU2（2009）→ smallpt-gpu-py → 本项目的 Rust 重写与全新界面。原版与移植版都采用 MIT 许可证，署名见仓库 LICENSE。",
+                "Kevin Beason 的 smallpt（2008）→ David Bucciarelli 的 SmallptGPU/SmallptGPU2（2009）→ 本仓库作者的 smallptGPU-Py → 本项目。内置场景按作者分组：Kevin 的 smallpt.cpp 原版、Kevin 的 extraScenes.txt、以及 SmallptGPU 社区移植示例（docs/scenes.md）。原版与移植版都采用 MIT 许可证，署名见仓库 LICENSE。",
             );
             ui.add_space(6.0);
 

@@ -56,7 +56,7 @@
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
 | 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
-| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、15 个内置场景与两种追踪语义 | 不做求交、不接触 GPU |
+| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、16 个内置场景与两种追踪语义 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
@@ -271,9 +271,32 @@ eps 从 1e-4 改成 0.01 对 sky 的结果没有影响，已实测）。
 绝对误差约 1.9/255，只剩采样噪声；相同声明的 Rust 结果与独立 C++ double 基准一致）。
 这说明站点图来自更早的一版场景，两份官方材料本身有冲突。
 
-内置场景的处理：`scenes/vista.scn` 按站点参考图重建（22 球，暮色）；新增 15 号内置
+内置场景的处理：`scenes/vista.scn` 按站点参考图重建（22 球，暮色）；另一个内置
 `scenes/vista_declaration.scn` 逐字保留 extraScenes.txt 的声明原版（24 球）。`overlap`
 继续按站点参考图用 `offset 0.1`（原版 main 的 140 会让画面出现大块黑色）。
+
+#### 4.5.3 内置场景的作者/来源分组（`BuiltinOrigin`）
+
+16 个内置场景分为三组，`BuiltinScene.origin` 是唯一数据源，界面标题下、卡片悬停
+和文档都用它（详细证据与逐项表见 [scenes.md](scenes.md)）：
+
+| 分组 | 数量 | 来源 |
+|---|---:|---|
+| `BeasonSmallpt` | 1 | `smallpt_cornell`：Kevin Beason `smallpt.cpp` 的 `spheres[]` 原文（灯半径 600、`.999` 镜面、`fov 0.5135 rad`、`offset 140`） |
+| `BeasonExtraScenes` | 9 | `sky`…`forest` 等 8 个 `extraScenes.txt` 声明，外加 `vista_declaration` 声明对照（`vista` 本身按站点参考图重建） |
+| `BucciarelliSmallptGpu` | 6 | `cornell`、`simple`、`caustic`、`caustic3`、`cornell_large`、`complex`——David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包自带 `.scn` |
+
+**SmallptGPU/SmallptGPU2 不是 Kevin 的声明**：它们由 David Bucciarelli 编写，是基于
+smallpt 的社区 OpenCL 移植，Kevin 的 smallpt 主页在 Ports 栏链接它们。两个官方分发包
+都含同样 6 个场景；本仓库这 6 个 `.scn` 与分发包逐字节一致（逐文件 SHA-256 已比对）。
+因此默认排在第一位、叫「康奈尔盒」的 `cornell` 是 **SmallptGPU 改版**（相机 z=205.6、
+灯半径 7、镜面颜色 .9、显式光采样），不是 `smallpt.cpp` 自带的原版 Cornell Box；
+原版由新加的 `smallpt_cornell` 提供（相机 z=295.6、灯半径 600、.999 镜面，
+`tracer smallpt`）。
+
+`smallptGPU-Py`（旧文档写 smallpt-gpu-py）是本仓库作者 fjqz177 的 Python/OpenCL 移植版，
+用于行为参照，既不是 Kevin 的原文也不属于 Ports 栏；作者页上的 tokaspt、BSGP、
+JavaScript/Haskell/Swift 移植、smallpaint 等其余社区项目没有内置场景进入本软件。
 
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
@@ -566,7 +589,7 @@ egui 临时数据里）。
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
-  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十五个内置场景逐个冒烟渲染、overlap 的经典语义
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十六个内置场景逐个冒烟渲染、overlap 的经典语义
   CPU/GPU 对拍（relative L1 ≈ 6.7e-5、相关 1.000000）、sky 的巨型球经典模式对拍
   （64×48×4 spp，relative L1 ≈ 1.1e-2、相关 0.9993，同时验证 WGSL 的 `Df` 与
   `df_guard`）；三盏灯之间夹着不发光球的多光源对拍（relative L1 ≈ 9e-5、相关 0.999999），
@@ -614,7 +637,7 @@ egui 临时数据里）。
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
 | 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
-| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、15 个内置场景的球数/灯数/fov/追踪语义、旧文件默认值 |
+| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、16 个内置场景的球数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值 |
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
@@ -631,7 +654,7 @@ egui 临时数据里）。
 3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
    可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
    `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
-4. 界面场景网格按 2 列布局自动排列（当前 15 个占 8 行，末行单卡；场景页有滚动区）；
+4. 界面场景网格按 2 列布局自动排列（当前 16 个正好 8 行；场景页有滚动区）；
 
 ### 9.2 添加一种材质 / 改算法
 

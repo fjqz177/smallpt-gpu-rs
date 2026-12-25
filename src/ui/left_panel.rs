@@ -10,7 +10,7 @@ use super::widgets::{self, UiExt};
 use crate::app::{Action, LeftTab, SceneSource, SmallptApp};
 use crate::math::Vec3;
 use crate::scene::Material;
-use crate::scene::library::BUILTIN_SCENES;
+use crate::scene::library::{BUILTIN_SCENES, find_builtin};
 
 /// 画完整左侧栏，返回本帧触发的动作。
 pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
@@ -53,7 +53,7 @@ fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
 // ============================================================================
 
 fn scene_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    // 场景从 6 个扩到 15 个（含 8 个 extraScenes 与 vista 声明对照）后，卡片列表变长；用滚动区保证
+    // 场景从 6 个扩到 16 个（6 个 SmallptGPU + 9 个 extraScenes + 1 个 smallpt 原版）后，卡片列表变长；用滚动区保证
     // 小窗口里也能看到底部说明。和 objects_tab 一样，外层滚动包住整页内容。
     egui::ScrollArea::vertical()
         .id_salt("scene_tab_scroll")
@@ -79,6 +79,17 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
             .size(font::SMALL)
             .color(TEXT_MUTED),
     );
+    if let SceneSource::Builtin(id) = &app.scene_source
+        && let Some(entry) = find_builtin(id)
+    {
+        ui.add_space(3.0);
+        let color = if entry.origin.is_beason() {
+            ACCENT
+        } else {
+            BLUE
+        };
+        widgets::pill(ui, entry.origin.label(), color);
+    }
     ui.add_space(5.0);
     scene_stats(app, ui);
     ui.add_space(9.0);
@@ -103,6 +114,15 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
                 let response = ui.add_sized([cell_width, 30.0], button).on_hover_ui(|ui| {
                     ui.set_max_width(320.0);
                     ui.label(RichText::new(entry.title).strong());
+                    ui.label(
+                        RichText::new(entry.origin.label())
+                            .size(font::CAPTION)
+                            .color(if entry.origin.is_beason() {
+                                ACCENT
+                            } else {
+                                BLUE
+                            }),
+                    );
                     ui.label(RichText::new(entry.blurb).color(TEXT_MUTED));
                 });
                 app.layout_rects.scene_cards.push((entry.id, response.rect));
@@ -163,7 +183,7 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
         ui.add_space(2.0);
         widgets::hint(
             ui,
-            "前 6 个内置场景的 .scn 与 SmallptGPU 逐字节一致；后 8 个来自 Kevin Beason 的 extraScenes，用 .scn 的 tracer smallpt 行选用原版 smallpt 语义。世界里只有球体——房间的墙、地板和天花板，其实都是半径一万的巨型球面。切换内置场景会重置编辑历史与采样。",
+            "来源分三组：6 个来自 David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包（Kevin 主页 Ports 栏链接的社区 OpenCL 移植，不是 Kevin 本人的声明）；9 个来自 Kevin Beason 的 extraScenes.txt（含 vista 的站点重建版与声明对照）；「smallpt 原版」才是 Kevin smallpt.cpp 自带的原始康奈尔盒。世界里只有球体——墙、地板和天花板都是巨型球面。切换内置场景会重置编辑历史与采样。",
         );
     });
 }

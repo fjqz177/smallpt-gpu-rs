@@ -151,13 +151,14 @@ cargo test                           # 每一步都应通过（数字见每节�
 - `scene/parser.rs`：手写解析器，`camera` → `size` → `sphere × n`；支持空行与 `#` 注释（行尾也可）；
   每一项错误都带**行号 + 字段名 + 具体值**（例如 `第 3 行：球心 Y 不是合法的数字…`），并检查
   半径 > 0、材质 0/1/2、相机不重合、行数不足/多余、NaN/Inf；
-- `scene/library.rs`：原版的 6 个 `.scn` 从 SmallptGPU2 仓库的 `scenes/` 逐字节复制，
+- `scene/library.rs`：6 个 `.scn` 从 David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0
+  分发包的 `scenes/` 逐字节复制（社区移植的项目自带场景，不是 Kevin 的声明；来源详见 `docs/scenes.md`），
   用 `include_str!("../../scenes/…")` 编进程序；附中文 `title`、`short_title`（按钮用）、`blurb`；
   `complex.scn` 共 783 球、1 灯；
 - 默认场景 = `cornell`。
 
 **先读**：`parser.rs` 的 `parse_scene`（每一步错误怎么附行号）→ `library.rs` 的 `BUILTIN_SCENES` →
-测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 15 个场景）。
+测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 16 个场景）。
 
 **可以停下来想想**
 
@@ -504,6 +505,14 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 > 声明矛盾（站点图来自太阳 ×2、天空发光 ×1/3、草地 ×3、无玻璃球与灌木的较早版本），
 > 内置 `vista` 按站点图重建（22 球），新增 15 号内置 `vista_declaration` 保留声明原版（24 球）。
 > 细节见 architecture §4.5.1、§4.5.2。
+
+> **来源整理（2026-12-26）**：重新核对了 `smallpt.cpp`、`extraScenes.txt` 和
+> SmallptGPU v1.6 / SmallptGPU2 v2.0 原始压缩包：6 个旧场景是 David Bucciarelli 的
+> 社区移植分发包自带，并非 Kevin Beason 的声明；此前文档叫它们「原版 SmallptGPU 场景」
+> 容易误读成原作者。现给 `BuiltinScene` 加 `BuiltinOrigin`（Beason smallpt /
+> Beason extraScenes / Bucciarelli SmallptGPU）并在界面标出，另补上 Kevin
+> `smallpt.cpp` 自带的原版 Cornell Box `smallpt_cornell`（与 SmallptGPU 改版 `cornell`
+> 不是同一个场景）。新的来源总表见 `docs/scenes.md`。
 
 ---
 

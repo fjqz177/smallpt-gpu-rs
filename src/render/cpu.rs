@@ -1047,6 +1047,7 @@ mod tests {
             "wada2",
             "forest",
             "vista_declaration",
+            "smallpt_cornell",
         ] {
             let scene = crate::scene::library::find_builtin(id).unwrap().load();
             assert_eq!(

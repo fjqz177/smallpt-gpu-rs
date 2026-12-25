@@ -1,0 +1,109 @@
+# 内置场景来源
+
+这份文档回答一个容易被界面里的「原版」二字搞混的问题：**每个内置场景到底是谁写的？**
+结论是：16 个内置场景里，10 个来自 Kevin Beason 本人的材料（`smallpt.cpp` 的 1 个 +
+`extraScenes.txt` 的 8 个场景 + vista 的声明对照 1 个），另外 6 个来自 David Bucciarelli
+的 SmallptGPU / SmallptGPU2——那是 Kevin 主页 Ports 栏里链接的**社区 OpenCL 移植项目**。
+
+## 总览
+
+| 来源分组（`BuiltinOrigin`） | 数量 | 作者 / 项目 | 内置 id |
+|---|---:|---|---|
+| `BeasonSmallpt` | 1 | Kevin Beason，`smallpt.cpp` 自带的原始 Cornell Box | `smallpt_cornell` |
+| `BeasonExtraScenes` | 9 | Kevin Beason，`extraScenes.txt`（8 个场景 + vista 两版） | `sky`, `nightsky`, `island`, `vista`, `overlap`, `wada`, `wada2`, `forest`, `vista_declaration` |
+| `BucciarelliSmallptGpu` | 6 | David Bucciarelli，SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包 | `cornell`, `simple`, `caustic`, `caustic3`, `cornell_large`, `complex` |
+
+界面上，当前场景标题下、场景卡片的悬停提示里都会显示对应分组（如
+「Kevin Beason · extraScenes.txt」或「David Bucciarelli · SmallptGPU（社区移植）」）。
+`src/scene/library.rs` 的 `BuiltinOrigin` 是这些分组在代码里的唯一来源。
+
+## Kevin Beason 本人的场景（10 个内置条目）
+
+Kevin 的主页 <http://www.kevinbeason.com/smallpt/> 提供两份「作者原文」：
+
+1. **`smallpt.txt` / `smallpt.cpp` 自带的 Cornell Box**。原版 99 行 smallpt.cpp 的 `spheres[]`
+   就是 9 个球：半径 1e5 的四面墙、16.5 的镜面球与玻璃球、半径 **600** 的顶灯（圆心
+   y = 681.6 − .27 = 681.33，发光 12），以及 `.999` 的镜面/玻璃颜色。相机在
+   `(50, 52, 295.6)`，方向 `normalize(0, -0.042612, -1)`，视口缩放 0.5135 rad，射线前移
+   `d * 140`。本项目把它编为 **`smallpt_cornell`**（「smallpt 原版 · 康奈尔盒」）。
+2. **`extraScenes.txt`（Kevin Beason, 2008-12-04）** 的 8 个场景声明：
+   `sky` / `nightsky` / `island` / `vista` / `overlap` / `wada` / `wada2` / `forest`。
+   原文是 C++ 表达式 + 球体；本项目按 double 求值后写成 `.scn` 的 f32 数值，并保留了
+   原版相机与视口缩放。`sky` 的源码注释写着 “Idea stolen from Picogen … by
+   phresnel/greenhybrid”，那是**灵感来源**的致谢，声明本身仍在 Kevin 的 extraScenes 里。
+   `island` 也有 “Inspired by cover of …” 的灵感注释——不等于来自别的项目分发文件。
+
+### vista 的两个内置条目
+
+`extraScenes.txt` 里的 **vista 声明** 和 Kevin 站点上的 **vista.png 参考图** 不是同一版
+（详见 [architecture.md](architecture.md) §4.5.2）：
+
+| id | 是什么 | 值/来源 |
+|---|---|---|
+| `vista` | 站点参考图的暮色版（22 球，无玻璃球） | 按 `vista.png` 反推的较早版本重建：太阳发光 ×2、天空发光 ×1/3、草地 ×3、去掉玻璃球与灌木 |
+| `vista_declaration` | 当前 `extraScenes.txt` 的声明原版（24 球，蓝灰天空） | 逐字按声明求值 |
+
+两张卡都属于 `BeasonExtraScenes` 分组；这是两份 Kevin 官方材料互相矛盾留下的版本对照。
+
+### smallptGPU-Py 不是 Kevin 的声明
+
+- **smallpt-gpu-py**（仓库名 [fjqz177/smallptGPU-Py](https://github.com/fjqz177/smallptGPU-Py)，
+  旧文档写作 “smallpt-gpu-py”）是**本仓库作者 fjqz177 自己**的 Python/OpenCL 移植版，
+  用来做行为参照。它既不是 Kevin Beason 的原文，也不在 Kevin 主页的 Ports 栏里；
+  内置场景没有从它引入。
+- Kevin 主页的 **Ports** 栏还列出 tokaspt、BSGP port、JavaScript port、Haskell port、
+  smallpaint、Swift port 等社区实现——这些项目**没有**内置场景。唯一进入内置库的
+  社区衍生项目是下一节的 SmallptGPU 系列。
+
+## David Bucciarelli 的 SmallptGPU / SmallptGPU2（6 个）
+
+页面 <http://davibu.interfree.it/opencl/smallptgpu/smallptGPU.html>（SmallptGPU v1.6）与
+<http://davibu.interfree.it/opencl/smallptgpu2/smallptGPU2.html>（SmallptGPU2 v2.0）都写明
+“Written by David Bucciarelli… based on Kevin Beason's Smallpt”。Kevin 的 smallpt 主页在
+**Ports** 栏把它列为 “smallptGPU and smallptGPU2 by David Bucciarelli are OpenCL
+implementations based on smallpt.”——它属于开源社区衍生项目，不是原作者声明的场景。
+
+两个分发包都自带同样 6 个 `.scn` 文件，和本仓库的六个内置场景**逐字节相同**：
+
+| 内置 id | 文件夹里的原文件 | 与 SmallptGPU v1.6 / v2.0 |
+|---|---|---|
+| `cornell` | `scenes/cornell.scn` | 相同 |
+| `simple` | `scenes/simple.scn` | 相同 |
+| `caustic` | `scenes/caustic.scn` | 相同 |
+| `caustic3` | `scenes/caustic3.scn` | 相同 |
+| `cornell_large` | `scenes/cornell_large.scn` | 相同 |
+| `complex` | `scenes/complex.scn` | 相同 |
+
+它们是 David 的 SmallptGPU 工程自带的示例场景（不是 `smallpt.cpp` / `extraScenes.txt` 的
+原文）。`complex.scn` 可由包里的 `scene_build_complex.pl` 生成；其余场景没有单独署名。
+
+核对用的原始压缩包（2026-12-26 从上面的作者页面下载）：
+
+| 文件 | SHA-256 |
+|---|---|
+| `smallptgpu-v1.6.tgz` | `165f879af67f3b7ac25831a66844bf943d94f028eb6fd567b063b7ca62131504` |
+| `smallptgpu-v2.0.tgz` | `e3c2c2d1fe7ed9996b548192691d2cfdc86164eee83b10c30b0c74fd3b275f4d` |
+| `extraScenes.txt` | `843be2acd42745fdd05fd026b4528c46d8215db49b8eff4b5fa65af13d8d0c7c` |
+| `smallpt.txt` | `43fcaca577824073f2ab384c0aa0fda5acdd57b6dee5041bdaa1d99a37f69fa1` |
+
+## 最容易搞混的一对：名叫 cornell 的默认场景
+
+默认打开、排第一的 **`cornell`（「康奈尔盒 · SmallptGPU 版」）不是** `smallpt.cpp` 原版！
+它来自 SmallptGPU 的 `scenes/cornell.scn`，被 David 改过相机、灯和镜面参数。原版由
+`smallpt_cornell` 单独提供（排在列表最后）。关键差别：
+
+| 参数 | `cornell`（SmallptGPU） | `smallpt_cornell`（Kevin smallpt.cpp） |
+|---|---|---|
+| 相机位置 | `(50, 45, 205.6)` | `(50, 52, 295.6)` |
+| 视口缩放 | 旧式 45° 平面缩放（默认） | 0.5135 rad（`fov 29.421383`） |
+| 射线前移 | 0.1 | 140 |
+| 顶灯半径 | 7 | 600 |
+| 顶灯圆心 y | 66.6 | 681.33 |
+| 镜面 / 玻璃颜色 | 0.9 | 0.999 |
+| 追踪语义 | 显式光采样（SmallptGPU） | `tracer smallpt`（原版 smallpt） |
+
+所以之前文档里孤立的「原版 / 原版场景」的说法不再使用：「原版」现在要么明确指
+**Kevin Beason 的 smallpt/extraScenes 原文**，要么明确指 **SmallptGPU 自己的分发包**。
+旧文档把 `SmallptGPU2 的 6 个场景` 写成 “原版 SmallptGPU 场景” 容易被读成 Kevin 的场景；
+本次已改成「David Bucciarelli · SmallptGPU（社区移植）」，并在界面、README、
+[architecture.md](architecture.md) 同步。

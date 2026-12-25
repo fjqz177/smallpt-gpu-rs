@@ -13,7 +13,7 @@ pub mod parser;
 use crate::camera::Camera;
 use crate::math::Vec3;
 
-pub use library::{BUILTIN_SCENES, BuiltinScene, default_scene};
+pub use library::{BUILTIN_SCENES, BuiltinOrigin, BuiltinScene, default_scene};
 pub use parser::{SceneLoadError, SceneParseError, load_scene, parse_scene};
 
 /// 球体的三种材质，对应原版枚举 `DIFF / SPEC / REFR` 以及 `.scn` 文件里的数字。
