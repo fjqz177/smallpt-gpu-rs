@@ -7,7 +7,7 @@
 //     写进显示纹理（RGBA8 / 非 sRGB，写入的已经是编码后的颜色）。
 //
 // 主机端在 src/render/gpu.rs。两边的结构体布局、随机数调用顺序都必须严格一致，
-// 否则 tests/gpu_parity.rs 里的 CPU/GPU 对照就会失败。
+// 否则 gpu.rs 里 `gpu_and_cpu_agree_*` 的 CPU/GPU 对照测试就会失败。
 
 // ============================================================================
 // 常量与数据布局
@@ -141,10 +141,14 @@ fn sample_cosine_hemisphere(normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<
 // ============================================================================
 
 // 返回最近正根；没打中返回 0.0（与原版 SphereIntersect 的约定一致）。
-fn intersect_sphere(sphere: GpuSphere, origin: vec3<f32>, direction: vec3<f32>) -> f32 {
-    let op = sphere.center - origin;
+//
+// 只传球心与半径，而不是整个 GpuSphere：求交用不到发光、颜色与材质，
+// 每条光路要对全部球做 7 次弹射 + 阴影射线的求交，少读 32 字节 × 球数 × 次数的
+// 存储缓冲带宽。spheres[i].center / .radius 在 WGSL 里是单成员读取。
+fn intersect_sphere(center: vec3<f32>, radius: f32, origin: vec3<f32>, direction: vec3<f32>) -> f32 {
+    let op = center - origin;
     let b = dot(op, direction);
-    let discriminant = b * b - dot(op, op) + sphere.radius * sphere.radius;
+    let discriminant = b * b - dot(op, op) + radius * radius;
     if (discriminant < 0.0) {
         return 0.0;
     }
@@ -170,7 +174,7 @@ fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function
             break;
         }
         i = i - 1u;
-        let t = intersect_sphere(spheres[i], origin, direction);
+        let t = intersect_sphere(spheres[i].center, spheres[i].radius, origin, direction);
         if (t != 0.0 && t < best) {
             best = t;
             id = i32(i);
@@ -188,7 +192,7 @@ fn is_occluded(origin: vec3<f32>, direction: vec3<f32>, max_t: f32) -> bool {
             break;
         }
         i = i - 1u;
-        let d = intersect_sphere(spheres[i], origin, direction);
+        let d = intersect_sphere(spheres[i].center, spheres[i].radius, origin, direction);
         if (d != 0.0 && d < max_t) {
             return true;
         }
