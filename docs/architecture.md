@@ -468,7 +468,7 @@ egui 临时数据里）。
 
 按 `C` 或菜单「渲染 → CPU 参考对照（低分辨率快照）」触发 `build_cpu_preview`：
 按当前宽高比缩小（普通场景最长边 240、球数 >100 时 144），普通 4 spp、复杂 1 spp，
-直接调用 `render::cpu::render_reference`，再用当前的色调映射/曝光/Gamma 编码为
+直接调用 `render::cpu::render_reference_parallel`（按行分片、与单线程版逐位相同），再用当前的色调映射/曝光/Gamma 编码为
 `ColorImage`，`ctx.load_texture` 后用普通 `Window` 显示。它阻塞 UI 的时间很短
 （本机三原色球 240×180×4 约 13 ms），并明确标明“仅教学对照”；场景、显示设置或种子变化时
 旧快照被丢弃。这也是用视觉方式再次确认 CPU 与 GPU 的算法同构。
@@ -508,7 +508,8 @@ egui 临时数据里）。
 ## 7. CPU 参考实现与对拍
 
 - `render::cpu` 暴露：`intersect_sphere` / `intersect_scene`（`Hit { t, index }`）/
-  `is_occluded` / `sample_lights` / `radiance` / `sample_pixel_radiance` / `render_reference`。
+  `is_occluded` / `sample_lights` / `radiance` / `sample_pixel_radiance` / `render_reference` /
+  `render_reference_parallel`。
 - 界面用它做**画面拾取**：把点击位置换成像素中心射线，调用 `intersect_scene` 找最近球。
   这是选中球体的唯一依据，与 GPU 渲染解耦。
 - `render_reference(scene, w, h, samples, seed)` 返回逐像素**平均线性辐射亮度**；

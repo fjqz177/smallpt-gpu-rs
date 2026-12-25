@@ -49,6 +49,7 @@
 //! 超过 5 次命中后用俄罗斯轮盘、没有 7 次硬上限；实现见 `radiance_classic_smallpt`。
 
 use std::f32::consts::PI;
+use std::thread;
 
 use crate::camera::CameraBasis;
 use crate::math::{Ray, Vec3};
@@ -462,6 +463,7 @@ pub fn sample_pixel_radiance(
 /// GPU 版的累积缓冲会保存总和与样本计数，显示时再相除，数学上完全等价。
 ///
 /// 这个函数是单线程的，只适合小图 / 教学 / 测试；交互式渲染由 GPU 负责。
+/// 需要在界面上快速出一张 CPU 快照时用 [`render_reference_parallel`]，两者逐位相同。
 pub fn render_reference(
     scene: &Scene,
     width: u32,
@@ -469,24 +471,89 @@ pub fn render_reference(
     samples: u32,
     seed: u32,
 ) -> Vec<Vec3> {
-    assert!(width > 0 && height > 0, "渲染分辨率必须大于 0");
-    assert!(samples > 0, "至少需要 1 个样本");
-
-    let basis = scene.camera.basis(width, height);
+    let basis = reference_basis(scene, width, height, samples);
     let pixel_count = (width as usize) * (height as usize);
     let mut accumulation = vec![Vec3::ZERO; pixel_count];
 
     // 先样本、后像素的循环顺序与 GPU「每次 dispatch 处理一个样本索引」一致。
+    render_rows(scene, &basis, seed, samples, width, 0, &mut accumulation);
+    normalize(accumulation, samples)
+}
+
+/// [`render_reference`] 的多线程版：按行分片交给可用线程，结果与单线程版**逐位相同**。
+///
+/// 为什么可以无锁并行：每个样本的值只由 `(seed, pixel_index, sample_index)` 三个数决定
+/// （见 [`seed_for_pixel`]），像素之间互不依赖。于是 `std::thread::scope` 把输出缓冲
+/// 切成几段，每个线程各写各的段即可，不需要任何同步。
+///
+/// 为什么还能逐位相同：浮点加法不满足交换律，所以这里刻意保持与单线程版一样的
+/// 「样本外层、像素内层」顺序——每个像素都是按 `sample_index = 0, 1, 2, …` 依次累加，
+/// 分片只改变「哪些像素由谁算」，不改变任何一个像素的加法序列。
+///
+/// 这是 CPU 参考实现里唯一一处「为了快而不够朴素」的代码；教学时请先读单线程版。
+pub fn render_reference_parallel(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    samples: u32,
+    seed: u32,
+) -> Vec<Vec3> {
+    let basis = reference_basis(scene, width, height, samples);
+    let pixel_count = (width as usize) * (height as usize);
+    let mut accumulation = vec![Vec3::ZERO; pixel_count];
+
+    let workers = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(height as usize);
+    if workers <= 1 {
+        render_rows(scene, &basis, seed, samples, width, 0, &mut accumulation);
+        return normalize(accumulation, samples);
+    }
+
+    // 按行切块：每块 rows_per_chunk 行；最后一块可能更少，chunks_mut 会处理。
+    let rows_per_chunk = (height as usize).div_ceil(workers);
+    let pixels_per_chunk = rows_per_chunk * width as usize;
+    thread::scope(|scope| {
+        for (chunk_index, out) in accumulation.chunks_mut(pixels_per_chunk).enumerate() {
+            let y_start = chunk_index * rows_per_chunk;
+            scope.spawn(move || {
+                render_rows(scene, &basis, seed, samples, width, y_start, out);
+            });
+        }
+    });
+    normalize(accumulation, samples)
+}
+
+/// 公共的参数校验与相机基向量。
+fn reference_basis(scene: &Scene, width: u32, height: u32, samples: u32) -> CameraBasis {
+    assert!(width > 0 && height > 0, "渲染分辨率必须大于 0");
+    assert!(samples > 0, "至少需要 1 个样本");
+    scene.camera.basis(width, height)
+}
+
+/// 把 `out` 当作从第 `y_start` 行起的若干整行像素，按「样本外层、像素内层」的顺序累加。
+///
+/// 单线程版传整张图（`y_start = 0`）；并行版给每个线程一块连续的行。
+fn render_rows(
+    scene: &Scene,
+    basis: &CameraBasis,
+    seed: u32,
+    samples: u32,
+    width: u32,
+    y_start: usize,
+    out: &mut [Vec3],
+) {
     for sample_index in 0..samples {
-        for y in 0..height {
-            for x in 0..width {
-                let index = (y * width + x) as usize;
-                accumulation[index] +=
-                    sample_pixel_radiance(scene, &basis, seed, sample_index, x, y);
+        for (row_offset, row) in out.chunks_mut(width as usize).enumerate() {
+            let y = (y_start + row_offset) as u32;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel += sample_pixel_radiance(scene, basis, seed, sample_index, x as u32, y);
             }
         }
     }
+}
 
+fn normalize(mut accumulation: Vec<Vec3>, samples: u32) -> Vec<Vec3> {
     let inv_samples = 1.0 / samples as f32;
     for color in &mut accumulation {
         *color *= inv_samples;
@@ -723,6 +790,41 @@ mod tests {
                 assert_eq!(mean[(y * width + x) as usize], expected);
             }
         }
+    }
+
+    #[test]
+    fn parallel_reference_matches_single_threaded_bit_for_bit() {
+        let scene = default_scene().load();
+        // 37 行是质数：无论机器有几个线程，行分片的边界都不会整除，最后一块总是更短。
+        let (width, height, samples, seed) = (48_u32, 37_u32, 3_u32, 2026_u32);
+        let started = std::time::Instant::now();
+        let single = render_reference(&scene, width, height, samples, seed);
+        let single_elapsed = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = render_reference_parallel(&scene, width, height, samples, seed);
+        eprintln!(
+            "[cpu] {width}×{height} × {samples} spp：单线程 {single_elapsed:.2?}，并行 {:.2?}",
+            started.elapsed()
+        );
+        assert_eq!(single, parallel, "并行版必须与单线程版逐位相同");
+
+        // 退化尺寸：单行（直接退回单线程路径）与单像素。
+        for (w, h) in [(5_u32, 1_u32), (1_u32, 1_u32), (1_u32, 9_u32)] {
+            assert_eq!(
+                render_reference(&scene, w, h, 2, 7),
+                render_reference_parallel(&scene, w, h, 2, 7),
+                "{w}×{h} 应逐位相同"
+            );
+        }
+
+        // 经典语义（tracer smallpt）走另一条 radiance，也要逐位相同。
+        let overlap = crate::scene::library::find_builtin("overlap")
+            .unwrap()
+            .load();
+        assert_eq!(
+            render_reference(&overlap, 24, 13, 2, 11),
+            render_reference_parallel(&overlap, 24, 13, 2, 11)
+        );
     }
 
     #[test]

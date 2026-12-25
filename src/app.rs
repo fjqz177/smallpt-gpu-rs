@@ -690,7 +690,8 @@ impl SmallptApp {
     /// 用 CPU 参考实现渲染一张低分辨率小图，放进「CPU 参考对照」弹窗。
     ///
     /// 分辨率会自动缩小（球多的场景更小），避免教学对照按钮把界面卡住太久：
-    /// 普通场景约 240×180 / 2 spp，复杂场景约 144×108 / 1 spp。
+    /// 普通场景约 240×180 / 4 spp，复杂场景约 144×108 / 1 spp。
+    /// 渲染走 `render_reference_parallel`（与单线程版逐位相同的按行分片）。
     fn build_cpu_preview(&mut self, ctx: &egui::Context) {
         let heavy_scene = self.scene.spheres.len() > 100;
         let max_side = if heavy_scene { 144.0 } else { 240.0 };
@@ -700,7 +701,8 @@ impl SmallptApp {
         let samples = if heavy_scene { 1 } else { 4 };
 
         let started = Instant::now();
-        let linear = crate::render::cpu::render_reference(
+        // 并行版与单线程版逐位相同，只是按行分片到各线程；复杂场景的快照不再卡界面。
+        let linear = crate::render::cpu::render_reference_parallel(
             &self.scene,
             width,
             height,
