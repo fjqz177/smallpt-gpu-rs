@@ -29,7 +29,7 @@
   并以外框中心对齐屏幕中心。
 - **为了学习而写**：中文模块文档与逐段注释；纯 Rust CPU 参考实现可以逐行对照
   WGSL；同一种子下两条路径使用**相同的随机数与采样顺序**，并有自动对拍测试。
-- **可复现、可验证**：113 个测试、15 个“真实窗口 + 注入事件”的界面验收截图、
+- **可复现、可验证**：113 个测试、14 个“真实窗口 + 注入事件”的界面验收截图、
   一个手动 GPU 性能探针；每个提交都是可编译、可测试的小里程碑。
 
 ## 界面预览
@@ -61,7 +61,7 @@
 ### 运行
 
 ```powershell
-cd D:\biancheng\Rust-Program\smallpt-gpu-rs
+cd smallpt-gpu-rs
 cargo run --release
 ```
 
@@ -186,6 +186,7 @@ smallpt-gpu-rs/
 │  │  ├─ parser.rs            带行号中文报错的 .scn 解析器
 │  │  └─ library.rs           14 个内置场景（include_str!）
 │  ├─ render/
+│  │  ├─ mod.rs               渲染模块入口
 │  │  ├─ cpu.rs               与 WGSL 同构的 CPU 参考路径追踪
 │  │  ├─ gpu.rs               wgpu 资源/管线/调度/读回
 │  │  ├─ shader.wgsl          accumulate + present 两个计算入口
@@ -271,7 +272,7 @@ cargo test                                              # 113 个测试通过（
 cargo clippy --all-targets -- -D warnings               # 0 警告
 cargo fmt --check
 cargo doc --no-deps                                     # API 文档
-cargo run --release --example gui_qa                    # 真实窗口 15 张截图 → target/qa/
+cargo run --release --example gui_qa                    # 真实窗口 14 张截图 → target/qa/
 cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性能探针
 ```
 
@@ -300,7 +301,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 
 `gui_qa` 用真正的 eframe 窗口 + `raw_input_hook` 注入键盘/指针事件，再用
 `ctx.request_screenshot` 保存 2220×1380 PNG。脚本固定 1480×920 逻辑窗口
-（`clamp_size_to_monitor_size(false)`，避免显示器尺寸影响坐标），当前覆盖 15 个状态：
+（`clamp_size_to_monitor_size(false)`，避免显示器尺寸影响坐标），当前覆盖 14 个状态：
 
 | 截图 | 触发路径 |
 |---|---|

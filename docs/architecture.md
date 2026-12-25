@@ -524,7 +524,7 @@ egui 临时数据里）。
 
 ## 8. 与 C++ 原版的对应表
 
-| 原版（`D:\biancheng\SmallptGPU-v2.0`） | 本版（Rust） | 备注 |
+| 原版（SmallptGPU2 仓库） | 本版（Rust） | 备注 |
 |---|---|---|
 | `smallptGPU.cpp`（main/GLUT 初始化） | `src/main.rs` + `src/app.rs` | 窗口/日志/启动 |
 | `renderconfig.h/.cpp`（`RenderConfig`、场景读取、设备设置、时间预算、负载均衡） | `src/app.rs` + `scene/parser.rs` + `render/gpu.rs` | 状态机取代全局 `config`；单 GPU，自适应预算 |
@@ -565,7 +565,7 @@ egui 临时数据里）。
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 15 个状态的注入事件 + 截图（见 README） |
+| 真实窗口验收 | `examples/gui_qa.rs` | 14 个状态的注入事件 + 截图（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 

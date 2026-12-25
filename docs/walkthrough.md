@@ -145,7 +145,7 @@ cargo test                           # 每一步都应通过（数字见每节�
 - `scene/parser.rs`：手写解析器，`camera` → `size` → `sphere × n`；支持空行与 `#` 注释（行尾也可）；
   每一项错误都带**行号 + 字段名 + 具体值**（例如 `第 3 行：球心 Y 不是合法的数字…`），并检查
   半径 > 0、材质 0/1/2、相机不重合、行数不足/多余、NaN/Inf；
-- `scene/library.rs`：原版的 6 个 `.scn` 从 `D:\biancheng\SmallptGPU-v2.0\scenes` 逐字节复制，
+- `scene/library.rs`：原版的 6 个 `.scn` 从 SmallptGPU2 仓库的 `scenes/` 逐字节复制，
   用 `include_str!("../../scenes/…")` 编进程序；附中文 `title`、`short_title`（按钮用）、`blurb`；
   `complex.scn` 共 783 球、1 灯；
 - 默认场景 = `cornell`。
