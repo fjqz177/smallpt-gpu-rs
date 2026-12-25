@@ -7,15 +7,25 @@
 //! - 不向 stdout / stderr 写任何东西，release 版因此可以以 Windows GUI 子系统
 //!   启动，不会附带一个控制台窗口。
 //!
+//! 唯一的例外是 [`append_fatal_log`]：启动失败或 panic 时窗口可能根本没起来，
+//! 这时把错误追加写到系统临时目录，让用户有东西可以反馈。
+//!
 //! 缓冲是进程内共享的 `Mutex`。即使锁中毒也拿回内部数据继续用，写日志不应导致程序崩溃。
 
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Mutex, Once, OnceLock};
+use std::time::SystemTime;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// 内存里最多保留的日志条数；超出后丢弃最旧的一条。
 pub const MAX_ENTRIES: usize = 2000;
+
+/// 致命错误（启动失败、panic）的落盘文件名，放在系统临时目录。
+const FATAL_LOG_FILE_NAME: &str = "smallpt-gpu-rs-error.log";
 
 /// 一条可在界面展示的日志。
 #[derive(Clone, Debug)]
@@ -72,6 +82,39 @@ fn local_time() -> String {
         now.second(),
         now.millisecond()
     )
+}
+
+/// 带日期的本地时间戳（`YYYY-MM-DD HH:MM:SS`），给落盘的错误日志分段用。
+fn full_local_time() -> String {
+    let Ok(now) = jiff::ZonedDateTime::try_from(SystemTime::now()) else {
+        return "----".to_owned();
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
+/// 把一条致命错误**追加**写到系统临时目录的 `smallpt-gpu-rs-error.log`，返回写到的路径。
+///
+/// 运行日志刻意只在内存里；但 release 版是无控制台的 GUI 子系统，窗口没起来时
+/// 界面日志也看不到——这是用户唯一能把错误带出来反馈的通道。写失败只意味着
+/// 没有日志文件（返回 `None`），调用方仍应弹窗提示。
+pub fn append_fatal_log(message: &str) -> Option<PathBuf> {
+    let path = std::env::temp_dir().join(FATAL_LOG_FILE_NAME);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    writeln!(file, "===== {} =====\n{message}\n", full_local_time()).ok()?;
+    file.flush().ok()?;
+    Some(path)
 }
 
 static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
@@ -180,5 +223,20 @@ mod tests {
         assert_eq!(short_target("smallpt_gpu_rs::ui::logs"), "ui::logs");
         assert_eq!(short_target("smallpt_gpu_rs"), "smallpt_gpu_rs");
         assert_eq!(short_target("other_crate::thing"), "other_crate::thing");
+    }
+
+    #[test]
+    fn fatal_log_is_appended_to_the_temp_directory() {
+        // 用进程号保证标记唯一：这个文件是跨运行追加的，不能假设它是空的。
+        let marker = format!(
+            "fatal-log-test-marker pid={} time={}",
+            std::process::id(),
+            local_time()
+        );
+        let path = append_fatal_log(&marker).expect("临时目录应可写");
+        assert!(path.ends_with(FATAL_LOG_FILE_NAME), "意外的路径 {path:?}");
+        let contents = std::fs::read_to_string(&path).expect("刚写过的日志应能读回");
+        assert!(contents.contains(&marker), "追加写后文件里应能找到本次标记");
+        assert!(contents.contains("====="), "每条记录前应有时间戳分段头");
     }
 }
