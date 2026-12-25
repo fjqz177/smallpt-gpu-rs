@@ -185,6 +185,21 @@ impl Scene {
             .filter(|sphere| sphere.is_emissive())
             .count()
     }
+
+    /// 所有发光球在 `spheres` 里的下标，**按升序**排列。
+    ///
+    /// GPU 上传场景时把它写进 `light_indices` 存储缓冲，直接光采样只遍历这些下标，
+    /// 不必每条漫反射弹射都扫一遍全部球找灯（complex.scn 有 783 个球、1 盏灯）。
+    /// 升序是为了和 CPU 参考实现「从头遍历、跳过不发光的」消耗随机数的顺序完全一致，
+    /// 这样两边第 k 盏灯拿到的仍是同一对随机数，对拍不受影响。
+    pub fn emissive_indices(&self) -> Vec<u32> {
+        self.spheres
+            .iter()
+            .enumerate()
+            .filter(|(_, sphere)| sphere.is_emissive())
+            .map(|(index, _)| index as u32)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -232,5 +247,33 @@ mod tests {
         );
         assert_eq!(scene.sphere_count(), 2);
         assert_eq!(scene.emissive_count(), 1);
+    }
+
+    #[test]
+    fn emissive_indices_are_ascending_and_skip_unlit_spheres() {
+        let unlit = |x: f32| Sphere::new(Vec3::new(x, 0.0, 0.0), 1.0, Vec3::ONE, Material::Diffuse);
+        let lit = |x: f32| Sphere {
+            emission: Vec3::new(0.0, 0.0, 2.0), // 只有 z 分量发光：viszero 修正过的那种
+            ..Sphere::new(Vec3::new(x, 0.0, 0.0), 1.0, Vec3::ZERO, Material::Diffuse)
+        };
+        let scene = Scene::new(
+            Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO),
+            vec![
+                unlit(0.0),
+                lit(1.0),
+                unlit(2.0),
+                lit(3.0),
+                lit(4.0),
+                unlit(5.0),
+            ],
+        );
+        assert_eq!(scene.emissive_indices(), vec![1, 3, 4], "升序、只含发光球");
+        assert_eq!(scene.emissive_indices().len(), scene.emissive_count());
+
+        let dark = Scene::new(
+            Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO),
+            vec![unlit(0.0)],
+        );
+        assert!(dark.emissive_indices().is_empty());
     }
 }

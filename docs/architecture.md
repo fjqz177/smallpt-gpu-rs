@@ -233,7 +233,7 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
 
 随机数顺序在 CPU 与 WGSL 之间仍逐项一致：两次抖动之后，`depth > 5` 先抽一次轮盘，
 DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分支，SPEC 不抽。
-`overlap` 的 64×48×4 spp CPU/GPU 对拍实测 relative L1 ≈ 1.4e-6、相关 1.000000；wada2 那种
+`overlap` 的 64×48×4 spp CPU/GPU 对拍实测 relative L1 ≈ 5e-6、相关 1.000000；wada2 那种
 全镜面万花筒对浮点舍入极敏感，统计对拍刻意选了稳定的 overlap（见 §7）。
 
 `.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
@@ -252,10 +252,14 @@ DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分�
 | 2 | `spheres: array<GpuSphere>` | storage buffer（只读） | 48 B × N（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
 | 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 16 B × W×H | `STORAGE \| COPY_SRC \| COPY_DST` |
 | 4 | `display_texture` | storage texture | `rgba8unorm`，W×H，`write` | `STORAGE_BINDING \| TEXTURE_BINDING \| COPY_SRC` |
+| 5 | `light_indices: array<u32>` | storage buffer（只读） | 4 B × L（发光球下标，升序；至少 1 个占位） | `STORAGE \| COPY_DST` |
 
 工作组分片固定为 `@workgroup_size(8, 8, 1)`，主机派发
 `(ceil(W/8), ceil(H/8), 1)`；边界线程直接 `return`。两条 compute pipeline
 （`accumulate`、`present`）共用同一份 `BindGroupLayout` 与同一个 `BindGroup`。
+`light_indices` 由 `Scene::emissive_indices()` 在上传场景时算好：直接光采样只遍历这些
+下标，不必每条漫反射弹射都扫一遍全部球找灯（complex.scn 是 783 个球、1 盏灯）。
+下标升序与 CPU「遍历全部球、跳过不发光的」消耗随机数的顺序一致，所以对拍不受影响。
 
 ### 5.2 结构体布局（测试用 `offset_of!` 与编译期断言钉死）
 
@@ -288,7 +292,8 @@ DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分�
 | 28 | `exposure_ev: f32` | 曝光（EV） |
 | 32 | `gamma: f32` | Gamma（≥ 0.05） |
 | 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 |
-| 40–47 | `_pad: [u32; 2]` | 留白到 48 B |
+| 40 | `light_count: u32` | `light_indices` 里的条目数（发光球个数） |
+| 44 | `_pad: u32` | 留白到 48 B |
 
 对应的 Rust/WGSL 结构在 `src/render/gpu.rs` 与 `src/render/shader.wgsl` 顶部，两侧字段顺序
 必须一致；`gpu_struct_layouts_match_the_wgsl_contract` 测试逐字段检查偏移。
@@ -518,13 +523,14 @@ egui 临时数据里）。
   CPU 逐像素求和，GPU 读回累积缓冲的 xyz 总和，统计：
   - `relative_l1 = Σ|gpu − cpu| / Σ|cpu| ≈ 7.40×10⁻⁴`
   - 亮度 Pearson 相关 `≈ 0.999996`
-  - 平均亮度和 `7.16341`（GPU）对 `7.16231`（CPU）；约 1.2% 像素落在 2% 相对误差之外
+  - 每样本平均亮度 `1.79085`（GPU）对 `1.79058`（CPU）；约 1.2% 像素落在 2% 相对误差之外
     （典型是阈值附近的路径分叉与极小数值，属浮点差异）。
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
   读回与 CPU `encode_rgb8` 差 ≤2、空场景、十四个内置场景逐个冒烟渲染、overlap 的经典语义
-  CPU/GPU 对拍（relative L1 ≈ 1.4e-6、相关 1.000000）。
+  CPU/GPU 对拍（relative L1 ≈ 5e-6、相关 1.000000）；三盏灯之间夹着不发光球的多光源
+  对拍（relative L1 ≈ 9e-5、相关 0.999999），专门钉住 `light_indices` 的顺序。
 
 ## 8. 与 C++ 原版的对应表
 
@@ -553,8 +559,10 @@ egui 临时数据里）。
    to improve execution on SIMT`。路径上限固定 7 次命中，靠 `throughput` 颜色衰减自然变暗。
 3. **`last_bounce_was_specular` 初始为 1**：所以相机直接命中发光体时会乘 `|cos|` 计入发光；
    如果第一次命中是漫反射，就交给 `SampleLights` 的直接光采样，避免重复计算。
-4. **直接光采样遍历所有发光球**：没有单独的光源列表；`complex.scn` 只有一个光源、783 个球，
-   每一条漫反射弹射都要遍历全部球做直接光采样——这正是该场景 65 ms/样本的原因。
+4. **直接光采样遍历所有发光球**：原版没有光源列表，每条漫反射弹射都要扫一遍全部球；
+   `complex.scn` 只有一个光源、783 个球，而**阴影射线**的遮挡测试仍要对全部球求交——
+   这才是该场景 65 ms/样本的主因。本版在 GPU 侧加了 `light_indices` 缓冲（§5.1）省掉
+   「找灯」的那一遍扫描，但遮挡测试刻意保留朴素遍历：这是保真项，BVH 是扩展题。
 5. **原始 `viszero`**：`(v).x == 0.f) && ((v).x == 0.f) && ((v).z == 0.f)`，第二个 x 本应是 y。
    这个 bug 在本版已修正并写入测试（`emissive_check_uses_all_three_channels`）。
 

@@ -53,8 +53,8 @@ struct Globals {
     exposure_ev: f32,      // offset 28：曝光，单位 EV
     gamma: f32,            // offset 32：伽马值
     tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义
-    _pad1: u32,            // offset 40
-    _pad2: u32,            // offset 44
+    light_count: u32,      // offset 40：light_indices 里的条目数（发光球个数）
+    _pad2: u32,            // offset 44：留白到 48 字节
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -62,6 +62,9 @@ struct Globals {
 @group(0) @binding(2) var<storage, read> spheres: array<GpuSphere>;
 @group(0) @binding(3) var<storage, read_write> accumulation: array<vec4<f32>>;
 @group(0) @binding(4) var display_texture: texture_storage_2d<rgba8unorm, write>;
+// 发光球在 spheres 里的下标，按升序排列（主机端上传场景时算好）。
+// 直接光采样只需遍历这些下标，不必每条漫反射弹射都扫一遍全部球找灯。
+@group(0) @binding(5) var<storage, read> light_indices: array<u32>;
 
 struct Ray {
     origin: vec3<f32>,
@@ -198,15 +201,14 @@ fn is_emissive(sphere: GpuSphere) -> bool {
 }
 
 // 直接光采样：在每颗发光球面上均匀选点，检查可见性并累加贡献。
+//
+// 只遍历 light_indices（升序），随机数顺序与 CPU 的「遍历全部球、跳过不发光的」
+// 完全一致：不发光的球本来就不消耗随机数，所以两边第 k 盏灯拿到的仍是同一对流。
 fn sample_lights(hit_point: vec3<f32>, normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<f32> {
     var result = vec3<f32>(0.0);
 
-    for (var i: u32 = 0u; i < globals.sphere_count; i = i + 1u) {
-        let light = spheres[i];
-        if (!is_emissive(light)) {
-            continue;
-        }
-
+    for (var li: u32 = 0u; li < globals.light_count; li = li + 1u) {
+        let light = spheres[light_indices[li]];
         // 与 CPU 相同的随机数顺序：每颗灯先消耗两次取灯面点，再判断可见性。
         let unit = sample_uniform_sphere(rng);
         let sphere_point = light.center + unit * light.radius;

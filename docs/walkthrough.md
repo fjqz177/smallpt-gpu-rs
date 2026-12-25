@@ -481,7 +481,7 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
   REFR 在 `cos2t ≥ 0` 时抽一次；
 - 新增测试：三行可选头的解析与报错、8 个场景的 `tracing_mode`、经典模式“漫反射命中后
   仍累加发光”与显式模式的对照、`overlap` 的 64×48×4 spp CPU/GPU 统计对拍
-  （relative L1 ≈ 1.4e-6、相关 1.000000）。
+  （relative L1 ≈ 5e-6、相关 1.000000）。
 
 **踩坑记录**
 

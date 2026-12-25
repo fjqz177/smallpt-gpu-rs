@@ -144,7 +144,10 @@ pub struct GpuGlobals {
     pub gamma: f32,
     /// 路径追踪语义编号（[`crate::scene::TracingMode::code`]）。
     pub tracing_mode: u32,
-    _pad: [u32; 2],
+    /// `light_indices` 缓冲里的条目数（发光球个数）。
+    pub light_count: u32,
+    /// 留白到 48 字节；WGSL 里同名字段也是占位用。
+    pub _pad: u32,
 }
 
 // 编译期确认三个结构体的大小与 WGSL 约定一致。
@@ -181,6 +184,10 @@ pub struct GpuRenderer {
     camera_buffer: wgpu::Buffer,
     sphere_buffer: wgpu::Buffer,
     sphere_capacity: usize,
+    /// 发光球下标（升序）的只读存储缓冲；`accumulate` 的直接光采样只遍历它。
+    light_index_buffer: wgpu::Buffer,
+    light_index_capacity: usize,
+    light_count: u32,
     accumulation_buffer: wgpu::Buffer,
     display_texture: wgpu::Texture,
     display_view: wgpu::TextureView,
@@ -269,6 +276,16 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -314,6 +331,8 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // 存储缓冲不能是 0 字节：没有灯的场景也占 1 个 u32。
+        let light_index_buffer = create_light_index_buffer(&device, 1);
         let accumulation_buffer = create_accumulation_buffer(&device, width, height);
         let (display_texture, display_view) = create_display_texture(&device, width, height);
 
@@ -323,6 +342,7 @@ impl GpuRenderer {
             &globals_buffer,
             &camera_buffer,
             &sphere_buffer,
+            &light_index_buffer,
             &accumulation_buffer,
             &display_view,
         );
@@ -337,6 +357,9 @@ impl GpuRenderer {
             camera_buffer,
             sphere_buffer,
             sphere_capacity: 1,
+            light_index_buffer,
+            light_index_capacity: 1,
+            light_count: 0,
             accumulation_buffer,
             display_texture,
             display_view,
@@ -425,6 +448,7 @@ impl GpuRenderer {
             self.queue
                 .write_buffer(&self.sphere_buffer, 0, bytemuck::cast_slice(&gpu_spheres));
         }
+        self.upload_light_indices(&scene.emissive_indices());
 
         let basis = scene.camera.basis(self.width, self.height);
         let gpu_camera = GpuCamera::from_basis(&basis);
@@ -627,9 +651,25 @@ impl GpuRenderer {
             &self.globals_buffer,
             &self.camera_buffer,
             &self.sphere_buffer,
+            &self.light_index_buffer,
             &self.accumulation_buffer,
             &self.display_view,
         );
+    }
+
+    /// 上传发光球下标（升序）。容量不够时才重新分配缓冲并重建绑定组。
+    fn upload_light_indices(&mut self, indices: &[u32]) {
+        if indices.len() > self.light_index_capacity {
+            self.light_index_capacity = indices.len();
+            self.light_index_buffer =
+                create_light_index_buffer(&self.device, self.light_index_capacity);
+            self.rebuild_bind_group();
+        }
+        if !indices.is_empty() {
+            self.queue
+                .write_buffer(&self.light_index_buffer, 0, bytemuck::cast_slice(indices));
+        }
+        self.light_count = indices.len() as u32;
     }
 
     fn write_globals(&self, sample_index: u32, samples_to_add: u32) {
@@ -644,7 +684,8 @@ impl GpuRenderer {
             exposure_ev: self.exposure_ev,
             gamma: self.gamma,
             tracing_mode: self.tracing_mode,
-            _pad: [0; 2],
+            light_count: self.light_count,
+            _pad: 0,
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -744,6 +785,15 @@ fn create_display_texture(
     (texture, view)
 }
 
+fn create_light_index_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smallpt light indices"),
+        size: (capacity.max(1) as u64) * size_of::<u32>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_bind_group(
     device: &wgpu::Device,
@@ -751,6 +801,7 @@ fn create_bind_group(
     globals: &wgpu::Buffer,
     camera: &wgpu::Buffer,
     spheres: &wgpu::Buffer,
+    light_indices: &wgpu::Buffer,
     accumulation: &wgpu::Buffer,
     display_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
@@ -778,6 +829,10 @@ fn create_bind_group(
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(display_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: light_indices.as_entire_binding(),
+            },
         ],
     })
 }
@@ -785,7 +840,7 @@ fn create_bind_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::cpu::{render_reference, sample_pixel_radiance};
+    use crate::render::cpu::render_reference;
     use crate::render::tonemap::encode_rgb8;
     use crate::scene::library::default_scene;
     use std::time::Instant;
@@ -852,6 +907,8 @@ mod tests {
         assert_eq!(offset_of!(GpuGlobals, exposure_ev), 28);
         assert_eq!(offset_of!(GpuGlobals, gamma), 32);
         assert_eq!(offset_of!(GpuGlobals, tracing_mode), 36);
+        assert_eq!(offset_of!(GpuGlobals, light_count), 40);
+        assert_eq!(offset_of!(GpuGlobals, _pad), 44);
     }
 
     #[test]
@@ -905,85 +962,8 @@ mod tests {
         assert_eq!(renderer.sample_count(), samples);
 
         let gpu = renderer.read_accumulation();
-        let basis = scene.camera.basis(width, height);
-        let mut cpu = vec![Vec3::ZERO; (width * height) as usize];
-        for sample_index in 0..samples {
-            for y in 0..height {
-                for x in 0..width {
-                    let index = (y * width + x) as usize;
-                    cpu[index] += sample_pixel_radiance(&scene, &basis, seed, sample_index, x, y);
-                }
-            }
-        }
-
-        let mut absolute_sum = 0.0_f64;
-        let mut reference_sum = 0.0_f64;
-        let mut count = 0usize;
-        let mut outliers = 0usize;
-        let mut gpu_luma = Vec::with_capacity(gpu.len());
-        let mut cpu_luma = Vec::with_capacity(cpu.len());
-        let mut worst_relative = 0.0_f32;
-        let mut worst_index = 0usize;
-
-        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
-            assert_eq!(g[3], samples as f32, "每个像素的样本计数应等于批大小");
-            let g = Vec3::new(g[0], g[1], g[2]);
-            assert!(g.is_finite(), "GPU 产生非有限颜色: {g:?}");
-            assert!(
-                g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0,
-                "GPU 产生负颜色: {g:?}"
-            );
-            let gl = g.x + g.y + g.z;
-            let cl = c.x + c.y + c.z;
-            gpu_luma.push(gl);
-            cpu_luma.push(cl);
-            let diff = (g - *c).length() as f64;
-            absolute_sum += diff;
-            reference_sum += c.length() as f64;
-            let relative = (g - *c).length() / c.length().max(1.0e-3);
-            if relative > 0.02 {
-                outliers += 1;
-            }
-            if relative > worst_relative {
-                worst_relative = relative;
-                worst_index = index;
-            }
-            if gl > 0.01 || cl > 0.01 {
-                count += 1;
-            }
-        }
-        assert!(count > 100, "有效像素太少，图像可能全黑");
-
-        let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
-        let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
-        let mut covariance = 0.0_f64;
-        let mut var_gpu = 0.0_f64;
-        let mut var_cpu = 0.0_f64;
-        for (&g, &c) in gpu_luma.iter().zip(cpu_luma.iter()) {
-            let dg = f64::from(g - mean_gpu);
-            let dc = f64::from(c - mean_cpu);
-            covariance += dg * dc;
-            var_gpu += dg * dg;
-            var_cpu += dc * dc;
-        }
-        let correlation = covariance / (var_gpu * var_cpu).sqrt();
-        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
-
-        eprintln!(
-            "[gpu parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, outliers={outliers}/{} ({:.2}%), worst_relative={worst_relative:.4} at px {worst_index}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}",
-            gpu.len(),
-            100.0 * outliers as f64 / gpu.len() as f64
-        );
-
-        // 阈值留足浮点差异（不同 GPU 的三角函数精度略有差别），但不允许系统性偏差。
-        assert!(
-            relative_l1 < 0.02,
-            "GPU 与 CPU 的平均相对误差过大: {relative_l1}"
-        );
-        assert!(
-            correlation > 0.99,
-            "GPU 与 CPU 图像相关性过低: {correlation}"
-        );
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        assert_parity("gpu parity", &gpu, &cpu, samples);
     }
 
     #[test]
@@ -1018,28 +998,121 @@ mod tests {
         renderer.render_samples(samples);
         let gpu = renderer.read_accumulation();
         let cpu = render_reference(&scene, width, height, samples, seed);
+        assert_parity("gpu classic parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_when_lights_are_separated_by_unlit_spheres() {
+        // 直接光采样在 GPU 上只遍历 light_indices，在 CPU 上遍历全部球再跳过不发光的。
+        // 三盏灯之间夹着不发光的球，正好检验两边第 k 盏灯拿到的是不是同一对随机数：
+        // 顺序错位的典型症状是红/绿/蓝哪一盏的噪声对不上，relative L1 会明显抬高。
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 多光源对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let light = |center: Vec3, emission: Vec3| Sphere {
+            center,
+            radius: 0.6,
+            emission,
+            color: Vec3::ZERO,
+            material: crate::scene::Material::Diffuse,
+        };
+        let floor = Sphere::new(
+            Vec3::new(0.0, -1001.0, 0.0),
+            1000.0,
+            Vec3::splat(0.7),
+            crate::scene::Material::Diffuse,
+        );
+        let mirror = Sphere::new(
+            Vec3::new(0.0, 1.0, 1.0),
+            1.0,
+            Vec3::splat(0.9),
+            crate::scene::Material::Specular,
+        );
+        let scene = Scene::new(
+            crate::camera::Camera::new(Vec3::new(0.0, 1.5, 7.0), Vec3::new(0.0, 1.0, 0.0)),
+            vec![
+                floor,
+                light(Vec3::new(-2.0, 3.0, -1.0), Vec3::new(12.0, 0.0, 0.0)),
+                mirror,
+                light(Vec3::new(0.0, 3.5, -2.0), Vec3::new(0.0, 12.0, 0.0)),
+                Sphere::new(
+                    Vec3::new(2.5, 0.5, 0.5),
+                    0.5,
+                    Vec3::splat(0.6),
+                    crate::scene::Material::Diffuse,
+                ),
+                light(Vec3::new(2.0, 3.0, -1.0), Vec3::new(0.0, 0.0, 12.0)),
+            ],
+        );
+        assert_eq!(scene.emissive_indices(), vec![1, 3, 5]);
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(7);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, 7);
+        assert_parity("gpu multi-light parity", &gpu, &cpu, samples);
+    }
+
+    /// GPU 累积缓冲（xyz 总和、w 计数）与 CPU 参考（逐像素平均）的统计对拍。
+    ///
+    /// 先逐像素断言计数、有限、非负；再算 relative L1、亮度 Pearson 相关与离群像素比例。
+    /// 阈值 `relative_l1 < 0.02`、`corr > 0.99` 为不同 GPU 的超越函数精度留足余量，
+    /// 但足以抓住「某一盏灯被漏掉」这种系统性偏差。
+    fn assert_parity(label: &str, gpu: &[[f32; 4]], cpu_mean: &[Vec3], samples: u32) {
+        assert_eq!(gpu.len(), cpu_mean.len(), "{label}: 像素数不一致");
+        // samples 取 2 的幂时「总和 ÷ 样本数」是精确的，不会引入额外的舍入差异。
+        assert!(samples.is_power_of_two(), "{label}: 对拍样本数应为 2 的幂");
+        let inv = 1.0 / samples as f32;
 
         let mut absolute_sum = 0.0_f64;
         let mut reference_sum = 0.0_f64;
+        let mut bright = 0usize;
+        let mut outliers = 0usize;
         let mut gpu_luma = Vec::with_capacity(gpu.len());
-        let mut cpu_luma = Vec::with_capacity(cpu.len());
-        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
-            assert_eq!(g[3], samples as f32, "像素 {index} 的样本计数不对");
-            let g = Vec3::new(
-                g[0] / samples as f32,
-                g[1] / samples as f32,
-                g[2] / samples as f32,
+        let mut cpu_luma = Vec::with_capacity(cpu_mean.len());
+        let mut worst_relative = 0.0_f32;
+        let mut worst_index = 0usize;
+
+        for (index, (g, c)) in gpu.iter().zip(cpu_mean.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "{label}: 像素 {index} 的样本计数不对");
+            let g = Vec3::new(g[0] * inv, g[1] * inv, g[2] * inv);
+            assert!(
+                g.is_finite() && c.is_finite(),
+                "{label}: 像素 {index} 出现非有限值"
             );
-            assert!(g.is_finite() && c.is_finite(), "像素 {index} 出现非有限值");
             assert!(
                 g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0,
-                "像素 {index} 为负色"
+                "{label}: 像素 {index} GPU 为负色 {g:?}"
             );
             absolute_sum += (g - *c).length() as f64;
             reference_sum += c.length() as f64;
-            gpu_luma.push(g.x + g.y + g.z);
-            cpu_luma.push(c.x + c.y + c.z);
+            let gl = g.x + g.y + g.z;
+            let cl = c.x + c.y + c.z;
+            gpu_luma.push(gl);
+            cpu_luma.push(cl);
+            let relative = (g - *c).length() / c.length().max(1.0e-3);
+            if relative > 0.02 {
+                outliers += 1;
+            }
+            if relative > worst_relative {
+                worst_relative = relative;
+                worst_index = index;
+            }
+            if gl > 0.01 || cl > 0.01 {
+                bright += 1;
+            }
         }
+        assert!(bright > 100, "{label}: 有效像素太少，图像可能全黑");
 
         let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
         let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
@@ -1055,16 +1128,20 @@ mod tests {
         }
         let correlation = covariance / (var_gpu * var_cpu).sqrt();
         let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+
         eprintln!(
-            "[gpu classic parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}"
+            "[{label}] relative_l1={relative_l1:.6e}, corr={correlation:.6}, outliers={outliers}/{} ({:.2}%), worst_relative={worst_relative:.4} at px {worst_index}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}",
+            gpu.len(),
+            100.0 * outliers as f64 / gpu.len() as f64
         );
+
         assert!(
             relative_l1 < 0.02,
-            "经典模式的 CPU/GPU 相对误差过大: {relative_l1}"
+            "{label}: GPU 与 CPU 的平均相对误差过大 {relative_l1}"
         );
         assert!(
             correlation > 0.99,
-            "经典模式的 CPU/GPU 相关性过低: {correlation}"
+            "{label}: GPU 与 CPU 图像相关性过低 {correlation}"
         );
     }
 
