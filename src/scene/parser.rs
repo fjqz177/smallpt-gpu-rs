@@ -118,6 +118,10 @@ pub const MAX_SPHERES: usize = 1_000_000;
 ///
 /// 语法说明与错误策略见模块顶部文档。
 pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
+    // Windows 记事本等编辑器保存 UTF-8 时会在开头写一个 BOM（U+FEFF）。它不算
+    // 空白字符，`trim` 不会去掉，首行第一个 token 会变成 "\u{feff}camera"，
+    // 报错指向第 1 行却说"必须是 camera"，非常误导——所以先剥掉它。
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     // 过滤空行与 # 注释，保留真实的「原始行号」用于报错。
     let mut lines = source
         .lines()
@@ -436,6 +440,21 @@ mod tests {
         assert_eq!(sphere.color, Vec3::new(0.75, 0.25, 0.25));
         assert_eq!(sphere.material, Material::Diffuse);
         assert!(!sphere.is_emissive());
+    }
+
+    #[test]
+    fn utf8_bom_before_the_first_line_is_ignored() {
+        // 记事本保存的 UTF-8 带 BOM；不剥离的话首 token 是 "\u{feff}camera"，
+        // 会报出指向第 1 行的「必须是 camera」，而用户看到的第 1 行就是 camera。
+        let with_bom = format!("\u{feff}{}", tiny_scene());
+        let scene = parse_scene(&with_bom).expect("带 BOM 的场景应能正常解析");
+        assert_eq!(scene.camera.origin, Vec3::new(0.0, 0.0, 5.0));
+        assert_eq!(scene.spheres.len(), 1);
+
+        // 没有 BOM 的输入不受影响；BOM 只在开头有效，中间出现仍是非法字符。
+        assert!(parse_scene(tiny_scene()).is_ok());
+        let bom_in_the_middle = "camera 0 0 5 0 0 0\n\u{feff}size 1\n";
+        assert!(parse_scene(bom_in_the_middle).is_err());
     }
 
     #[test]
