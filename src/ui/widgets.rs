@@ -19,14 +19,19 @@ pub fn section_title(ui: &mut Ui, title: &str) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), egui::Sense::hover());
         ui.painter()
             .rect_filled(rect, CornerRadius::same(2), ACCENT);
-        ui.label(RichText::new(title).size(14.0).strong().color(TEXT));
+        ui.label(
+            RichText::new(title)
+                .size(font::EMPHASIS)
+                .strong()
+                .color(TEXT),
+        );
     });
     ui.add_space(1.0);
 }
 
 /// 小号弱化说明文字。
 pub fn hint(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.5).color(TEXT_MUTED));
+    ui.label(RichText::new(text).size(font::CAPTION).color(TEXT_MUTED));
 }
 
 /// 行内小胶囊标签。
@@ -45,7 +50,7 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(color))
+            ui.label(RichText::new(text).size(font::CAPTION).color(color))
         })
         .response
 }
@@ -106,9 +111,14 @@ pub fn paint_chip(
 pub fn primary_button(ui: &mut Ui, label: &str, width: f32) -> Response {
     ui.add_sized(
         [width, 36.0],
-        egui::Button::new(RichText::new(label).size(14.0).strong().color(BG_DEEP))
-            .fill(ACCENT)
-            .stroke(Stroke::new(0.0, Color32::TRANSPARENT)),
+        egui::Button::new(
+            RichText::new(label)
+                .size(font::EMPHASIS)
+                .strong()
+                .color(BG_DEEP),
+        )
+        .fill(ACCENT)
+        .stroke(Stroke::new(0.0, Color32::TRANSPARENT)),
     )
 }
 
@@ -135,11 +145,11 @@ pub fn shortcut_row(ui: &mut Ui, keys: &[&str], description: &str) {
         for (index, key) in keys.iter().enumerate() {
             keycap(ui, key);
             if index + 1 < keys.len() {
-                ui.label(RichText::new("+").size(11.0).color(TEXT_DIM));
+                ui.label(RichText::new("+").size(font::CAPTION).color(TEXT_DIM));
             }
         }
         ui.add_space(6.0);
-        ui.label(RichText::new(description).size(13.0).color(TEXT));
+        ui.label(RichText::new(description).size(font::BODY).color(TEXT));
     });
     ui.add_space(1.0);
 }

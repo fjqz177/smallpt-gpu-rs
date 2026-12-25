@@ -16,6 +16,27 @@ use eframe::egui::{
 
 use crate::scene::Material;
 
+// ---------- 字号尺度 ----------
+// 整个界面只用这六档，面板里不再随手写 11.0 / 12.5 / 13.5 这样的数字：
+// 早先 66 处 `.size(..)` 用了 11 种字号，相邻两档只差 0.5，看起来像不一致而不是层次。
+// `install()` 里登记的 TextStyle 也用同一组数字，默认标签与显式标注的标签才会对齐。
+
+/// 字号尺度的命名常量（逻辑点）。
+pub mod font {
+    /// 状态栏、底栏提示、键帽旁的连接符。
+    pub const CAPTION: f32 = 11.0;
+    /// 次要说明、筛选项、列表行、表单里的辅助文字。
+    pub const SMALL: f32 = 12.0;
+    /// 正文、表单标签、卡片标题、菜单项。
+    pub const BODY: f32 = 13.0;
+    /// 主按钮、弹窗正文、空状态提示。
+    pub const EMPHASIS: f32 = 14.0;
+    /// 面板小节标题、弹窗标题、关于窗口的名字。
+    pub const TITLE: f32 = 18.0;
+    /// 关于窗口的大标题。
+    pub const DISPLAY: f32 = 22.0;
+}
+
 // ---------- 色板 ----------
 // 说明：十六进制值按显示器上的 sRGB 观感挑选；egui 的 Color32 本身就是 sRGB 存储。
 
@@ -121,24 +142,26 @@ pub fn install(ctx: &egui::Context) {
 
     // ---------- 字体与字号 ----------
     // 拉丁字符使用 egui 自带的干净无衬线字体；中文由 eframe 的系统字体回退补齐。
+    // 字号与上面的 `font` 尺度一致。
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(22.0, FontFamily::Proportional),
+        FontId::new(font::DISPLAY, FontFamily::Proportional),
     );
-    style
-        .text_styles
-        .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Body,
+        FontId::new(font::EMPHASIS, FontFamily::Proportional),
+    );
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(14.0, FontFamily::Proportional),
+        FontId::new(font::EMPHASIS, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Small,
-        FontId::new(11.5, FontFamily::Proportional),
+        FontId::new(font::CAPTION, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(12.5, FontFamily::Monospace),
+        FontId::new(font::SMALL + 0.5, FontFamily::Monospace),
     );
 
     // ---------- 留白 ----------

@@ -126,14 +126,19 @@ pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
 /// 底栏：GPU 身份、当前选中的球体与鼠标操作提示。
 fn status_bar(app: &SmallptApp, ui: &mut Ui) {
     ui.horizontal_centered(|ui| {
-        ui.label(RichText::new("GPU").size(11.0).strong().color(TEAL));
+        ui.label(
+            RichText::new("GPU")
+                .size(font::CAPTION)
+                .strong()
+                .color(TEAL),
+        );
         ui.label(
             RichText::new(format!("{}  ·  {}", app.adapter_name, app.backend_label))
-                .size(11.5)
+                .size(font::CAPTION)
                 .color(TEXT_MUTED),
         );
         ui.add_space(4.0);
-        ui.label(RichText::new("│").size(11.0).color(BORDER_STRONG));
+        ui.label(RichText::new("│").size(font::CAPTION).color(BORDER_STRONG));
         ui.add_space(4.0);
         if let Some(index) = app.selected_sphere
             && let Some(sphere) = app.scene.spheres.get(index)
@@ -147,11 +152,15 @@ fn status_bar(app: &SmallptApp, ui: &mut Ui) {
                     sphere.center.z,
                     sphere.radius
                 ))
-                .size(11.5)
+                .size(font::CAPTION)
                 .color(ACCENT_BRIGHT),
             );
         } else {
-            ui.label(RichText::new("未选择球体").size(11.5).color(TEXT_DIM));
+            ui.label(
+                RichText::new("未选择球体")
+                    .size(font::CAPTION)
+                    .color(TEXT_DIM),
+            );
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -161,7 +170,7 @@ fn status_bar(app: &SmallptApp, ui: &mut Ui) {
                 RichText::new(
                     "中键 环绕  ·  Shift+中键 平移  ·  Ctrl+中键 缩放  ·  滚轮 缩放  ·  H 帮助",
                 )
-                .size(11.0)
+                .size(font::CAPTION)
                 .color(TEXT_DIM),
             );
         });

@@ -256,7 +256,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
             ui.separator();
             ui.label(
                 RichText::new("中键 环绕 · Shift+中键 平移 · Ctrl+中键 缩放")
-                    .size(11.0)
+                    .size(font::CAPTION)
                     .color(TEXT_MUTED),
             );
         });

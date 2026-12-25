@@ -53,7 +53,12 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
 
     // ---------- 概览 ----------
     ui.horizontal(|ui| {
-        ui.label(RichText::new("运行日志").size(19.0).strong().color(TEXT));
+        ui.label(
+            RichText::new("运行日志")
+                .size(font::TITLE)
+                .strong()
+                .color(TEXT),
+        );
         widgets::pill(ui, &format!("共 {total} 条"), TEXT_MUTED);
         if warnings > 0 {
             widgets::pill(ui, &format!("警告 {warnings}"), ACCENT);
@@ -70,7 +75,7 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
 
     // ---------- 筛选 ----------
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("级别").size(12.0).color(TEXT_MUTED));
+        ui.label(RichText::new("级别").size(font::SMALL).color(TEXT_MUTED));
         for (filter, label) in [
             (log::LevelFilter::Trace, "全部"),
             (log::LevelFilter::Info, "信息"),
@@ -80,7 +85,7 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
             ui.selectable_value(&mut app.log_level, filter, label);
         }
         ui.add_space(4.0);
-        ui.label(RichText::new("搜索").size(12.0).color(TEXT_MUTED));
+        ui.label(RichText::new("搜索").size(font::SMALL).color(TEXT_MUTED));
         ui.add(
             TextEdit::singleline(&mut app.log_search)
                 .hint_text("消息或模块…")
@@ -106,7 +111,7 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("显示 {} / {total} 条", filtered.len()))
-                .size(12.0)
+                .size(font::SMALL)
                 .color(TEXT_MUTED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -182,7 +187,7 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
     ui.add_space(2.0);
     ui.label(
         RichText::new("F12 打开 / 关闭本窗口  ·  Esc 关闭  ·  日志不会写入磁盘")
-            .size(11.0)
+            .size(font::CAPTION)
             .color(TEXT_DIM),
     );
 }
@@ -193,18 +198,18 @@ fn empty_state(app: &mut SmallptApp, ui: &mut Ui, buffer_is_empty: bool) {
         if buffer_is_empty {
             ui.label(
                 RichText::new("本次运行还没有日志")
-                    .size(15.0)
+                    .size(font::EMPHASIS)
                     .color(TEXT_MUTED),
             );
             ui.label(
                 RichText::new("切换场景、保存 PNG、达到采样目标或发生错误时，这里都会留下记录。")
-                    .size(12.0)
+                    .size(font::SMALL)
                     .color(TEXT_DIM),
             );
         } else {
             ui.label(
                 RichText::new("没有符合筛选条件的日志")
-                    .size(14.0)
+                    .size(font::EMPHASIS)
                     .color(TEXT_MUTED),
             );
             if ui.button("重置筛选").clicked() {
@@ -242,7 +247,7 @@ fn log_row(ui: &mut Ui, entry: &LogEntry) {
         ui.add(
             egui::Label::new(
                 RichText::new(&entry.message)
-                    .size(12.5)
+                    .size(font::SMALL)
                     .color(message_color),
             )
             .truncate(),

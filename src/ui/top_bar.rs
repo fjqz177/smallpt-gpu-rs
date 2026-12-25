@@ -22,9 +22,18 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         mark_response.on_hover_text("Smallpt GPU · Rust 路径追踪实验室");
 
         ui.add_space(2.0);
-        ui.label(RichText::new("Smallpt GPU").size(17.0).strong().color(TEXT));
+        ui.label(
+            RichText::new("Smallpt GPU")
+                .size(font::TITLE)
+                .strong()
+                .color(TEXT),
+        );
         pill(ui, "RUST", ACCENT);
-        ui.label(RichText::new("路径追踪实验室").size(12.0).color(TEXT_MUTED));
+        ui.label(
+            RichText::new("路径追踪实验室")
+                .size(font::SMALL)
+                .color(TEXT_MUTED),
+        );
         ui.add_space(12.0);
 
         // ---------- 菜单栏 ----------

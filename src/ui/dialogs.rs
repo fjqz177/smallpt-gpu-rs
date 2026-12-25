@@ -53,7 +53,7 @@ fn show_help(app: &mut SmallptApp, ctx: &egui::Context) {
 fn help_contents(ui: &mut Ui) {
     ui.label(
         RichText::new("新的操作方式")
-            .size(20.0)
+            .size(font::TITLE)
             .strong()
             .color(TEXT),
     );
@@ -140,7 +140,7 @@ fn help_contents(ui: &mut Ui) {
     widgets::card(ui, |ui| {
         ui.label(
             RichText::new("与 C++ 原版的键位区别")
-                .size(12.5)
+                .size(font::SMALL)
                 .strong()
                 .color(TEXT),
         );
@@ -166,35 +166,35 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_size([600.0, 540.0])
         .show(ctx, |ui| {
-            ui.label(RichText::new("SmallptGPU · Rust").size(22.0).strong().color(TEXT));
+            ui.label(RichText::new("SmallptGPU · Rust").size(font::DISPLAY).strong().color(TEXT));
             ui.label(
                 RichText::new("一个可以读懂的 GPU 路径追踪教学演示")
-                    .size(13.0)
+                    .size(font::BODY)
                     .color(ACCENT),
             );
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(5.0);
 
-            ui.label(RichText::new("算法血统").size(13.0).strong().color(TEXT));
+            ui.label(RichText::new("算法血统").size(font::BODY).strong().color(TEXT));
             widgets::hint(
                 ui,
                 "Kevin Beason 的 smallpt（2008）→ David Bucciarelli 的 SmallptGPU2（2009）→ smallpt-gpu-py → 本项目的 Rust 重写与全新界面。原版与移植版都采用 MIT 许可证，署名见仓库 LICENSE。",
             );
             ui.add_space(6.0);
 
-            ui.label(RichText::new("这一版有什么").size(13.0).strong().color(TEXT));
+            ui.label(RichText::new("这一版有什么").size(font::BODY).strong().color(TEXT));
             for line in [
                 "• wgpu 30 + WGSL 计算着色器：不再需要 OpenCL SDK 或 GLUT；单个 exe 即可启动，不再弹出控制台窗口。",
                 "• 与 GPU 同构的 CPU 参考实现：教学、自动测试与统计对照都用它；两者的随机数顺序严格一致。",
                 "• 全新 egui 中文界面：场景卡片、球体编辑器、相机控制、色调映射、性能统计、PNG 导出、内置运行日志与快捷键帮助。",
                 "• 保留原版算法：EPSILON 0.01、最多 7 次表面交互、45° 平面缩放、Gamma 2.2、玻璃折射率 1.5、DIFF 直接光采样。",
             ] {
-                ui.label(RichText::new(line).size(12.5).color(TEXT));
+                ui.label(RichText::new(line).size(font::SMALL).color(TEXT));
             }
             ui.add_space(6.0);
 
-            ui.label(RichText::new("外部库").size(13.0).strong().color(TEXT));
+            ui.label(RichText::new("外部库").size(font::BODY).strong().color(TEXT));
             widgets::hint(
                 ui,
                 "eframe / egui（界面）· wgpu（计算）· bytemuck（GPU 数据布局）· image（PNG）· rfd（系统文件对话框）· anyhow / log / env_filter / jiff（错误与日志）· pollster（仅测试）。",
@@ -203,7 +203,7 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
 
             ui.label(
                 RichText::new(format!("版本 {} · MIT License", env!("CARGO_PKG_VERSION")))
-                    .size(12.0)
+                    .size(font::SMALL)
                     .color(TEXT_MUTED),
             );
             ui.add_space(6.0);
@@ -228,7 +228,7 @@ fn show_error(app: &mut SmallptApp, ctx: &egui::Context) {
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(500.0)
         .show(ctx, |ui| {
-            ui.label(RichText::new(&error.detail).size(13.0).color(TEXT));
+            ui.label(RichText::new(&error.detail).size(font::BODY).color(TEXT));
             ui.add_space(8.0);
             if ui.button("知道了").clicked() {
                 dismissed = true;
@@ -275,7 +275,7 @@ fn show_toast(app: &mut SmallptApp, ctx: &egui::Context) {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
                         ui.painter().circle_filled(rect.center(), 3.5, color);
-                        ui.label(RichText::new(text).size(12.5).color(TEXT));
+                        ui.label(RichText::new(text).size(font::SMALL).color(TEXT));
                     });
                 });
         });
@@ -298,7 +298,7 @@ fn show_cpu_preview(app: &mut SmallptApp, ctx: &egui::Context) {
             let Some(preview) = app.cpu_preview.as_ref() else {
                 return;
             };
-            ui.label(RichText::new("同一套算法，换 CPU 来跑").size(18.0).strong().color(TEXT));
+            ui.label(RichText::new("同一套算法，换 CPU 来跑").size(font::TITLE).strong().color(TEXT));
             widgets::hint(
                 ui,
                 "这张小图由 CPU 参考实现逐像素渲染：与 GPU 版共用同一套随机数、采样顺序和三种材质。为了速度故意使用低分辨率与少量样本，所以噪声明显是正常的。它只用于教学对照；交互式渲染仍由 GPU 完成。",
@@ -332,7 +332,7 @@ fn show_cpu_preview(app: &mut SmallptApp, ctx: &egui::Context) {
                     preview.elapsed.as_secs_f64(),
                     app.settings.seed
                 ))
-                .size(12.0)
+                .size(font::SMALL)
                 .color(TEXT_MUTED),
             );
             ui.add_space(4.0);

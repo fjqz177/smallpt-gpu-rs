@@ -462,6 +462,8 @@ egui 临时数据里）。
 ### 6.6 主题、字体与小部件
 
 - 色板、`Visuals`、字号、间距集中在 `ui/theme.rs`；各面板只引用语义常量（`ACCENT`、`TEXT_MUTED` 等）。
+  字号只用 `theme::font` 的六档（CAPTION 11 / SMALL 12 / BODY 13 / EMPHASIS 14 / TITLE 18 /
+  DISPLAY 22），`install()` 登记的 `TextStyle` 用同一组数字。
 - 中文字体不打包：`main.rs` 设置 `system_font_fallback: true`，eframe 通过
   DirectWrite / CoreText / fontconfig 按缺字回退加载系统字体；拉丁字符仍用 egui 自带字体。
 - `ui/widgets.rs` 提供 `section_title`、`pill`、`card`、`paint_chip`、`primary_button`、`keycap`、

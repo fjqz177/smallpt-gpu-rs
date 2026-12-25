@@ -65,7 +65,11 @@ fn render_controls(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
     ui.add_space(6.0);
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("目标采样数").size(12.5).color(TEXT_MUTED));
+        ui.label(
+            RichText::new("目标采样数")
+                .size(font::SMALL)
+                .color(TEXT_MUTED),
+        );
         ui.add(
             egui::DragValue::new(&mut app.target_samples)
                 .speed(1.0)
@@ -82,7 +86,7 @@ fn render_controls(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
             };
             if ui
                 .add(
-                    egui::Button::new(RichText::new(label).size(11.5))
+                    egui::Button::new(RichText::new(label).size(font::CAPTION))
                         .selected(app.target_samples == preset),
                 )
                 .clicked()
@@ -133,14 +137,14 @@ fn resolution_section(app: &mut SmallptApp, ui: &mut Ui) {
         });
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("宽").size(12.0).color(TEXT_MUTED));
+        ui.label(RichText::new("宽").size(font::SMALL).color(TEXT_MUTED));
         ui.add(
             egui::DragValue::new(&mut app.settings.width)
                 .speed(1.0)
                 .range(MIN_UI_DIMENSION..=MAX_UI_DIMENSION)
                 .suffix(" px"),
         );
-        ui.label(RichText::new("高").size(12.0).color(TEXT_MUTED));
+        ui.label(RichText::new("高").size(font::SMALL).color(TEXT_MUTED));
         ui.add(
             egui::DragValue::new(&mut app.settings.height)
                 .speed(1.0)
@@ -179,29 +183,34 @@ fn display_section(app: &mut SmallptApp, ui: &mut Ui) {
 }
 
 fn camera_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    egui::CollapsingHeader::new(RichText::new("相机").size(14.0).strong().color(TEXT))
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.label(RichText::new("位置").size(12.0).color(TEXT_MUTED));
-            ui.vec3_row(&mut app.scene.camera.origin, 0.5, -100_000.0..=100_000.0, 2);
-            ui.label(RichText::new("注视点").size(12.0).color(TEXT_MUTED));
-            ui.vec3_row(&mut app.scene.camera.target, 0.5, -100_000.0..=100_000.0, 2);
-            ui.add(
-                egui::Slider::new(&mut app.scene.camera.fov_degrees, 15.0..=100.0)
-                    .text("视野 FOV")
-                    .suffix("°")
-                    .fixed_decimals(1),
-            );
-            widgets::hint(ui, "原版默认 45°；数值越大，画面越广。");
-            ui.horizontal(|ui| {
-                if ui.button("恢复初始视角").clicked() {
-                    actions.push(Action::ResetView);
-                }
-                if ui.button("聚焦所选").clicked() {
-                    actions.push(Action::FocusSelected);
-                }
-            });
+    egui::CollapsingHeader::new(
+        RichText::new("相机")
+            .size(font::EMPHASIS)
+            .strong()
+            .color(TEXT),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.label(RichText::new("位置").size(font::SMALL).color(TEXT_MUTED));
+        ui.vec3_row(&mut app.scene.camera.origin, 0.5, -100_000.0..=100_000.0, 2);
+        ui.label(RichText::new("注视点").size(font::SMALL).color(TEXT_MUTED));
+        ui.vec3_row(&mut app.scene.camera.target, 0.5, -100_000.0..=100_000.0, 2);
+        ui.add(
+            egui::Slider::new(&mut app.scene.camera.fov_degrees, 15.0..=100.0)
+                .text("视野 FOV")
+                .suffix("°")
+                .fixed_decimals(1),
+        );
+        widgets::hint(ui, "原版默认 45°；数值越大，画面越广。");
+        ui.horizontal(|ui| {
+            if ui.button("恢复初始视角").clicked() {
+                actions.push(Action::ResetView);
+            }
+            if ui.button("聚焦所选").clicked() {
+                actions.push(Action::FocusSelected);
+            }
         });
+    });
 }
 
 fn statistics_section(app: &SmallptApp, ui: &mut Ui) {
@@ -244,17 +253,17 @@ fn statistics_section(app: &SmallptApp, ui: &mut Ui) {
 }
 
 fn stat_row(ui: &mut Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
-    ui.label(RichText::new(value).size(12.0).color(TEXT));
+    ui.label(RichText::new(label).size(font::SMALL).color(TEXT_MUTED));
+    ui.label(RichText::new(value).size(font::SMALL).color(TEXT));
     ui.end_row();
 }
 
 fn advanced_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    egui::CollapsingHeader::new(RichText::new("高级").size(14.0).strong().color(TEXT))
+    egui::CollapsingHeader::new(RichText::new("高级").size(font::EMPHASIS).strong().color(TEXT))
         .default_open(false)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("随机种子").size(12.0).color(TEXT_MUTED));
+                ui.label(RichText::new("随机种子").size(font::SMALL).color(TEXT_MUTED));
                 ui.add(egui::DragValue::new(&mut app.settings.seed).speed(1.0));
                 if ui.button("换一个").clicked() {
                     actions.push(Action::RerollSeed);

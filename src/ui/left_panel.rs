@@ -35,8 +35,8 @@ fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
             (LeftTab::Objects, objects_label),
         ] {
             let selected = app.left_tab == tab;
-            let button =
-                egui::Button::new(RichText::new(label).size(13.0).strong()).selected(selected);
+            let button = egui::Button::new(RichText::new(label).size(font::BODY).strong())
+                .selected(selected);
             let response = ui.add_sized([width, 30.0], button);
             if tab == LeftTab::Scene {
                 app.layout_rects.scene_tab_button = Some(response.rect);
@@ -66,7 +66,7 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(&app.scene_title)
-                .size(18.0)
+                .size(font::TITLE)
                 .strong()
                 .color(TEXT),
         );
@@ -74,7 +74,11 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
             widgets::pill(ui, "已修改", ACCENT);
         }
     });
-    ui.label(RichText::new(&app.scene_blurb).size(12.0).color(TEXT_MUTED));
+    ui.label(
+        RichText::new(&app.scene_blurb)
+            .size(font::SMALL)
+            .color(TEXT_MUTED),
+    );
     ui.add_space(5.0);
     scene_stats(app, ui);
     ui.add_space(9.0);
@@ -92,7 +96,7 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
                     &app.scene_source,
                     SceneSource::Builtin(id) if *id == entry.id
                 );
-                let button = egui::Button::new(RichText::new(entry.short_title).size(12.5))
+                let button = egui::Button::new(RichText::new(entry.short_title).size(font::SMALL))
                     .selected(selected);
                 // on_hover_ui 的闭包只在真的悬停时才排版；on_hover_text(format!(..))
                 // 则每帧都先把字符串拼出来。
@@ -152,7 +156,7 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
     widgets::card(ui, |ui| {
         ui.label(
             RichText::new("关于这些场景")
-                .size(12.5)
+                .size(font::SMALL)
                 .strong()
                 .color(TEXT),
         );
@@ -245,7 +249,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
                 if filtered_ref.is_empty() {
                     ui.label(
                         RichText::new("没有符合筛选条件的球体")
-                            .size(12.5)
+                            .size(font::SMALL)
                             .color(TEXT_MUTED),
                     );
                     return;
@@ -270,7 +274,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
                                     sphere.material.label(),
                                     sphere.radius
                                 ))
-                                .size(12.5)
+                                .size(font::SMALL)
                                 .color(if selected {
                                     ACCENT_BRIGHT
                                 } else {
@@ -317,7 +321,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
         widgets::card(ui, |ui| {
             ui.label(
                 RichText::new("还没有选中球体")
-                    .size(13.0)
+                    .size(font::BODY)
                     .strong()
                     .color(TEXT),
             );
@@ -339,7 +343,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!("球体 #{index}"))
-                .size(15.0)
+                .size(font::EMPHASIS)
                 .strong()
                 .color(TEXT),
         );
@@ -351,13 +355,13 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
     ui.add_space(2.0);
 
     // ---------- 材质 ----------
-    ui.label(RichText::new("材质").size(12.0).color(TEXT_MUTED));
+    ui.label(RichText::new("材质").size(font::SMALL).color(TEXT_MUTED));
     ui.horizontal(|ui| {
         for material in Material::ALL {
             let selected = sphere.material == material;
             if ui
                 .add(
-                    egui::Button::new(RichText::new(material.label()).size(12.5))
+                    egui::Button::new(RichText::new(material.label()).size(font::SMALL))
                         .selected(selected),
                 )
                 .on_hover_text(material.description())
@@ -372,7 +376,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
 
     // ---------- 半径与球心 ----------
     ui.horizontal(|ui| {
-        ui.label(RichText::new("半径").size(12.5).color(TEXT_MUTED));
+        ui.label(RichText::new("半径").size(font::SMALL).color(TEXT_MUTED));
         ui.add(
             egui::DragValue::new(&mut sphere.radius)
                 .speed(0.1)
@@ -380,14 +384,14 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
                 .max_decimals(2),
         );
     });
-    ui.label(RichText::new("球心").size(12.5).color(TEXT_MUTED));
+    ui.label(RichText::new("球心").size(font::SMALL).color(TEXT_MUTED));
     ui.vec3_row(&mut sphere.center, 0.5, -100_000.0..=100_000.0, 2);
     ui.add_space(5.0);
 
     // ---------- 颜色 ----------
     ui.label(
         RichText::new("颜色（反照率 / 染色）")
-            .size(12.5)
+            .size(font::SMALL)
             .color(TEXT_MUTED),
     );
     let mut rgb = sphere.color.to_array();
@@ -400,7 +404,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
                 "R {:.2}   G {:.2}   B {:.2}",
                 rgb[0], rgb[1], rgb[2]
             ))
-            .size(11.5)
+            .size(font::CAPTION)
             .color(TEXT_MUTED),
         );
     });
@@ -409,7 +413,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
     // ---------- 自发光 ----------
     ui.label(
         RichText::new("自发光（0 = 不发光）")
-            .size(12.5)
+            .size(font::SMALL)
             .color(TEXT_MUTED),
     );
     ui.vec3_row(&mut sphere.emission, 0.2, 0.0..=100.0, 2);
@@ -421,7 +425,7 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
             }
             ui.label(
                 RichText::new("这个球体同时是一盏灯")
-                    .size(11.0)
+                    .size(font::CAPTION)
                     .color(ACCENT),
             );
         } else if ui.small_button("设为白光 12").clicked() {
@@ -450,7 +454,11 @@ fn objects_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Act
         }
     });
     ui.horizontal(|ui| {
-        ui.label(RichText::new("微调步长").size(12.0).color(TEXT_MUTED));
+        ui.label(
+            RichText::new("微调步长")
+                .size(font::SMALL)
+                .color(TEXT_MUTED),
+        );
         ui.add(
             egui::DragValue::new(&mut app.nudge_step)
                 .speed(0.05)
