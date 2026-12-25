@@ -1,4 +1,4 @@
-# 分阶段源码导读：跟着 11 个提交读
+# 分阶段源码导读：跟着 14 个代码提交读
 
 这份导读按**真实提交顺序**讲解项目：每一节是一个可独立编译、测试通过的小里程碑。
 你可以打开两个终端——一个 `git show <hash> --stat` 看改了哪些文件，另一个开着代码或
@@ -12,7 +12,8 @@ git show 80668e6                     # 看某一步的完整 diff
 cargo test                           # 每一步都应通过（数字见每节末尾）
 ```
 
-> 后续的文档提交只增加 `README.md`、`docs/`；最后几笔里对代码的修改都记在对应的小节里。
+> 两笔文档提交（`af15b67`、`1d5f168`）夹在第 11 与第 12 节之间，只增加 `README.md`、`docs/`、
+> `AGENTS.md`，合并记在第 15 节；最后几笔里对代码的修改都记在对应的小节里。
 > 提交 hash 以 `git log` 为准。
 
 ## 全景表
@@ -30,8 +31,13 @@ cargo test                           # 每一步都应通过（数字见每节�
 | 9 | `590a527` | 真实窗口自动验收脚本 | `examples/gui_qa.rs` | 7 张验收截图（后来扩展到 8 张） |
 | 10 | `3ace92b` | PNG 导出测试、全场景冒烟、性能探针 | `src/export.rs`, `src/render/gpu.rs` | 87 tests (+1 ignored) |
 | 11 | `3daca8f` | CPU 参考对照快照与复杂场景提示 | `src/app.rs`, `ui/dialogs.rs`, `ui/top_bar.rs` | 87 tests + `08_cpu_reference.png` |
+| 12 | `a680516` | 无控制台启动、应用内日志、按屏幕定窗口、Blender 风格导航 | `src/logging.rs`, `src/windowing.rs`, `ui/logs.rs`, `ui/viewport.rs`, `src/camera.rs` | 97 tests + 14 张验收截图 |
+| 13 | `34c11e2` | 康奈尔盒图标：exe 资源 + 运行时窗口/任务栏/顶栏 | `assets/*`, `build.rs`, `src/branding.rs` | 98 tests |
+| 14 | `20ee5a3` | extraScenes 的 8 个场景与 `tracer smallpt` 经典语义 | `scenes/*.scn`, `src/scene/*`, `src/render/cpu.rs`, `shader.wgsl`, `render/gpu.rs` | 113 tests (+1 ignored) |
+| 15 | `af15b67` `1d5f168` | 文档提交（README / 架构 / 本导读 / AGENTS.md） | `README.md`, `docs/*`, `AGENTS.md` | 全绿 |
 
-阅读路线建议：**2 → 3 → 4 → 5 → 6 → 7** 是“算法主干”；**8 → 9 → 10 → 11** 是“把它做成产品并验证”。
+阅读路线建议：**2 → 3 → 4 → 5 → 6 → 7** 是“算法主干”；**8 → 9 → 10 → 11 → 12 → 13** 是
+“把它做成产品并验证”；**14** 回到算法，讲当原版语义与 SmallptGPU 语义冲突时怎么两条路都保留。
 每节末尾的“可以停下来想想”都是下一页代码在回答的问题。
 
 ---
@@ -374,14 +380,132 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture
 
 ---
 
-## 12. 文档提交（本文件所在）
+## 12. `a680516` — 无控制台启动、应用内日志、按屏幕定窗口、Blender 风格导航
 
-- 重写 `README.md`：特性、截图、快速开始、鼠标/键盘表、项目结构、测试/验收/性能、
-  已知边界、许可与致谢；
-- 新增 `docs/architecture.md`：模块图、坐标系、算法伪代码、GPU 缓冲布局表、时序图、
-  与原版 C++ 对照表、测试地图与扩展指南；
-- 新增本导读与 `docs/images/` 的缩小截图、2048 spp 的康奈尔盒成图；
-- 修一处 rustdoc 链接警告（`history.rs` 里指向私有常量的链接）。
+这一笔把“一个能渲染的窗口”变成“一个像桌面软件的东西”：双击就开、没有黑框、崩了有日志、
+鼠标按 Blender 的习惯来。
+
+**做了什么**
+
+- `main.rs` 顶部 `#![cfg_attr(windows, windows_subsystem = "windows")]`：release 版不再附带
+  控制台。代价是 `println!`/`eprintln!` 全部消失，于是日志必须有新去处；
+- 新增 `src/logging.rs`：一个全局 `Log` 实现把记录写进 `Mutex<Store>` 里的环形缓冲
+  （`MAX_ENTRIES = 2000`，超限丢最旧），`env_filter` 解析 `RUST_LOG`
+  （默认 `warn,smallpt_gpu_rs=info`，所以 wgpu 的启动细节只留 warning/error）；
+  `short_target` 去掉 `smallpt_gpu_rs::` 前缀，`local_time` 用 jiff 取 `HH:MM:SS.mmm`；
+  `revision()` 是给界面做缓存键用的；
+- 新增 `ui/logs.rs`：`F12` 或「帮助 → 运行日志…」打开的 `egui::Window`，4 档级别筛选、
+  关键字搜索、`stick_to_bottom` 自动滚动、复制显示项、清空；
+- 新增 `src/windowing.rs`：`initial_inner_size(monitor_w, monitor_h)` 取逻辑尺寸的 85%，
+  最小 **1024×640**（比第 8 节的 1120×720 更宽松）；`centered_outer_position` 按**外框**
+  居中，标题栏不会把视觉中心带偏；`apply_default_geometry(cc)` 在 eframe 的 creator 回调里、
+  第一帧显示前读取 `current_monitor()` 并发 `ViewportCommand::InnerSize/OuterPosition`；
+- 鼠标导航改为 Blender 默认键位：**中键**环绕（第 8 节是右键，右键改成上下文菜单）、
+  Shift+中键平移、Ctrl+中键缩放、滚轮以视图中心缩放、Shift+滚轮竖直平移；
+  中键拖动中按右键取消本次导航（相机恢复到拖拽前的快照，`NavigationDrag` 存在 egui 临时数据里）；
+- `Camera::zoom(factor, view_distance)`：`origin` 与 `target` **一起**沿视线平移，
+  方向不变、单次倍率夹在 0.1..=10。`view_focus_distance()` 从画面中心发 CPU 射线取真实
+  命中深度——smallpt 的 `target` 常常只是相机前方 1 个单位的锚点，拿 `|target − origin|`
+  当尺度几乎推不动画面；
+- `orbit_from_drag` 只翻转垂直分量，修正“向上拖却低头”的颠倒，并加两个回归测试钉住方向；
+- 新增测试：环形缓冲只留最新 2000 条、模块前缀裁剪、85% 尺寸（含 1280×960 逻辑屏与最小
+  尺寸托底）、外框居中、副屏偏移。
+
+**踩坑记录**
+
+- eframe 本来就会隐藏窗口直到第一帧画完，所以在 creator 里改尺寸不会先闪一下占位尺寸；
+  拿不到显示器信息时退回 `NativeOptions::centered + 1480×920`；
+- `Panel` 的右对齐子布局会吃到右侧内边距之外：顶栏状态胶囊最初被裁切。解决：在
+  right-to-left 布局开头 `item_spacing.x = 0` 并 `add_space(14)` 把内容推回来；
+- QA 脚本固定 1480×920 逻辑窗口（`clamp_size_to_monitor_size(false)`），否则坐标随显示器漂移；
+  提交说明里写的“15 张截图”数错了，`SCREENSHOTS` 从这一笔起就是 14 项。
+
+**可以停下来想想**
+
+> 为什么用环形缓冲而不是直接写文件？（教学演示里“日志窗口即时可见”比持久化重要；
+> 真要排查启动崩溃，需要的是另一条通道——见第 15 节之后的 `fix(main)` 提交。）
+> 环绕绕的是 `target` 锚点、平移缩放用的是命中深度——为什么两套尺度必须分开？
+
+**验收**：97 个测试通过；14 张截图人工检查通过，README 的预览图全部换成新的 1480×920 缩小版。
+
+---
+
+## 13. `34c11e2` — 康奈尔盒图标：exe 资源与运行时图标是两条通道
+
+**做了什么**
+
+- `assets/app-icon.svg`：康奈尔盒主题的可编辑源稿（暖琥珀主色与界面一致）；
+  `app-icon.png` 512px 给运行时用；`app-icon.ico` 含 16–256 px 七个尺寸；
+  `assets/README.md` 记录怎么从 SVG 重新生成；
+- `build.rs` 用 `winresource` 把 `.ico` 写进 Windows exe 资源段——这是资源管理器、
+  桌面快捷方式看到的图标；
+- 新增 `src/branding.rs`：`window_icon()` 解码内嵌 PNG，交给 `eframe::ViewportBuilder::with_icon`
+  ——这是窗口标题栏、任务栏、Alt-Tab 看到的图标；`load_texture()` 把同一张图给顶栏，
+  取代旧的手绘 “S” 方标；`examples/gui_qa.rs` 也复用 `window_icon()`；
+- 测试 `embedded_icon_is_a_512px_rgba_png_with_transparent_corners`。
+
+**为什么要两条通道都做**
+
+> 只设置 exe 资源，窗口打开后标题栏仍是系统默认图标；只设置 `with_icon`，桌面上看到的
+> 仍是空白 exe 图标。两者用的是同一份视觉，但走的是完全不同的 API。
+
+**验收**：98 个测试通过；文档截图换成带新图标的版本。
+
+---
+
+## 14. `20ee5a3` — extraScenes 的 8 个场景，以及两种路径追踪语义
+
+Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)
+里有 8 个为原版 smallpt 写的场景：`sky`、`nightsky`、`island`、`vista`、`overlap`、`wada`、
+`wada2`、`forest`。它们直接用第 7 节的 SmallptGPU 语义渲染会“失真”：内向发光的天空球
+不会被 `sample_lights` 采到，wada2 的万花筒要靠远超 7 次命中的近完美镜面。
+
+**做了什么**
+
+- 原文是 C++ 表达式加球体定义，按 double 求值后写成 `.scn`（f32）；
+  `.scn` 头部新增三条**可选**扩展行：`fov <度>`（还原 smallpt 的 `0.5135 rad` 视口缩放）、
+  `tracer gpu|smallpt`（选择语义）、`offset <距离>`（射线起点沿**未归一化**视线前移，
+  extraScenes 多为 140，让 wada 的相机落进前端玻璃球内部）。不写这三行的旧文件语义完全不变；
+- `scene/mod.rs` 加 `TracingMode { ExplicitLights, ClassicSmallpt }`，`Camera` 加 `ray_start_offset`；
+  `parser.rs` 的三个可选头各 ~25 行“peek→查重→分词→校验”，重复字段会被拒绝；
+  `library.rs` 的 `BUILTIN_SCENES` 扩到 14 个，并测试 wada 相机确实在前玻璃球内；
+- `render/cpu.rs` 新增 `radiance_classic_smallpt`，`shader.wgsl` 新增 `radiance_classic`：
+  不做直接光采样；命中发光体**不**按 `last_bounce_was_specular` 门控、不乘余弦，
+  `total += throughput * emission` 后继续弹射；没有 `MAX_DEPTH = 6` 硬上限，
+  第 6 次命中起用 `p = max(color)` 做俄罗斯轮盘；
+- 原版在浅层玻璃处会同时求反射 + 透射两条分支；这里改用与显式模式相同的
+  `P = 0.25 + 0.5·Re` 概率选一条并除以概率（期望相同、方差略大），WGSL 就不用递归；
+- `GpuGlobals` 的 `tracing_mode` 字段与 WGSL `Globals` 同步，`accumulate` 入口按它分发；
+  CPU/WGSL 的随机数顺序仍逐项一致：两次抖动 → `depth > 5` 先抽一次轮盘 → DIFF 抽两次 →
+  REFR 在 `cos2t ≥ 0` 时抽一次；
+- 新增测试：三行可选头的解析与报错、8 个场景的 `tracing_mode`、经典模式“漫反射命中后
+  仍累加发光”与显式模式的对照、`overlap` 的 64×48×4 spp CPU/GPU 统计对拍
+  （relative L1 ≈ 1.4e-6、相关 1.000000）。
+
+**踩坑记录**
+
+- `overlap` 的参考图对应默认 `offset 0.1`：写 `offset 140` 会让射线从另一颗玻璃球内部出发；
+- `fov 29.421383` 用 f32 的 `to_radians` 会精确回到 `0.5135`，这是原版的视口缩放值；
+- wada2 那种全镜面万花筒对浮点舍入极敏感，统计对拍刻意选了稳定的 overlap。
+
+**可以停下来想想**
+
+> 同一个 `.scn` 用两种语义渲染，哪一种才是“对的”？（取决于场景是为哪套算法写的；
+> 这正是 `tracer` 行存在的理由。）
+> 经典模式里把 `obj.e` 无条件加进去，为什么在显式模式里会重复计算光照？
+
+**验收**：113 个测试通过（+1 ignored）；14 个内置场景全部冒烟渲染；场景页改为 2 列网格并加滚动区。
+
+---
+
+## 15. 文档提交
+
+- `af15b67`：重写 `README.md`（特性、截图、快速开始、鼠标/键盘表、项目结构、测试/验收/性能、
+  已知边界、许可与致谢）；新增 `docs/architecture.md`（模块图、坐标系、算法伪代码、GPU 缓冲
+  布局表、时序图、与原版 C++ 对照表、测试地图与扩展指南）；新增本导读与 `docs/images/`；
+  修一处 rustdoc 链接警告（`history.rs` 里指向私有常量的链接）；
+- `1d5f168`：新增 `AGENTS.md`，把高频易漏的约束（CPU/GPU 同构、手工 ABI、同步路径、保真项、
+  场景注册、中文优先）与常用验证命令写成给协作者的说明。
 
 **验收**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、
 `cargo doc --no-deps`、`cargo run --release --example gui_qa` 全绿。
@@ -398,3 +522,5 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture
 4. **写一个新场景**：用 `#` 注释记录你的光路假设，加载后在 `C` 的 CPU 对照与 GPU 画面间比较。
 5. **扩展题**：给 783 个球加一个均匀网格/BVH，并让 `GpuSphere` 缓冲新增加速结构；
    或者把「多设备负载均衡」以原版的性能指数思路做回来（会是一组新的提交）。
+6. **比较两种语义**：把 `overlap.scn` 里的 `tracer smallpt` 删掉再加载，观察内向发光球
+   在 SmallptGPU 语义下为什么采不到光；再把 `wada2` 的轮盘阈值从 5 改成 2，看万花筒怎么变。

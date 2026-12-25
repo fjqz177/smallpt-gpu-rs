@@ -366,7 +366,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 
 ## 从哪开始读
 
-1. [docs/walkthrough.md](docs/walkthrough.md)：按 11 个代码里程碑逐个提交讲解“加了什么、
+1. [docs/walkthrough.md](docs/walkthrough.md)：按 14 个代码里程碑逐个提交讲解“加了什么、
    为什么这样加、读哪些文件、怎么验证”，适合从零跟着读。
 2. [docs/architecture.md](docs/architecture.md)：模块分层、坐标系、算法公式、GPU 缓冲布局、
    一帧数据流、与 C++ 原版的对应关系。
