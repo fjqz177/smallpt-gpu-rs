@@ -55,7 +55,8 @@
 
 - Windows 10/11，支持 Vulkan 或 DirectX 12 的显卡驱动（本机实测：NVIDIA GeForce RTX 4060
   Laptop GPU，Vulkan，驱动 595.97）。
-- **Rust 1.95 或更新**（`eframe 0.38` 的最低要求；本机使用 `rustc 1.100.1`，edition 2024）。
+- **Rust 1.95 或更新**（`eframe 0.38` 的最低要求）。仓库用 `rust-toolchain.toml` 钉在
+  实测版本 `1.100.1`（edition 2024），rustup 会自动安装。
 - 首次构建需要联网拉取 crates（`Cargo.lock` 已提交）。
 
 ### 运行
@@ -84,8 +85,9 @@ cargo build --release
 - **不再弹控制台**：`src/main.rs` 在 Windows 上启用 `windows_subsystem = "windows"`；
   release 构建是一个无控制台的 GUI exe。`cargo run --release` 后也不会多出一个黑色窗口。
 - **自带图标**：`assets/app-icon.svg` 是康奈尔盒主题的可编辑源稿；`build.rs` 用
-  `winresource` 把包含 7 个尺寸的 `app-icon.ico` 写进 exe，`src/branding.rs` 解码同一
-  套视觉的 512px PNG 交给 eframe 设置窗口/任务栏图标，顶栏也用这枚图标取代了旧 S 方标。
+  `winresource` 把包含 7 个尺寸的 `app-icon.ico` 写进 exe，并把 `Cargo.toml` 里
+  `[package.metadata.winresource]` 的产品名与版权写进版本信息（资源管理器「属性 → 详细信息」）；
+  `src/branding.rs` 解码同一套视觉的 512px PNG 交给 eframe 设置窗口/任务栏图标，顶栏也用这枚图标取代了旧 S 方标。
   资产清单与重新生成方法见 [`assets/README.md`](assets/README.md)。
 - **默认窗口几何**：启动时读取当前显示器的逻辑尺寸（物理像素 ÷ 系统缩放），客户区宽、高
   都取 **85%**，最小可用尺寸为 1024×640；再用「窗口外框」中心对齐显示器中心。

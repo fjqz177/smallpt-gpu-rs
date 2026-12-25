@@ -1,0 +1,5 @@
+[toolchain]
+# 钉在本项目实际验证过的版本（README 的测试基线：rustc 1.100.1，edition 2024）。
+# rustup 会在缺失时自动安装；Cargo.toml 的 rust-version = "1.95" 仍是下限声明。
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
