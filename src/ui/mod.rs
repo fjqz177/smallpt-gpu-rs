@@ -116,6 +116,7 @@ pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
         app.apply_action(action, &ctx);
     }
     app.sync_after_ui(&ctx);
+    app.poll_png_save(&ctx);
 
     logs::show(app, &ctx);
     dialogs::show(app, &ctx);

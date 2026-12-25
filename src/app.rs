@@ -22,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
@@ -150,6 +151,19 @@ pub(crate) struct CpuPreview {
     pub elapsed: Duration,
 }
 
+/// 正在后台编码的 PNG 保存任务。
+///
+/// 主线程只做了显存读回（`read_display_rgba8`），最慢的 PNG 编码与落盘在工作线程里；
+/// 每帧用 [`SmallptApp::poll_png_save`] 轮询一次结果，完成后弹 Toast 或错误对话框。
+pub(crate) struct PngSave {
+    path: PathBuf,
+    file_name: String,
+    width: u32,
+    height: u32,
+    samples: u32,
+    receiver: Receiver<Result<(), String>>,
+}
+
 /// 界面通过按钮/菜单/快捷键发出的「动作」请求。
 ///
 /// 数值编辑直接改字段；凡是需要复合操作（读写文件、切换场景、重置累积）
@@ -238,6 +252,8 @@ pub struct SmallptApp {
     pub(crate) toast: Option<Toast>,
     pub(crate) error: Option<UiError>,
     pub(crate) cpu_preview: Option<CpuPreview>,
+    /// 有 PNG 正在后台编码时为 `Some`；同一时间只允许一个保存任务。
+    pub(crate) pending_png_save: Option<PngSave>,
 }
 
 impl SmallptApp {
@@ -328,6 +344,7 @@ impl SmallptApp {
             toast: None,
             error: None,
             cpu_preview: None,
+            pending_png_save: None,
         })
     }
 
@@ -520,6 +537,11 @@ impl SmallptApp {
     }
 
     fn save_png_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending_png_save.is_some() {
+            self.set_toast("上一张 PNG 还在编码，请稍候再保存", ToastTone::Warn);
+            ctx.request_repaint();
+            return;
+        }
         let picked = rfd::FileDialog::new()
             .set_title("保存渲染结果（PNG）")
             .add_filter("PNG 图像", &["png"])
@@ -532,22 +554,72 @@ impl SmallptApp {
             path.set_extension("png");
         }
 
-        match self.write_png(&path) {
+        // 主线程只读回显存（几毫秒），PNG 编码与原子落盘交给工作线程；
+        // 结果通过 poll_png_save 每帧轮询，期间界面照常渲染。
+        let (width, height) = self.gpu.size();
+        let samples = self.gpu.sample_count();
+        let rgba = self.gpu.read_display_rgba8();
+        let (sender, receiver) = mpsc::channel();
+        let job_path = path.clone();
+        std::thread::spawn(move || {
+            let result = crate::export::encode_png(width, height, &rgba).and_then(|bytes| {
+                crate::export::write_atomically(&job_path, &bytes)
+                    .map_err(|error| format!("写入 PNG 失败：{error}"))
+            });
+            // 发送失败只说明界面已退出，没什么可补救的。
+            let _ = sender.send(result);
+        });
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("PNG")
+            .to_owned();
+        log::info!("开始在后台编码 PNG：{}", path.display());
+        self.set_toast(format!("正在编码并保存 {file_name}…"), ToastTone::Info);
+        self.pending_png_save = Some(PngSave {
+            path,
+            file_name,
+            width,
+            height,
+            samples,
+            receiver,
+        });
+        ctx.request_repaint();
+    }
+
+    /// 每帧轮询后台 PNG 保存：完成就弹 Toast / 错误对话框，未完成就请求下一帧。
+    pub(crate) fn poll_png_save(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.pending_png_save else {
+            return;
+        };
+        let finished = match job.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("后台编码线程意外退出".to_owned())),
+            Err(TryRecvError::Empty) => None,
+        };
+        let Some(result) = finished else {
+            // 还在编码：请求下一帧继续轮询，别让界面停在没有重绘的状态。
+            ctx.request_repaint();
+            return;
+        };
+        let job = self
+            .pending_png_save
+            .take()
+            .expect("刚确认有保存任务在等待");
+        match result {
             Ok(()) => {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("PNG");
-                log::info!("已保存 PNG：{}", path.display());
+                log::info!("已保存 PNG：{}", job.path.display());
                 self.set_toast(
                     format!(
-                        "已保存 {name} · {}×{} · {} spp",
-                        self.gpu.size().0,
-                        self.gpu.size().1,
-                        self.gpu.sample_count()
+                        "已保存 {} · {}×{} · {} spp",
+                        job.file_name, job.width, job.height, job.samples
                     ),
                     ToastTone::Success,
                 );
             }
             Err(message) => {
-                log::error!("无法保存 PNG {}：{message}", path.display());
+                log::error!("无法保存 PNG {}：{message}", job.path.display());
                 self.error = Some(UiError {
                     title: "无法保存 PNG".to_owned(),
                     detail: message,
@@ -555,13 +627,6 @@ impl SmallptApp {
             }
         }
         ctx.request_repaint();
-    }
-
-    /// 把当前**显示纹理**（已经过色调映射与伽马编码）读回并写出 PNG。
-    fn write_png(&self, path: &Path) -> std::result::Result<(), String> {
-        let (width, height) = self.gpu.size();
-        let rgba = self.gpu.read_display_rgba8();
-        crate::export::save_rgba_png(path, width, height, rgba)
     }
 
     /// 撤销一步。

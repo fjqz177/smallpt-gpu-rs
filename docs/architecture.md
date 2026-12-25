@@ -541,7 +541,7 @@ egui 临时数据里）。
 | `renderdevice.h/.cpp`（context/queue/kernel/buffers/thread/barriers） | `render/gpu.rs` | wgpu 设备由 eframe 提供；主线程同步提交 |
 | `displayfunc.h/.cpp`（GLUT 窗口/HUD/键盘） | `src/ui/*` + `app::handle_shortcuts` | 全新布局与交互 |
 | `displayfunc` 的多设备负载可视化（`k`/`n`/`m`/`v`/`b`/`l`） | — | 选型明确不做；可在架构上扩展 |
-| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → `export::save_rgba_png` | 写出当前显示画面 RGBA8 |
+| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → 主线程 `read_display_rgba8` → 工作线程 `export::encode_png` + `write_atomically`，每帧 `poll_png_save` 轮询 | 写出当前显示画面 RGBA8；编码不卡 UI，先写 `.x.png.tmp` 再 rename，不留截断文件 |
 | `scenes/*.scn` | `scenes/*.scn` + `scene/library.rs` | 文件逐字节一致；`include_str!` 内嵌 |
 | `README.txt` 里的键位 | `ui/dialogs.rs` 帮助表 + README | 重新设计，见 6.5 / README |
 
