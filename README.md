@@ -29,7 +29,7 @@
   并以外框中心对齐屏幕中心。
 - **为了学习而写**：中文模块文档与逐段注释；纯 Rust CPU 参考实现可以逐行对照
   WGSL；同一种子下两条路径使用**相同的随机数与采样顺序**，并有自动对拍测试。
-- **可复现、可验证**：127 个测试、14 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
+- **可复现、可验证**：130 个测试、14 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
   一个手动 GPU 性能探针；每个提交都是可编译、可测试的小里程碑。
 
 ## 界面预览
@@ -160,7 +160,7 @@ cargo build --release
   PNG（当前显示画面），还能导出 **16 位 PNG**（同一条显示编码、16 位精度，适合后期调色）与
   **线性 HDR**（Radiance `.hdr`，不做色调映射，适合合成与重新曝光）。三种导出都在后台线程
   编码，界面不卡；先写 `.x.tmp` 再 rename，不会留下截断文件。
-- **左侧「场景」页**：当前场景标题与简介、球体/光源/材质统计、14 个内置场景卡片
+- **左侧「场景」页**：当前场景标题与简介、球体/光源/材质统计、15 个内置场景卡片
   （悬停可看完整简介）、「打开 .scn 文件…」、还原场景、恢复初始视角。
 - **左侧「球体」页**：编号/材质筛选框、可滚动的球体列表、选中球体的属性编辑器
   （材质、半径、球心、颜色、自发光、聚焦、单球恢复、微调步长）。
@@ -189,7 +189,7 @@ smallpt-gpu-rs/
 │  ├─ scene/
 │  │  ├─ mod.rs               Material / Sphere / Scene 数据模型
 │  │  ├─ parser.rs            带行号中文报错的 .scn 解析器
-│  │  └─ library.rs           14 个内置场景（include_str!）
+│  │  └─ library.rs           15 个内置场景（include_str!）
 │  ├─ render/
 │  │  ├─ mod.rs               渲染模块入口
 │  │  ├─ cpu.rs               与 WGSL 同构的 CPU 参考路径追踪
@@ -213,7 +213,7 @@ smallpt-gpu-rs/
 │     ├─ logs.rs              「运行日志」窗口：筛选/搜索/复制/清空
 │     └─ dialogs.rs           帮助/关于/错误/CPU 对照/Toast
 ├─ assets/                   图标矢量源、512px PNG、多尺寸 ICO 与资产说明
-├─ scenes/*.scn               SmallptGPU2 的 6 个原版场景 + 作者 extraScenes 的 8 个场景
+├─ scenes/*.scn               SmallptGPU2 的 6 个原版场景 + 作者 extraScenes 的 8 个场景 + vista 声明对照
 ├─ examples/gui_qa.rs         真实窗口自动验收脚本（注入事件 + eframe 截图）
 ├─ build.rs                   把 app-icon.ico 写入 Windows exe 资源
 ├─ docs/
@@ -249,7 +249,8 @@ smallpt-gpu-rs/
 
 除 SmallptGPU2 的 6 个原始 `.scn` 外，内置场景还加入了 Kevin Beason 主页
 [More Scenes](http://www.kevinbeason.com/smallpt/) 的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)
-里的 8 个场景：`sky`、`nightsky`、`island`、`vista`、`overlap`、`wada`、`wada2`、`forest`。
+里的 8 个场景：`sky`、`nightsky`、`island`、`vista`、`overlap`、`wada`、`wada2`、`forest`
+（其中 `vista` 按站点参考图重建，见下），外加保存声明原版的 `vista_declaration`。
 原文是 C++ 表达式加球体的定义；本项目按 double 求值后写成 `.scn`（f32），并把原版相机、
 视口缩放与射线起点前移一并记录为 `.scn` 的可选扩展行：
 
@@ -265,15 +266,32 @@ smallpt-gpu-rs/
 被加到路径贡献后继续弹射，超过 5 次表面命中后用俄罗斯轮盘（`p = max(color)`）决定是否继续。
 原版在浅层玻璃会同时求反射 + 透射两条分支，这里改用与显式模式相同的菲涅耳概率随机选一条
 （期望相同、方差略大），这样 WGSL 不用递归。CPU 的 `radiance_classic_smallpt` 与 WGSL 的
-`radiance_classic` 仍是同一套随机数顺序，并有 `overlap` 的 64×48×4 spp 统计对拍。
+`radiance_classic` 仍是同一套随机数顺序，并有 `overlap` 与 `sky` 的 64×48×4 spp 统计对拍。
 
 不写这三行的 `.scn`（含原有 6 个场景）保持原来的 45°、0.1 起点前移与显式光采样语义；
 `EPSILON = 0.01`、玻璃 IOR 1.5 在所有模式下都不变。
 
+#### 与官方画面的两处差异（已查明）
+
+- **sky 的 f32 求交误差**：原版 smallpt 的 `Sphere::intersect` 用 `double`。sky 里半径
+  1e4~1e5 的巨型球会让 f32 的 `b*b - op.dot(op) + rad*rad` 发生灾难性抵消：原本
+  `2810.51` 的交点距离偏成 `2813.34`，最终画面（1024 spp）地面系统性少蓝约 4/255。
+  `tracer smallpt` 现在使用 CPU `intersect_sphere_precise` / WGSL `intersect_sphere_precise`
+  的 float-float（约 48 位尾数）求交；WGSL 还必须在 TwoSum 的中间值上异或
+  `globals._pad2`（恒 0 但编译期未知），否则驱动会把补偿项代数化简成 0。
+  显式 SmallptGPU 语义仍保留原版的 f32 求交。
+- **vista 的官方图与声明互相矛盾**：站点 [vista.png](http://www.kevinbeason.com/smallpt/vista.png)
+  是暮色粉天空、没有玻璃球和灌木；而 `extraScenes.txt` 的 vista 声明（蓝灰天空，含透明球）
+  渲染后是另一种画面。逐项试算表明站点图来自更早的版本：太阳发光 ×2、天空发光 ×1/3、
+  草地颜色 ×3，并还没有加入半径 30 的玻璃球与半径 8 的灌木。现在内置 **vista** 按
+  站点参考图重建（22 球，与官方图平均绝对误差约 1.9/255，只剩采样噪声），
+  同时新增 **vista_declaration** 保存 extraScenes.txt 的声明原版（24 球）作对照。
+  `overlap` 仍按站点图使用 `offset 0.1`。
+
 ## 测试、验收与性能
 
 ```powershell
-cargo test                                              # 127 个测试通过（+1 个 ignored 性能探针）
+cargo test                                              # 130 个测试通过（+1 个 ignored 性能探针）
 cargo clippy --all-targets -- -D warnings               # 0 警告
 cargo fmt --check
 cargo doc --no-deps                                     # API 文档
@@ -281,7 +299,7 @@ cargo run --release --example gui_qa                    # 真实窗口 14 张截
 cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性能探针
 ```
 
-### 自动化测试覆盖面（127 个）
+### 自动化测试覆盖面（130 个）
 
 - 数学/相机/随机数/采样：向量代数与布局、原版视场缩放、俯仰夹紧、轨道与平移、
   `zoom(factor, view_distance)` 保持方向、倍率夹紧、
@@ -289,16 +307,19 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
   PCG 输出向量、均匀球面与余弦半球分布、RNG 顺序契约。
 - 鼠标环绕：中键向上拖抬高视线、向下拖压低视线，且左右方向保持不变。
 - 场景：最小场景解析、注释/空行、所有材质、缺行/多行、非法数字/NaN/Inf、非正半径、
-  未知材质、相机重合、UTF-8 BOM 剥离、发光球下标升序、14 个内置场景的球体/光源数量、
+  未知材质、相机重合、UTF-8 BOM 剥离、发光球下标升序、15 个内置场景的球体/光源数量、
   fov 与追踪语义（complex 为 783 球）。
 - CPU 参考实现：求交近根/远根/擦边、最近球/重叠球反向 tie-break、遮挡距离、
   发光按 |cos| 加权、直接光采样可见/被遮挡、确定性、累积均值、三个复杂场景有限性；
-  `tracer smallpt` 的 8 个场景有限性、漫反射命中后继续累加发光（默认模式会门控掉）；
+  `tracer smallpt` 的 9 个场景有限性、漫反射命中后继续累加发光（默认模式会门控掉）；
+  巨型球掠射射线的 f32 抵消回归（`Df` 结果回到 f64 参考 2e-6 内）、float-float 加法/乘法；
   `render_reference_parallel` 在质数行高、退化尺寸与经典语义下与单线程版逐位相同。
 - GPU：与 CPU 的康奈尔盒 64×48×4 spp 对拍（实测 relative L1 ≈ 7.4e-4、相关 0.999996、
   每样本平均亮度 1.79085 vs 1.79058）、同种子逐位复现、换种子变化、累积/清空、显示纹理
-  （含 17×13 的非 256 对齐行去填充）、色调映射只影响显示、空场景、14 个场景全部冒烟渲染；
-  经典语义用 `overlap` 做 64×48×4 spp 对拍（relative L1 ≈ 5e-6、相关 1.000000）；
+  （含 17×13 的非 256 对齐行去填充）、色调映射只影响显示、空场景、15 个场景全部冒烟渲染；
+  经典语义用 `overlap` 做 64×48×4 spp 对拍（relative L1 ≈ 6.7e-5、相关 1.000000）；
+  `sky` 的巨型球经典模式做 64×48×4 spp 对拍（relative L1 ≈ 1.1e-2、相关 0.9993，
+  验证 WGSL 的 `Df` 求交与 CPU 同构）；
   三盏灯之间夹着不发光球的多光源对拍专门钉住光源索引缓冲的顺序；
   从累积缓冲导出的 16 位 PNG 与显示纹理逐像素在同一条显示曲线上，HDR 解码回到线性值。
 - 导出/历史：真正写出并读回 PNG 的像素核对、16 位 PNG 无损往返、Radiance HDR 头部与

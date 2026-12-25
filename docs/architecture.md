@@ -56,7 +56,7 @@
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
 | 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
-| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、14 个内置场景与两种追踪语义 | 不做求交、不接触 GPU |
+| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、15 个内置场景与两种追踪语义 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
@@ -216,7 +216,7 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 
 ### 4.5 经典 smallpt 语义（`tracer smallpt`）
 
-8 个作者 extraScenes 场景是为**原版 smallpt** 写的，因此 `.scn` 的可选头部行
+作者的 extraScenes 是为**原版 smallpt** 写的，因此 `.scn` 的可选头部行
 `tracer smallpt` 会选择另一条同构实现：CPU 的 `radiance_classic_smallpt` 与 WGSL 的
 `radiance_classic`。不写该行或写 `tracer gpu` 时，仍走上面 §4 的
 SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经典语义的区别：
@@ -233,11 +233,47 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
 
 随机数顺序在 CPU 与 WGSL 之间仍逐项一致：两次抖动之后，`depth > 5` 先抽一次轮盘，
 DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分支，SPEC 不抽。
-`overlap` 的 64×48×4 spp CPU/GPU 对拍实测 relative L1 ≈ 5e-6、相关 1.000000；wada2 那种
+`overlap` 的 64×48×4 spp CPU/GPU 对拍实测 relative L1 ≈ 6.7e-5、相关 1.000000；wada2 那种
 全镜面万花筒对浮点舍入极敏感，统计对拍刻意选了稳定的 overlap（见 §7）。
 
 `.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
 （缺省 0.1），均可按任意顺序写在 `camera` 与 `size` 之间；不写这些行的文件语义完全不变。
+
+#### 4.5.1 对齐原版 double 的 float-float 求交
+
+原版 smallpt 的 `Sphere::intersect` 用 `double`，而 SmallptGPU 的 `SphereIntersect` 用
+`float`。extraScenes 里有半径 1e4~1e5 的巨大球：`b*b - op.dot(op) + rad*rad` 三个约 1e10
+的数相减后只剩 1e5 量级，f32 的 24 位尾数会丢掉大量有效位。实测 sky 1024×768×1024 spp：
+朴素 f32 相当于 C++ 改用 float + 同一算法，地面系统性少蓝约 4/255（平均 RGB
+`[102.33,87.32,107.52]` 对 double 基准 `[101.83,88.09,111.52]`）；只要把 `intersect` 改回
+double 就完全消失。
+
+因此 `tracer smallpt` 专用一条高精度求交：CPU 的 `Df`（float-float，约 48 位尾数）与
+`intersect_sphere_precise` / `intersect_scene_precise`，WGSL 有逐句对应的 `Df`、
+`intersect_sphere_precise` / `intersect_scene_precise`。用 TwoSum 保存和误差、用
+`mul_add` / `fma` 保存积误差，并刻意保持 (s, e) 的未规范化（lazy）表示。**WGSL 的
+重结合许可**（规范允许实现重新结合浮点运算）会让 NVIDIA 驱动把 `a - (s - (s - a))`
+这种 TwoSum 补偿项代简成 0；所以 WGSL 的 `df_guard` 把中间值异或
+`globals._pad2`（主机永远写 0，但编译期不可知），阻止优化器化简。修复后 sky 与 double
+基准的均值差 ≤0.3/255，和重新编译的官方源码基准 `relative_l1 ≈ 1.1e-2`（64×48×4 spp
+的 `gpu_and_cpu_agree_for_classic_sky_with_huge_spheres`，相关 0.9993）。
+
+**只有经典 smallpt 语义用 float-float**：显式 SmallptGPU 模式（默认 6 个场景）仍是原版
+OpenCL 的 f32 语义，便于教学对照。`EPSILON = 0.01` 两种模式都没改（把 C++ double 版的
+eps 从 1e-4 改成 0.01 对 sky 的结果没有影响，已实测）。
+
+#### 4.5.2 官方 vista 图与 extraScenes.txt 声明互相矛盾
+
+[vista.png](http://www.kevinbeason.com/smallpt/vista.png) 是暮色粉天空、没有玻璃球和灌木；
+而 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt) 里的 vista 声明
+（蓝灰天空、含一颗半径 30 的透明球）渲染出来是另一个画面。逐项试算可复现官网图：
+太阳发光 ×2、天空发光 ×1/3、草地颜色 ×3，并去掉玻璃球与灌木（256 spp 下与官方图平均
+绝对误差约 1.9/255，只剩采样噪声；相同声明的 Rust 结果与独立 C++ double 基准一致）。
+这说明站点图来自更早的一版场景，两份官方材料本身有冲突。
+
+内置场景的处理：`scenes/vista.scn` 按站点参考图重建（22 球，暮色）；新增 15 号内置
+`scenes/vista_declaration.scn` 逐字保留 extraScenes.txt 的声明原版（24 球）。`overlap`
+继续按站点参考图用 `offset 0.1`（原版 main 的 140 会让画面出现大块黑色）。
 
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
@@ -514,9 +550,9 @@ egui 临时数据里）。
 
 ## 7. CPU 参考实现与对拍
 
-- `render::cpu` 暴露：`intersect_sphere` / `intersect_scene`（`Hit { t, index }`）/
-  `is_occluded` / `sample_lights` / `radiance` / `sample_pixel_radiance` / `render_reference` /
-  `render_reference_parallel`。
+- `render::cpu` 暴露：`intersect_sphere` / `intersect_scene` / `intersect_sphere_precise` /
+  `intersect_scene_precise`（`Hit { t, index }`）/ `is_occluded` / `sample_lights` /
+  `radiance` / `sample_pixel_radiance` / `render_reference` / `render_reference_parallel`。
 - 界面用它做**画面拾取**：把点击位置换成像素中心射线，调用 `intersect_scene` 找最近球。
   这是选中球体的唯一依据，与 GPU 渲染解耦。
 - `render_reference(scene, w, h, samples, seed)` 返回逐像素**平均线性辐射亮度**；
@@ -530,9 +566,11 @@ egui 临时数据里）。
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
-  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十四个内置场景逐个冒烟渲染、overlap 的经典语义
-  CPU/GPU 对拍（relative L1 ≈ 5e-6、相关 1.000000）；三盏灯之间夹着不发光球的多光源
-  对拍（relative L1 ≈ 9e-5、相关 0.999999），专门钉住 `light_indices` 的顺序。
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十五个内置场景逐个冒烟渲染、overlap 的经典语义
+  CPU/GPU 对拍（relative L1 ≈ 6.7e-5、相关 1.000000）、sky 的巨型球经典模式对拍
+  （64×48×4 spp，relative L1 ≈ 1.1e-2、相关 0.9993，同时验证 WGSL 的 `Df` 与
+  `df_guard`）；三盏灯之间夹着不发光球的多光源对拍（relative L1 ≈ 9e-5、相关 0.999999），
+  专门钉住 `light_indices` 的顺序。
 
 ## 8. 与 C++ 原版的对应表
 
@@ -576,7 +614,7 @@ egui 临时数据里）。
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
 | 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
-| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、14 个内置场景的球数/灯数/fov/追踪语义、旧文件默认值 |
+| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、15 个内置场景的球数/灯数/fov/追踪语义、旧文件默认值 |
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
@@ -593,7 +631,7 @@ egui 临时数据里）。
 3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
    可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
    `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
-4. 界面场景网格按 2 列布局自动排列（当前 14 个刚好 7 行；场景页有滚动区）；
+4. 界面场景网格按 2 列布局自动排列（当前 15 个占 8 行，末行单卡；场景页有滚动区）；
 
 ### 9.2 添加一种材质 / 改算法
 

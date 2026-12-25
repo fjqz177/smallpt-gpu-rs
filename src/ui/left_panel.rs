@@ -53,7 +53,7 @@ fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
 // ============================================================================
 
 fn scene_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    // 场景从 6 个扩到 14 个（含 8 个 extraScenes）后，卡片列表变长；用滚动区保证
+    // 场景从 6 个扩到 15 个（含 8 个 extraScenes 与 vista 声明对照）后，卡片列表变长；用滚动区保证
     // 小窗口里也能看到底部说明。和 objects_tab 一样，外层滚动包住整页内容。
     egui::ScrollArea::vertical()
         .id_salt("scene_tab_scroll")

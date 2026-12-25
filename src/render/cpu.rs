@@ -109,6 +109,118 @@ pub fn intersect_sphere(sphere: &Sphere, ray: &Ray) -> Option<f32> {
     if t_far > EPSILON { Some(t_far) } else { None }
 }
 
+/// 用两个 `f32` 表示一个更宽尾数的小数（float-float / double-float）。
+///
+/// 原版 smallpt 的球体求交用 `double`（约 53 位尾数），而 SmallptGPU 的
+/// `SphereIntersect` 用 `float`。`tracer smallpt` 的 extraScenes 里全是半径
+/// 一万到十万的巨型球——`b*b - op.dot(op) + rad*rad` 里三个约 1e10 的数相减，
+/// f32 只有 24 位尾数，抵消误差会达到数百，足够让掠射光线的交点距离偏掉
+/// 千分之几。实测这会让 sky 的地面系统性少蓝约 4/255，金属球也会偏色。
+///
+/// 这里把和/积的舍入误差留在 `lo` 里（TwoSum / TwoProduct），等价于把关键
+/// 表达式以约 48 位尾数求值。WGSL 没有 f64，`shader.wgsl` 里有一份逐句对应的
+/// `Df` 实现；**只给 `tracer smallpt` 用**，显式光采样模式仍保留原版
+/// SmallptGPU 的 f32 语义。
+#[derive(Clone, Copy, Debug)]
+struct Df {
+    hi: f32,
+    lo: f32,
+}
+
+impl Df {
+    #[inline]
+    fn from_f32(value: f32) -> Self {
+        Self { hi: value, lo: 0.0 }
+    }
+
+    /// Knuth 的 TwoSum：`hi + lo` 在数学上恰等于 `self + other`。
+    ///
+    /// 这里刻意**不做**常见 double-float 库的「重新归一化」步骤（`hi = s + e;
+    /// lo = e - (hi - s)`）；保持 (s, e) 这种未规范化（lazy）的表示，后续的
+    /// df_add / df_mul 仍然按同一套公式参与计算。仅靠 lazy 还不够：WGSL 允许
+    /// 实现重新结合浮点运算，`shader.wgsl` 的 `df_guard` 会把中间值异或一个
+    /// 编译期未知的 0（`globals._pad2`）来阻止补偿项被代数化简掉。
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        let s = self.hi + other.hi;
+        let bb = s - self.hi;
+        let e = (self.hi - (s - bb)) + (other.hi - bb) + self.lo + other.lo;
+        Self { hi: s, lo: e }
+    }
+
+    #[inline]
+    fn sub(self, other: Self) -> Self {
+        self.add(Self {
+            hi: -other.hi,
+            lo: -other.lo,
+        })
+    }
+
+    /// 带误差项的乘法：`mul_add(a, b, -p)` 给出 `a*b` 的精确舍入余项。
+    #[inline]
+    fn mul(self, other: Self) -> Self {
+        let p = self.hi * other.hi;
+        let e = self.hi.mul_add(other.hi, -p) + self.hi * other.lo + self.lo * other.hi;
+        Self { hi: p, lo: e }
+    }
+
+    #[inline]
+    fn sq(self) -> Self {
+        let p = self.hi * self.hi;
+        let e = self.hi.mul_add(self.hi, -p) + 2.0 * self.hi * self.lo + self.lo * self.lo;
+        Self { hi: p, lo: e }
+    }
+}
+
+/// 与 [`intersect_sphere`] 相同的几何，但判别式用 float-float 计算。
+///
+/// 这是经典 smallpt 语义专用：原版用 double，我们补回巨型球体上损失的精度。
+#[inline]
+pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
+    let opx = Df::from_f32(sphere.center.x).sub(Df::from_f32(ray.origin.x));
+    let opy = Df::from_f32(sphere.center.y).sub(Df::from_f32(ray.origin.y));
+    let opz = Df::from_f32(sphere.center.z).sub(Df::from_f32(ray.origin.z));
+    let dx = Df::from_f32(ray.direction.x);
+    let dy = Df::from_f32(ray.direction.y);
+    let dz = Df::from_f32(ray.direction.z);
+
+    let b = opx.mul(dx).add(opy.mul(dy)).add(opz.mul(dz));
+    let op_sq = opx.sq().add(opy.sq()).add(opz.sq());
+    let radius = Df::from_f32(sphere.radius);
+    let discriminant = b.sq().sub(op_sq).add(radius.sq());
+    let discriminant = discriminant.hi + discriminant.lo;
+    if discriminant < 0.0 {
+        return None;
+    }
+
+    let root = discriminant.sqrt();
+    let b = b.hi + b.lo;
+    let t_near = b - root;
+    if t_near > EPSILON {
+        return Some(t_near);
+    }
+    let t_far = b + root;
+    if t_far > EPSILON { Some(t_far) } else { None }
+}
+
+/// [`intersect_scene`] 的经典 smallpt 版本：遍历顺序与 tie-break 相同，
+/// 只把每颗球的求交换成 [`intersect_sphere_precise`]。
+pub fn intersect_scene_precise(scene: &Scene, ray: &Ray) -> Option<Hit> {
+    let mut best_t = 1.0e20_f32;
+    let mut best_index = None;
+
+    for (index, sphere) in scene.spheres.iter().enumerate().rev() {
+        if let Some(t) = intersect_sphere_precise(sphere, ray)
+            && t < best_t
+        {
+            best_t = t;
+            best_index = Some(index);
+        }
+    }
+
+    best_index.map(|index| Hit { t: best_t, index })
+}
+
 /// 在场景所有球体中找最近的命中。
 ///
 /// 按原版习惯**从后往前**遍历，只有严格更近（`t < best_t`）才替换；
@@ -362,7 +474,7 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
     let mut depth: u32 = 0;
 
     loop {
-        let Some(hit) = intersect_scene(scene, &ray) else {
+        let Some(hit) = intersect_scene_precise(scene, &ray) else {
             return total;
         };
         let object = &scene.spheres[hit.index];
@@ -638,6 +750,86 @@ mod tests {
         assert_eq!(intersect_scene(&scene, &ray).unwrap().index, 1);
     }
 
+    /// 独立的 f64 参考：用与 [`intersect_sphere`] 相同的几何约定求最近正根。
+    fn intersect_in_f64(sphere: &Sphere, ray: &Ray) -> f64 {
+        let (ox, oy, oz) = (
+            f64::from(sphere.center.x) - f64::from(ray.origin.x),
+            f64::from(sphere.center.y) - f64::from(ray.origin.y),
+            f64::from(sphere.center.z) - f64::from(ray.origin.z),
+        );
+        let (dx, dy, dz) = (
+            f64::from(ray.direction.x),
+            f64::from(ray.direction.y),
+            f64::from(ray.direction.z),
+        );
+        let b = ox * dx + oy * dy + oz * dz;
+        let radius = f64::from(sphere.radius);
+        let discriminant = b * b - (ox * ox + oy * oy + oz * oz) + radius * radius;
+        assert!(discriminant >= 0.0);
+        let root = discriminant.sqrt();
+        let near = b - root;
+        if near > f64::from(EPSILON) {
+            near
+        } else {
+            let far = b + root;
+            assert!(far > f64::from(EPSILON));
+            far
+        }
+    }
+
+    #[test]
+    fn precise_classic_intersection_repairs_huge_sphere_cancellation() {
+        // sky 的 grnd 是半径 100000 的巨型球。这条像素 (80,366) 的中心射线在
+        // 地平线附近掠过它：朴素 f32 判别式三个 ~1e10 的项相减后只剩 8.9e4，
+        // 交点距离从 2810.51 偏成 2813.34（约 0.1%）。float-float 结果应回到 f64。
+        let scene = crate::scene::library::find_builtin("sky")
+            .expect("sky 应存在")
+            .load();
+        let basis = scene.camera.basis(1024, 768);
+        let ray = basis.ray(80, 366, 0.0, 0.0);
+        let ground = &scene.spheres[3];
+        assert_eq!(ground.radius, 100_000.0);
+
+        let expected = intersect_in_f64(ground, &ray);
+        let naive = f64::from(intersect_sphere(ground, &ray).unwrap());
+        let precise = f64::from(intersect_sphere_precise(ground, &ray).unwrap());
+        eprintln!("[precision] f64={expected:.4}, f32={naive:.4}, Df={precise:.4}");
+
+        assert!(
+            (naive - expected).abs() / expected > 5.0e-4,
+            "这个回归样本必须确实让朴素 f32 求交出现可观误差，否则测试失去意义"
+        );
+        assert!(
+            (precise - expected).abs() / expected < 2.0e-6,
+            "float-float 求交应贴近 f64 参考值：期望 {expected}，实际 {precise}"
+        );
+        assert_eq!(
+            intersect_scene_precise(&scene, &ray).unwrap().index,
+            intersect_scene(&scene, &ray).unwrap().index,
+            "精度修复不能改变最近命中球的选择"
+        );
+    }
+
+    #[test]
+    fn double_float_add_and_mul_keep_the_rounding_error() {
+        // 1 + 2^-24 在 f32 里会被舍回 1；Df 必须把 2^-24 留在 lo（或等价可恢复）。
+        let one = Df::from_f32(1.0);
+        let tiny = Df::from_f32(2.0_f32.powi(-24));
+        let sum = one.add(tiny);
+        assert_eq!(sum.hi, 1.0);
+        assert_eq!(sum.lo, 2.0_f32.powi(-24));
+
+        // (1 + 2^-12)^2 的 f32 结果丢掉 2^-23 量级；Df 的 hi+lo 应回到精确值。
+        let value = 1.0_f32 + 2.0_f32.powi(-12);
+        let squared = Df::from_f32(value).sq();
+        let expected = f64::from(value) * f64::from(value);
+        let actual = f64::from(squared.hi) + f64::from(squared.lo);
+        assert!(
+            (actual - expected).abs() < 1.0e-14,
+            "Df 平方不精确: {actual} vs {expected}"
+        );
+    }
+
     #[test]
     fn occlusion_respects_the_max_distance() {
         let scene = Scene::new(
@@ -846,7 +1038,15 @@ mod tests {
     #[test]
     fn classic_smallpt_extra_scenes_render_finite_values() {
         for id in [
-            "sky", "nightsky", "island", "vista", "overlap", "wada", "wada2", "forest",
+            "sky",
+            "nightsky",
+            "island",
+            "vista",
+            "overlap",
+            "wada",
+            "wada2",
+            "forest",
+            "vista_declaration",
         ] {
             let scene = crate::scene::library::find_builtin(id).unwrap().load();
             assert_eq!(

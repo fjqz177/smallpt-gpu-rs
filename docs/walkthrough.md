@@ -157,7 +157,7 @@ cargo test                           # 每一步都应通过（数字见每节�
 - 默认场景 = `cornell`。
 
 **先读**：`parser.rs` 的 `parse_scene`（每一步错误怎么附行号）→ `library.rs` 的 `BUILTIN_SCENES` →
-测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 14 个场景）。
+测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 15 个场景）。
 
 **可以停下来想想**
 
@@ -496,6 +496,14 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 > 经典模式里把 `obj.e` 无条件加进去，为什么在显式模式里会重复计算光照？
 
 **验收**：113 个测试通过（+1 ignored）；14 个内置场景全部冒烟渲染；场景页改为 2 列网格并加滚动区。
+
+> **后续补记（2026-12-26）**：对照作者站点参考图与 extraScenes.txt 后做了两处保真修复。
+> ① `tracer smallpt` 的求交改用 float-float（`Df` / `intersect_sphere_precise`），
+> 并在 WGSL 用 `df_guard`（异或恒 0 的 `globals._pad2`）阻止驱动重结合掉 TwoSum 补偿——
+> 修复 sky 在巨型球上的 f32 抵消色偏；② 查明站点 `vista.png` 与 extraScenes.txt 的 vista
+> 声明矛盾（站点图来自太阳 ×2、天空发光 ×1/3、草地 ×3、无玻璃球与灌木的较早版本），
+> 内置 `vista` 按站点图重建（22 球），新增 15 号内置 `vista_declaration` 保留声明原版（24 球）。
+> 细节见 architecture §4.5.1、§4.5.2。
 
 ---
 

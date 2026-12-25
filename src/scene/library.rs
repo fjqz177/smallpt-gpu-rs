@@ -1,5 +1,5 @@
-//! 内置场景库：把原版 SmallptGPU 的 6 个 `.scn` 场景与 Kevin Beason 的 8 个
-//! `extraScenes` 场景一起编进程序。
+//! 内置场景库：把原版 SmallptGPU 的 6 个 `.scn` 场景与 Kevin Beason 的 9 个
+//! extraScenes 场景（8 个原声明 + 1 个按站点参考图重建的 vista 对照）一起编进程序。
 //!
 //! 用 `include_str!` 嵌入的好处是：无论从哪个目录双击启动程序，内置场景都找得到，
 //! 不会出现原版那种「必须先 `cd` 到 scenes 目录」的问题。
@@ -20,7 +20,8 @@ pub struct BuiltinScene {
     /// 一句话介绍，帮助学习者挑选场景。
     pub blurb: &'static str,
     /// 编进二进制的 `.scn` 文本。前六个与 SmallptGPU 的 `.scn` 逐字节相同；
-    /// 后八个是把 Kevin Beason `extraScenes.txt` 的 C++ 表达式求值后写成的 `.scn`。
+    /// 后九个来自 Kevin Beason 的 extraScenes：8 个把 `extraScenes.txt` 的 C++ 表达式
+    /// 求值后写成；vista 按作者站点参考图重建，`vista_declaration` 则保留声明原版。
     pub source: &'static str,
 }
 
@@ -32,10 +33,11 @@ impl BuiltinScene {
     }
 }
 
-/// 14 个内置场景。顺序即界面列表顺序：前六个来自原版 SmallptGPU，后八个来自
-/// Kevin Beason 的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)。
+/// 15 个内置场景。顺序即界面列表顺序：前六个来自原版 SmallptGPU；接着八个来自
+/// Kevin Beason 的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)
+/// （其中 vista 按站点参考图重建），最后是声明原版的 vista 对照。
 /// 第一个仍是默认的康奈尔盒。
-pub const BUILTIN_SCENES: [BuiltinScene; 14] = [
+pub const BUILTIN_SCENES: [BuiltinScene; 15] = [
     BuiltinScene {
         id: "cornell",
         title: "康奈尔盒",
@@ -101,9 +103,9 @@ pub const BUILTIN_SCENES: [BuiltinScene; 14] = [
     },
     BuiltinScene {
         id: "vista",
-        title: "远景 · 山湖云",
+        title: "远景 · 山湖云（站点参考图）",
         short_title: "山湖远景",
-        blurb: "作者 extraScenes 的 vista：雪山、云朵、湖面、草地与一颗透明球，共 24 个球体。",
+        blurb: "作者站点 vista.png 的暮色山湖：雪山、云朵、水面与草地；按官方参考图重建的 22 球版本（无玻璃球）。",
         source: include_str!("../../scenes/vista.scn"),
     },
     BuiltinScene {
@@ -134,6 +136,13 @@ pub const BUILTIN_SCENES: [BuiltinScene; 14] = [
         blurb: "作者 extraScenes 的 forest：白昼、镜面围墙与三层树冠的森林。",
         source: include_str!("../../scenes/forest.scn"),
     },
+    BuiltinScene {
+        id: "vista_declaration",
+        title: "远景 · 山湖云（extraScenes 声明原版）",
+        short_title: "山湖声明",
+        blurb: "extraScenes.txt 里 vista 的声明原版（24 球，蓝灰天空与透明球）。它与作者站点 vista.png 不一致，保留作对照。",
+        source: include_str!("../../scenes/vista_declaration.scn"),
+    },
 ];
 
 /// 默认打开的场景（列表里的第一个：康奈尔盒）。
@@ -151,9 +160,10 @@ mod tests {
     use super::*;
 
     /// (id, 球数, 光源数, 标称 fov 度数, 射线起点前移距离)。前 6 个是原版 SmallptGPU 场景；
-    /// 后 8 个来自作者 extraScenes.txt，fov 29.421383° 对应 smallpt 原版的 0.5135 rad。
-    /// 除 overlap 用默认 0.1 以复现作者参考图外，其余 extraScenes 用原版的 140。
-    const EXPECTED: [(&str, usize, usize, f32, f32); 14] = [
+    /// 后 9 个来自作者 extraScenes（vista 按站点图重建，vista_declaration 保留声明原版），
+    /// fov 29.421383° 对应 smallpt 原版的 0.5135 rad。除 overlap 用默认 0.1 以复现作者
+    /// 参考图外，其余 extraScenes 用原版的 140。
+    const EXPECTED: [(&str, usize, usize, f32, f32); 15] = [
         ("cornell", 9, 1, 45.0, 0.1),
         ("simple", 5, 1, 45.0, 0.1),
         ("caustic", 3, 1, 45.0, 0.1),
@@ -163,11 +173,12 @@ mod tests {
         ("sky", 9, 4, 29.421383, 140.0),
         ("nightsky", 12, 5, 29.421383, 140.0),
         ("island", 7, 3, 29.421383, 140.0),
-        ("vista", 24, 2, 29.421383, 140.0),
+        ("vista", 22, 2, 29.421383, 140.0),
         ("overlap", 3, 1, 29.421383, 0.1),
         ("wada", 7, 1, 29.421383, 140.0),
         ("wada2", 5, 3, 29.421383, 140.0),
         ("forest", 13, 1, 29.421383, 140.0),
+        ("vista_declaration", 24, 2, 29.421383, 140.0),
     ];
 
     #[test]

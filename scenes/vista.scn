@@ -1,15 +1,23 @@
-# 作者额外场景 · vista（Kevin Beason · smallpt extraScenes.txt · 2008-12-04）
-# 来源：http://www.kevinbeason.com/smallpt/extraScenes.txt
-# 原 C++ 表达式已按 double 求值后写入 f32。fov 与 tracer 是本项目的可选扩展：
-#   fov 29.421383 还原 smallpt 原版 0.5135 rad 视口缩放；tracer smallpt 选用 Kevin Beason 原版 smallpt 的路径追踪语义。
+# 作者额外场景 · vista（按作者站点 vista.png 重建 · Kevin Beason · smallpt）
+# 参考图：http://www.kevinbeason.com/smallpt/vista.png
+#
+# extraScenes.txt（2008-12-04）里当前的 vista 声明渲染出来是「蓝灰色天空 + 中央透明球」，
+# 与站点上的 vista.png（暮色粉天空、没有玻璃球/灌木、草地更亮）明显不同；两份官方材料
+# 互相矛盾。逐项试算表明站点图来自更早的一版场景：太阳发光 ×2、天空发光 ×1/3、草地
+# 颜色 ×3，并且还没有加入半径 30 的玻璃球（50,3,-35）与半径 8 的灌木（-25,-25,-10）。
+# 本文件按站点参考图重建（256 spp 下与 vista.png 平均绝对误差约 1.9/255，只剩采样噪声）；
+# extraScenes.txt 的声明原版完整保留在 scenes/vista_declaration.scn。
+#
+# fov 与 tracer 是本项目的可选扩展：fov 29.421383 还原 smallpt 原版 0.5135 rad 视口缩放；
+# tracer smallpt 选用 Kevin Beason 原版 smallpt 的路径追踪语义；offset 140 对应 cam.o+d*140。
 # 山脉、雪顶、云、水面与草地。原版 smallpt 相机 (50, 52, 295.6) 与 0.5135 rad 视口缩放。
 camera 50 52 295.6  50 51.957388 294.6
 fov 29.421383
 tracer smallpt
 offset 140
-size 24
-sphere 8000 50 -8020 -1760 0.5 0.2 0.05 0 0 0 0
-sphere 10000 50 -20 -860 0.1893 0.2259 0.3 0.5 0.5 0.5 0
+size 22
+sphere 8000 50 -8020 -1760 1 0.4 0.1 0 0 0 0
+sphere 10000 50 -20 -860 0.0631 0.0753 0.1 0.5 0.5 0.5 0
 sphere 150 -300 -20 -960 0 0 0 0.3 0.3 0.3 0
 sphere 200 -160 -20 -960 0 0 0 0.3 0.3 0.3 0
 sphere 145 -160 65 -960 0 0 0 0.8 0.8 0.8 0
@@ -19,9 +27,7 @@ sphere 125 300 -20 -960 0 0 0 0.3 0.3 0.3 0
 sphere 150 425 -20 -960 0 0 0 0.3 0.3 0.3 0
 sphere 2500 50 -2420 -1360 0 0 0 0.1 0.1 0.1 0
 sphere 8000 50 -8020 -660 0 0 0 0.2 0.2 1 2
-sphere 8000 50 -8020 240 0 0 0 0 0.3 0 0
-sphere 8 -25 -25 -10 0 0 0 0 0.3 0 0
-sphere 30 50 3 -35 0 0 0 0.996 0.996 0.996 2
+sphere 8000 50 -8020 240 0 0 0 0 0.9 0 0
 sphere 30 250 260 -1260 0 0 0 0.8 0.8 0.8 0
 sphere 37 287 260 -1260 0 0 0 0.8 0.8 0.8 0
 sphere 28 317 260 -1260 0 0 0 0.8 0.8 0.8 0

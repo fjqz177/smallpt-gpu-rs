@@ -146,7 +146,8 @@ pub struct GpuGlobals {
     pub tracing_mode: u32,
     /// `light_indices` 缓冲里的条目数（发光球个数）。
     pub light_count: u32,
-    /// 留白到 48 字节；WGSL 里同名字段也是占位用。
+    /// 留白到 48 字节，**必须始终写 0**：WGSL 的 `df_guard` 把它当作
+    /// 「编译期未知的 0」异或到 float-float 中间值上，阻止驱动把补偿项代数化简掉。
     pub _pad: u32,
 }
 
@@ -999,6 +1000,40 @@ mod tests {
         let gpu = renderer.read_accumulation();
         let cpu = render_reference(&scene, width, height, samples, seed);
         assert_parity("gpu classic parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_classic_sky_with_huge_spheres() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        // sky 有半径 1e4~1e5 的巨型球，是 float-float 求交最敏感的 extraScenes 场景。
+        // 如果 WGSL 的 Df 与 CPU 版顺序不一致（或忘了走 intersect_scene_precise），
+        // 这里就会像修复前那样出现明显的蓝通道偏差。
+        let scene = crate::scene::library::find_builtin("sky")
+            .expect("extraScenes 的 sky 应存在")
+            .load();
+        assert_eq!(
+            scene.tracing_mode,
+            crate::scene::TracingMode::ClassicSmallpt
+        );
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        assert_parity("gpu classic sky parity", &gpu, &cpu, samples);
     }
 
     #[test]

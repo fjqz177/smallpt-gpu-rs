@@ -54,7 +54,7 @@ struct Globals {
     gamma: f32,            // offset 32：伽马值
     tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义
     light_count: u32,      // offset 40：light_indices 里的条目数（发光球个数）
-    _pad2: u32,            // offset 44：留白到 48 字节
+    _pad2: u32,            // offset 44：必须为 0；df_guard 把它当作编译期未知的零来阻止浮点重结合
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -164,6 +164,100 @@ fn intersect_sphere(center: vec3<f32>, radius: f32, origin: vec3<f32>, direction
     return 0.0;
 }
 
+// ----------------------------------------------------------------------------
+// 经典 smallpt 的高精度求交：float-float（double-float）算术
+//
+// 原版 smallpt 的求交用 double；WGSL 只有 f32。对 extraScenes 里半径 1e4~1e5
+// 的巨型球，f32 的 b*b - dot(op,op) + r*r 三个 ~1e10 的数相减会丢掉大量有效位，
+// 让掠射光线的根偏掉千分之几（sky 的地面会系统性少蓝约 4/255）。
+// 这里的 Df 用 hi+lo 两个 f32 保存约 48 位尾数，与 src/render/cpu.rs 的 Df
+// 逐句对应；只给 tracer smallpt 的 intersect_scene_precise 使用，显式光采样
+// 模式仍是原版 SmallptGPU 的 f32 语义。
+// ----------------------------------------------------------------------------
+
+struct Df {
+    hi: f32,
+    lo: f32,
+}
+
+// WGSL 规范允许实现对浮点运算重新结合，NVIDIA 驱动会把 TwoSum 的
+// `a - (s - (s - a))` 这类式子用实数代数代简成 0，使 lo 恒为 0。
+// 这里把中间结果与 `globals._pad2`（主机永远写 0，但编译期不可知）异或，
+// 给优化器一个「值未知」的屏障；运行时它等价于原值。实测（见 gpu.rs 的
+// gpu_and_cpu_agree_for_classic_sky_with_huge_spheres）不加屏障时天空的 Df
+// 退化成普通 f32，加了之后 CPU 的 Df 中间值与 GPU 一致到 1 ulp。
+fn df_guard(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ globals._pad2);
+}
+
+// Knuth 的 TwoSum：hi + lo 在数学上恰等于 a + b。
+// 刻意不重新归一化（不写 `hi = s + e; lo = e - (hi - s)`）：保持 (s, e) 的 lazy
+// 表示，后续 df_add / df_mul 照常把它当作 hi + lo 使用（与 cpu.rs 的 Df 一致）。
+fn df_add(a: Df, b: Df) -> Df {
+    let s = df_guard(a.hi + b.hi);
+    let bb = df_guard(s - df_guard(a.hi));
+    let t1 = df_guard(df_guard(a.hi) - df_guard(s - bb));
+    let t2 = df_guard(df_guard(b.hi) - bb);
+    let e = df_guard(df_guard(t1 + t2) + df_guard(a.lo + b.lo));
+    return Df(s, e);
+}
+
+fn df_sub(a: Df, b: Df) -> Df {
+    return df_add(a, Df(-b.hi, -b.lo));
+}
+
+// FMA 给出 hi*hi 的精确舍入余项（TwoProduct）。
+fn df_mul(a: Df, b: Df) -> Df {
+    let p = df_guard(a.hi * b.hi);
+    let e = df_guard(
+        df_guard(fma(a.hi, b.hi, -p)) + df_guard(a.hi * b.lo) + df_guard(a.lo * b.hi)
+    );
+    return Df(p, e);
+}
+
+fn df_sq(a: Df) -> Df {
+    let p = df_guard(a.hi * a.hi);
+    let e = df_guard(
+        df_guard(fma(a.hi, a.hi, -p)) + df_guard(2.0 * a.hi * a.lo) + df_guard(a.lo * a.lo)
+    );
+    return Df(p, e);
+}
+
+// 与 intersect_sphere 同样的几何与 EPSILON 约定，只把判别式换成 float-float。
+fn intersect_sphere_precise(
+    center: vec3<f32>,
+    radius: f32,
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+) -> f32 {
+    let opx = df_sub(Df(center.x, 0.0), Df(origin.x, 0.0));
+    let opy = df_sub(Df(center.y, 0.0), Df(origin.y, 0.0));
+    let opz = df_sub(Df(center.z, 0.0), Df(origin.z, 0.0));
+    let dx = Df(direction.x, 0.0);
+    let dy = Df(direction.y, 0.0);
+    let dz = Df(direction.z, 0.0);
+
+    let b = df_add(df_add(df_mul(opx, dx), df_mul(opy, dy)), df_mul(opz, dz));
+    let op_sq = df_add(df_add(df_sq(opx), df_sq(opy)), df_sq(opz));
+    let disc_pair = df_add(df_sub(df_sq(b), op_sq), df_sq(Df(radius, 0.0)));
+    let discriminant = disc_pair.hi + disc_pair.lo;
+    if (discriminant < 0.0) {
+        return 0.0;
+    }
+
+    let root = sqrt(discriminant);
+    let b_value = b.hi + b.lo;
+    let t_near = b_value - root;
+    if (t_near > EPSILON) {
+        return t_near;
+    }
+    let t_far = b_value + root;
+    if (t_far > EPSILON) {
+        return t_far;
+    }
+    return 0.0;
+}
+
 // 从后往前遍历（原版习惯），用严格小于决定更近的球。返回命中下标，-1 表示没打中。
 fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function, f32>) -> i32 {
     var best = 1.0e20;
@@ -175,6 +269,32 @@ fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function
         }
         i = i - 1u;
         let t = intersect_sphere(spheres[i].center, spheres[i].radius, origin, direction);
+        if (t != 0.0 && t < best) {
+            best = t;
+            id = i32(i);
+        }
+    }
+    *best_t = best;
+    return id;
+}
+
+// 经典 smallpt 专用的 intersect_scene：遍历、tie-break 都不变，只换求交函数。
+fn intersect_scene_precise(
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    best_t: ptr<function, f32>,
+) -> i32 {
+    var best = 1.0e20;
+    var id: i32 = -1;
+    var i: u32 = globals.sphere_count;
+    loop {
+        if (i == 0u) {
+            break;
+        }
+        i = i - 1u;
+        let t = intersect_sphere_precise(
+            spheres[i].center, spheres[i].radius, origin, direction
+        );
         if (t != 0.0 && t < best) {
             best = t;
             id = i32(i);
@@ -366,7 +486,7 @@ fn radiance_classic(
 
     loop {
         var t = 0.0;
-        let id = intersect_scene(ray_origin, ray_direction, &t);
+        let id = intersect_scene_precise(ray_origin, ray_direction, &t);
         if (id < 0) {
             return total;
         }
