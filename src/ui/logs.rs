@@ -2,6 +2,12 @@
 //!
 //! 这是普通工具窗口（可移动、可缩放），不阻塞渲染；打开时 [Esc] 或 [F12] 关闭。
 //! 支持级别筛选、关键字搜索、自动跟随最新一条、复制当前显示项与清空。
+//!
+//! # 每帧开销
+//!
+//! 窗口打开时每帧都要重画，所以这里刻意做三件事：用 [`logging::snapshot`] 复用未变化的
+//! 快照（否则 2000 条 × 3 个 String 每帧克隆一次）；搜索只对搜索词做一次 `to_lowercase`，
+//! 条目侧的小写文本在写入时就准备好了；列表用 `show_rows` 虚拟化，只排版可见的几十行。
 
 use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Layout, RichText, ScrollArea, TextEdit, Ui,
@@ -11,6 +17,13 @@ use super::theme::*;
 use super::widgets;
 use crate::app::{SmallptApp, ToastTone};
 use crate::logging::{self, LogEntry};
+
+/// 日志窗口的默认尺寸（逻辑点）。
+const DEFAULT_WINDOW_SIZE: egui::Vec2 = egui::vec2(940.0, 590.0);
+/// 列表里每一行的高度，含行间距；`show_rows` 需要行高固定。
+const LOG_ROW_HEIGHT: f32 = 19.0;
+/// 行与行之间的额外间距。
+const LOG_ROW_SPACING: f32 = 3.0;
 
 /// 画运行日志窗口（仅在 `app.log_open` 时存在）。
 pub fn show(app: &mut SmallptApp, ctx: &egui::Context) {
@@ -23,8 +36,8 @@ pub fn show(app: &mut SmallptApp, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([940.0, 590.0])
-        .default_pos(center - egui::vec2(470.0, 295.0))
+        .default_size(DEFAULT_WINDOW_SIZE)
+        .default_pos(center - DEFAULT_WINDOW_SIZE / 2.0)
         .show(ctx, |ui| contents(app, ui));
     if !open {
         app.log_open = false;
@@ -32,16 +45,11 @@ pub fn show(app: &mut SmallptApp, ctx: &egui::Context) {
 }
 
 fn contents(app: &mut SmallptApp, ui: &mut Ui) {
-    let entries = logging::entries();
+    let snapshot = logging::snapshot();
+    let entries = &snapshot.entries;
     let total = entries.len();
-    let warnings = entries
-        .iter()
-        .filter(|entry| entry.level == log::Level::Warn)
-        .count();
-    let errors = entries
-        .iter()
-        .filter(|entry| entry.level == log::Level::Error)
-        .count();
+    let warnings = snapshot.warning_count;
+    let errors = snapshot.error_count;
 
     // ---------- 概览 ----------
     ui.horizontal(|ui| {
@@ -84,16 +92,13 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
     });
     ui.add_space(2.0);
 
+    // 搜索词每帧只小写一次；条目侧的小写文本在 logging 写入时已经准备好。
     let query = app.log_search.trim().to_lowercase();
     let level_filter = app.log_level;
     let filtered: Vec<&LogEntry> = entries
         .iter()
         .filter(|entry| entry.level.to_level_filter() <= level_filter)
-        .filter(|entry| {
-            query.is_empty()
-                || entry.target.to_lowercase().contains(&query)
-                || entry.message.to_lowercase().contains(&query)
-        })
+        .filter(|entry| entry.matches(&query))
         .collect();
 
     let mut copy_requested = false;
@@ -148,47 +153,31 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
     // ---------- 日志列表 ----------
     let auto_scroll = app.log_auto_scroll;
     let list_height = (ui.available_height() - 26.0).max(160.0);
-    ScrollArea::vertical()
-        .id_salt("smallpt_log_scroll")
-        .max_height(list_height)
-        .auto_shrink([false, false])
-        .stick_to_bottom(auto_scroll)
-        .show(ui, |ui| {
-            if filtered.is_empty() {
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| {
-                    if entries.is_empty() {
-                        ui.label(
-                            RichText::new("本次运行还没有日志")
-                                .size(15.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "切换场景、保存 PNG、达到采样目标或发生错误时，这里都会留下记录。",
-                            )
-                            .size(12.0)
-                            .color(TEXT_DIM),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("没有符合筛选条件的日志")
-                                .size(14.0)
-                                .color(TEXT_MUTED),
-                        );
-                        if ui.button("重置筛选").clicked() {
-                            app.log_search.clear();
-                            app.log_level = log::LevelFilter::Info;
-                        }
+    if filtered.is_empty() {
+        ScrollArea::vertical()
+            .id_salt("smallpt_log_scroll")
+            .max_height(list_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| empty_state(app, ui, entries.is_empty()));
+    } else {
+        // 只排版可见的行：2000 条日志也只画几十行，滚动不再随条目数变卡。
+        ScrollArea::vertical()
+            .id_salt("smallpt_log_scroll")
+            .max_height(list_height)
+            .auto_shrink([false, false])
+            .stick_to_bottom(auto_scroll)
+            .show_rows(
+                ui,
+                LOG_ROW_HEIGHT - LOG_ROW_SPACING,
+                filtered.len(),
+                |ui, rows| {
+                    ui.spacing_mut().item_spacing.y = LOG_ROW_SPACING;
+                    for row in rows {
+                        log_row(ui, filtered[row]);
                     }
-                });
-            } else {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                for entry in &filtered {
-                    log_row(ui, entry);
-                }
-            }
-        });
+                },
+            );
+    }
 
     ui.add_space(2.0);
     ui.label(
@@ -198,6 +187,35 @@ fn contents(app: &mut SmallptApp, ui: &mut Ui) {
     );
 }
 
+fn empty_state(app: &mut SmallptApp, ui: &mut Ui, buffer_is_empty: bool) {
+    ui.add_space(30.0);
+    ui.vertical_centered(|ui| {
+        if buffer_is_empty {
+            ui.label(
+                RichText::new("本次运行还没有日志")
+                    .size(15.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.label(
+                RichText::new("切换场景、保存 PNG、达到采样目标或发生错误时，这里都会留下记录。")
+                    .size(12.0)
+                    .color(TEXT_DIM),
+            );
+        } else {
+            ui.label(
+                RichText::new("没有符合筛选条件的日志")
+                    .size(14.0)
+                    .color(TEXT_MUTED),
+            );
+            if ui.button("重置筛选").clicked() {
+                app.log_search.clear();
+                app.log_level = log::LevelFilter::Info;
+            }
+        }
+    });
+}
+
+/// 一行日志。为了配合 `show_rows` 的固定行高，消息单行截断，完整内容放在悬停提示里。
 fn log_row(ui: &mut Ui, entry: &LogEntry) {
     let mono = |text: &str, color: Color32| {
         RichText::new(text)
@@ -216,7 +234,7 @@ fn log_row(ui: &mut Ui, entry: &LogEntry) {
         log::Level::Warn => ACCENT_BRIGHT,
         _ => TEXT,
     };
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         ui.label(mono(&entry.time, TEXT_DIM));
         ui.label(mono(entry.level.as_str(), level_color));
@@ -227,9 +245,16 @@ fn log_row(ui: &mut Ui, entry: &LogEntry) {
                     .size(12.5)
                     .color(message_color),
             )
-            .wrap(),
-        );
+            .truncate(),
+        )
+        // 用 on_hover_ui 而不是 on_hover_text：后者每帧都会把 &String 克隆成 String。
+        .on_hover_ui(|ui| {
+            ui.set_max_width(560.0);
+            ui.label(entry.message.as_str());
+        });
     });
+    // 行内容只有一行文字高；撑到 show_rows 约定的行高，行距才均匀。
+    ui.set_min_height(LOG_ROW_HEIGHT - LOG_ROW_SPACING);
 }
 
 /// 复制到剪贴板 / 调试时使用的一行文本形式。

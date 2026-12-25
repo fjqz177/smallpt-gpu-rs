@@ -488,10 +488,13 @@ egui 临时数据里）。
 - **日志存储**：`logging::install()` 只装一次全局 logger，用 `env_filter` 解析 `RUST_LOG`
   （默认 `warn,smallpt_gpu_rs=info`，所以 wgpu 的启动细节只留 warning/error）。每条记录
   保存本地时间（jiff `HH:MM:SS.mmm`）、级别、去掉 crate 前缀的模块路径和消息；最多
-  `MAX_ENTRIES = 2000` 条，超限丢最旧。`entries()` 给界面快照，`revision()` 可做缓存键，
-  `clear()` 清空。`ui/logs.rs` 的普通 `egui::Window` 支持 4 档级别筛选、关键字搜索
-  （消息/模块）、自动滚动（`ScrollArea::stick_to_bottom`）、复制显示项、清空；`F12`
-  或「帮助 → 运行日志…」开关，Esc 关闭。日志不落盘、不向 stdout/stderr 输出。
+  `MAX_ENTRIES = 2000` 条，超限丢最旧。界面每帧调用 `snapshot()` 取快照：缓冲自上次
+  没有变化时返回的是同一份 `Arc`（不再逐帧克隆 2000 条），条目在写入时就把「模块 + 消息」
+  折叠成小写搜索文本，`clear()` 清空并作废快照。`ui/logs.rs` 的普通 `egui::Window` 支持 4 档级别筛选、关键字搜索
+  （消息/模块）、自动滚动（`ScrollArea::stick_to_bottom`）、复制显示项、清空；列表用
+  `show_rows` 虚拟化，只排版可见的几十行（消息单行截断，悬停看全文）；`F12`
+  或「帮助 → 运行日志…」开关，Esc 关闭。日志不落盘、不向 stdout/stderr 输出
+  （启动失败与 panic 是例外，见 `append_fatal_log`）。
 - **窗口默认几何**：`windowing::initial_inner_size(monitor_w, monitor_h)` 是纯函数，
   客户区宽高都取显示器的 85%，并用 `MIN_WINDOW_WIDTH/HEIGHT = 1024×640` 托底；
   `centered_outer_position()` 按**外框**尺寸居中（标题栏不会把视觉中心带偏）。

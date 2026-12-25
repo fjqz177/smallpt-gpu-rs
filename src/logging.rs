@@ -2,7 +2,8 @@
 //!
 //! 设计很克制：
 //! - 一个全局 [`Log`] 实现把记录写入最多 [`MAX_ENTRIES`] 条的环形缓冲，
-//!   「帮助 → 运行日志…」窗口直接读取这份快照；
+//!   「帮助 → 运行日志…」窗口每帧取 [`snapshot`]：缓冲没变时拿到的是同一份 `Arc`，
+//!   不再逐帧克隆条目；
 //! - 仍可通过 `RUST_LOG` 过滤模块与级别（默认 `info`），旧的调试习惯不用改；
 //! - 不向 stdout / stderr 写任何东西，release 版因此可以以 Windows GUI 子系统
 //!   启动，不会附带一个控制台窗口。
@@ -16,7 +17,7 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::SystemTime;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -28,6 +29,9 @@ pub const MAX_ENTRIES: usize = 2000;
 const FATAL_LOG_FILE_NAME: &str = "smallpt-gpu-rs-error.log";
 
 /// 一条可在界面展示的日志。
+///
+/// `search_fold` 是写入时就把「模块 + 消息」折叠成小写的搜索文本：日志窗口有搜索词时
+/// 每帧都要过滤全部条目，不能每帧再对每条做两次 `to_lowercase()` 分配。
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     /// 本地时间（`HH:MM:SS.mmm`）。
@@ -36,12 +40,35 @@ pub struct LogEntry {
     /// 去掉 crate 前缀后的模块路径，例如 `app`、`ui::logs`。
     pub target: String,
     pub message: String,
+    search_fold: String,
+}
+
+impl LogEntry {
+    /// 是否匹配已经小写化的搜索词（空串匹配一切）。只查模块与消息，不看时间与级别。
+    pub fn matches(&self, query_lower: &str) -> bool {
+        query_lower.is_empty() || self.search_fold.contains(query_lower)
+    }
+}
+
+/// 一份不可变的日志快照，外加界面每帧都要显示的计数。
+#[derive(Debug)]
+pub struct LogSnapshot {
+    /// 这份快照对应的缓冲修改计数；与下一次 [`snapshot`] 返回值相同即表示没有新日志。
+    pub revision: u64,
+    /// 从旧到新的全部条目。
+    pub entries: Vec<LogEntry>,
+    /// 级别为 `Warn` 的条目数。
+    pub warning_count: usize,
+    /// 级别为 `Error` 的条目数。
+    pub error_count: usize,
 }
 
 #[derive(Default)]
 struct Store {
     entries: VecDeque<LogEntry>,
     revision: u64,
+    /// 上一次交给界面的快照；`revision` 仍相等时可以直接复用，不必再克隆条目。
+    cached_snapshot: Option<Arc<LogSnapshot>>,
 }
 
 impl Store {
@@ -53,13 +80,10 @@ impl Store {
             time,
             level,
             target: short_target(target),
+            search_fold: format!("{target} {message}").to_lowercase(),
             message,
         });
         self.revision = self.revision.wrapping_add(1);
-    }
-
-    fn push(&mut self, level: Level, target: &str, message: String) {
-        self.push_stamped(level, target, message, local_time());
     }
 }
 
@@ -130,22 +154,44 @@ fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     f(&mut guard)
 }
 
-/// 取当前日志快照（从旧到新）。界面绘制日志窗口时调用。
-pub fn entries() -> Vec<LogEntry> {
-    with_store(|store| store.entries.iter().cloned().collect())
-}
-
-/// 日志缓冲的修改计数；界面可据此缓存快照。
-pub fn revision() -> u64 {
-    with_store(|store| store.revision)
-}
-
 /// 清空内存中的日志。等同于「清空」按钮，不卸载全局日志器。
 pub fn clear() {
     with_store(|store| {
         store.entries.clear();
         store.revision = store.revision.wrapping_add(1);
+        store.cached_snapshot = None;
     });
+}
+
+/// 取当前日志快照（从旧到新）。界面每帧绘制日志窗口时调用。
+///
+/// 缓冲自上次调用后没有变化时返回的是**同一份** `Arc`，只是引用计数加一；
+/// 有了新日志才重新收集条目。快照与缓冲在同一把锁后面比较 `revision`，
+/// 所以不会出现「计数是新的、内容是旧的」。
+pub fn snapshot() -> Arc<LogSnapshot> {
+    with_store(|store| {
+        if let Some(cached) = &store.cached_snapshot
+            && cached.revision == store.revision
+        {
+            return Arc::clone(cached);
+        }
+        let snapshot = Arc::new(LogSnapshot {
+            revision: store.revision,
+            entries: store.entries.iter().cloned().collect(),
+            warning_count: store
+                .entries
+                .iter()
+                .filter(|entry| entry.level == Level::Warn)
+                .count(),
+            error_count: store
+                .entries
+                .iter()
+                .filter(|entry| entry.level == Level::Error)
+                .count(),
+        });
+        store.cached_snapshot = Some(Arc::clone(&snapshot));
+        snapshot
+    })
 }
 
 struct UiLogger {
@@ -164,7 +210,9 @@ impl Log for UiLogger {
         let level = record.level();
         let target = record.target().to_owned();
         let message = record.args().to_string();
-        with_store(|store| store.push(level, &target, message));
+        // 取系统时区是相对慢的操作，放在锁外做；锁里只做入队。
+        let time = local_time();
+        with_store(|store| store.push_stamped(level, &target, message, time));
     }
 
     fn flush(&self) {}
@@ -223,6 +271,59 @@ mod tests {
         assert_eq!(short_target("smallpt_gpu_rs::ui::logs"), "ui::logs");
         assert_eq!(short_target("smallpt_gpu_rs"), "smallpt_gpu_rs");
         assert_eq!(short_target("other_crate::thing"), "other_crate::thing");
+    }
+
+    #[test]
+    fn search_fold_matches_module_or_message_case_insensitively() {
+        let mut store = Store::default();
+        store.push_stamped(
+            Level::Warn,
+            "smallpt_gpu_rs::render::gpu",
+            "Adapter NVIDIA 初始化失败".to_owned(),
+            "12:00:00.000".to_owned(),
+        );
+        let entry = &store.entries[0];
+        assert!(entry.matches(""), "空搜索词匹配一切");
+        assert!(entry.matches("nvidia"), "消息按小写匹配");
+        assert!(entry.matches("失败"), "中文按原样匹配");
+        assert!(
+            entry.matches("render::gpu"),
+            "去掉 crate 前缀后的模块路径应可搜"
+        );
+        assert!(!entry.matches("missing"));
+    }
+
+    #[test]
+    fn snapshot_is_shared_while_the_buffer_is_unchanged() {
+        // 库测试不会安装全局日志器，其余测试也都用本地 Store，所以全局缓冲在这里是安静的。
+        let before = snapshot();
+        let again = snapshot();
+        assert!(
+            Arc::ptr_eq(&before, &again),
+            "没有新日志时应复用同一份快照，而不是再克隆 2000 条"
+        );
+
+        with_store(|store| {
+            store.push_stamped(
+                Level::Error,
+                "smallpt_gpu_rs::logging::tests",
+                "snapshot-test-boom".to_owned(),
+                "12:00:00.001".to_owned(),
+            )
+        });
+        let after = snapshot();
+        assert_ne!(
+            after.revision, before.revision,
+            "新日志必须让 revision 前进"
+        );
+        assert!(!Arc::ptr_eq(&before, &after), "内容变了就不能再复用旧快照");
+        assert!(after.error_count >= 1);
+        assert!(
+            after
+                .entries
+                .iter()
+                .any(|entry| entry.message == "snapshot-test-boom")
+        );
     }
 
     #[test]

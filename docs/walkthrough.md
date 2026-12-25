@@ -393,7 +393,8 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture
   （`MAX_ENTRIES = 2000`，超限丢最旧），`env_filter` 解析 `RUST_LOG`
   （默认 `warn,smallpt_gpu_rs=info`，所以 wgpu 的启动细节只留 warning/error）；
   `short_target` 去掉 `smallpt_gpu_rs::` 前缀，`local_time` 用 jiff 取 `HH:MM:SS.mmm`；
-  `revision()` 是给界面做缓存键用的；
+  `revision()` 是给界面做缓存键用的（后来的 `perf(ui)` 提交把它并进了 `snapshot()`：没新日志时
+  直接复用同一份 `Arc`）；
 - 新增 `ui/logs.rs`：`F12` 或「帮助 → 运行日志…」打开的 `egui::Window`，4 档级别筛选、
   关键字搜索、`stick_to_bottom` 自动滚动、复制显示项、清空；
 - 新增 `src/windowing.rs`：`initial_inner_size(monitor_w, monitor_h)` 取逻辑尺寸的 85%，
