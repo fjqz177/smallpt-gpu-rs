@@ -24,5 +24,5 @@
 - `cargo run --release`：启动桌面程序。没有无界面 CLI；保存 PNG 用界面里的 `Ctrl+S`，或由代码调用 `GpuRenderer` 读回显示像素后走 `export::save_rgba_png`。
 - 日常检查：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`；改公开 API 时补跑 `cargo doc --no-deps`。
 - 改 CPU/GPU 共用算法后：`cargo test gpu_and_cpu_agree_for_cornell_statistically -- --nocapture`，通过时输出应包含 `[gpu] 适配器`。无可用适配器时 GPU 测试只打印 `跳过 GPU…` 就返回 `ok`，所以普通的 `cargo test` 全绿不代表 GPU 路径已经跑过；交付时说明这部分未验证。
-- 改界面布局或交互后：`cargo run --release --example gui_qa`。它启动真实窗口、按帧注入事件，并按 `SCREENSHOTS` 表把截图写到 `target/qa/`，需要人工检查。脚本绑定 1480×920 逻辑窗口和硬编码坐标；面板、文案或窗口尺寸变化后，要同步维护 `examples/gui_qa.rs` 的坐标与帧号再重跑。
+- 改界面布局或交互后：`cargo run --release --example gui_qa`。它启动真实窗口、按帧注入事件，并按 `SCREENSHOTS` 表把截图写到 `target/qa/`，需要人工检查。脚本不硬编码坐标：点击位置从上一帧的布局矩形推导（`SmallptApp::qa_layout` / `qa_sphere_screen_position`），每步注入后用 `qa_snapshot` 断言状态，失败即 panic。脚本固定 1480×920 逻辑窗口（关闭 `clamp_size_to_monitor_size`）以保证截图不随显示器漂移；新增关键控件时把它记进 `LayoutRects`，新增交互步骤时补一条断言并重跑。
 - 性能改动：用 `cargo test --release gpu_benchmark_probe -- --ignored --nocapture` 在同一台机器上做前后对比；这个探针默认被 `cargo test` 忽略，不能拿 debug 构建或不同 GPU 的计时当作收益证据。

@@ -63,6 +63,8 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         (height as f32 * scale).floor().max(16.0),
     );
     let image_rect = Rect::from_center_size(area.center(), image_size);
+    // 记下这一帧的图片矩形：自动验收脚本靠它在下一帧把像素坐标换成点击位置。
+    app.layout_rects.viewport_image = Some(image_rect);
 
     // 一层柔和的深色投影 + 图片本体 + 细边框。
     painter.rect_filled(
@@ -441,9 +443,8 @@ fn pick_sphere_at(app: &mut SmallptApp, pointer: Pos2, image_rect: Rect, ctx: &e
 
 /// 把选中球体的球心投影到画面上，画一个琥珀色的瞄准圈和编号。
 ///
-/// 投影公式来自相机射线的构造方式：
-/// `k_cx = dot(offset, right) / (depth · |right|²)`、`k_cy = dot(offset, up) / (depth · |up|²)`，
-/// 其中 `depth = dot(offset, forward)`。只有球心在相机前方且在画面内时才画。
+/// 投影用 [`crate::camera::CameraBasis::project`]（相机射线生成的逆运算）；只有球心在相机前方且
+/// 在画面内时才画。
 fn draw_selection_marker(app: &SmallptApp, painter: &egui::Painter, image_rect: Rect) {
     let Some(index) = app.selected_sphere else {
         return;
@@ -453,15 +454,9 @@ fn draw_selection_marker(app: &SmallptApp, painter: &egui::Painter, image_rect: 
     };
     let (width, height) = app.gpu.size();
     let basis = app.scene.camera.basis(width, height);
-    let offset = sphere.center - app.scene.camera.origin;
-    let depth = offset.dot(basis.forward);
-    if depth <= 0.05 {
+    let Some((pixel_x, pixel_y)) = basis.project(sphere.center) else {
         return;
-    }
-    let kcx = offset.dot(basis.right) / (depth * basis.right.length_sq());
-    let kcy = offset.dot(basis.up) / (depth * basis.up.length_sq());
-    let pixel_x = (kcx + 0.5) * width as f32;
-    let pixel_y = (0.5 - kcy) * height as f32;
+    };
     if !(0.0..=width as f32).contains(&pixel_x) || !(0.0..=height as f32).contains(&pixel_y) {
         return;
     }

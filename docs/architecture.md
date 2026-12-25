@@ -608,5 +608,8 @@ egui 临时数据里）。
 - 着色器校验失败时，wgpu 会在 `create_shader_module` 处报错并带 WGSL 行列号；改完
   `shader.wgsl` 先跑 `cargo test gpu_and_cpu_agree -- --nocapture`。
 - 想观察统计数字可跑 `cargo test gpu_benchmark_probe --release -- --ignored --nocapture`。
-- 界面改动后若 QA 脚本点偏了，先看 `target/qa/` 的截图，再更新 `examples/gui_qa.rs` 里的逻辑坐标
-  （脚本固定 1480×920 逻辑窗口，并关闭 `clamp_size_to_monitor_size` 以免随显示器漂移）。
+- 界面改动后重跑 `gui_qa`：脚本的点击位置从上一帧的布局矩形推导（视口图片矩形、
+  「场景」页签、场景卡片都记在 `SmallptApp::layout_rects`，由 ui 层每帧写入），镜面球按
+  `CameraBasis::project` 投影到球心，不需要同步维护坐标；每步注入后用 `qa_snapshot`
+  断言状态，失败会 panic。窗口仍固定 1480×920 逻辑尺寸并关闭 `clamp_size_to_monitor_size`，
+  以免截图随显示器漂移。新增控件时把它记进 `LayoutRects`，新增步骤时补一条断言。

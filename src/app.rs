@@ -151,6 +151,44 @@ pub(crate) struct CpuPreview {
     pub elapsed: Duration,
 }
 
+/// 上一帧各关键控件的矩形，由 ui 层每帧写入；自动验收脚本靠它在下一帧算点击位置，
+/// 这样脚本不再依赖硬编码坐标。生产渲染路径不读它。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LayoutRects {
+    /// 中央视口里等比缩放后的图片矩形。
+    pub viewport_image: Option<egui::Rect>,
+    /// 左栏「场景」页签按钮的矩形。
+    pub scene_tab_button: Option<egui::Rect>,
+    /// 这一帧真的画出来的场景卡片 `(id, 矩形)`；滚动区外的卡片不在其中。
+    pub scene_cards: Vec<(&'static str, egui::Rect)>,
+}
+
+/// 给自动验收脚本（`examples/gui_qa.rs`）用的上一帧布局矩形。不是稳定 API。
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct QaLayout {
+    pub viewport_image: Option<egui::Rect>,
+    pub scene_tab_button: Option<egui::Rect>,
+    pub scene_cards: Vec<(&'static str, egui::Rect)>,
+}
+
+/// 给自动验收脚本用的状态快照：每一步注入事件后用它断言结果。
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct QaSnapshot {
+    pub selected_sphere: Option<usize>,
+    pub camera: crate::camera::Camera,
+    pub running: bool,
+    pub focus_mode: bool,
+    pub help_open: bool,
+    pub log_open: bool,
+    pub left_tab_is_scene: bool,
+    pub cpu_preview_open: bool,
+    pub scene_id: Option<&'static str>,
+    pub scene_title: String,
+    pub toast: Option<String>,
+}
+
 /// 正在后台编码的 PNG 保存任务。
 ///
 /// 主线程只做了显存读回（`read_display_rgba8`），最慢的 PNG 编码与落盘在工作线程里；
@@ -254,6 +292,8 @@ pub struct SmallptApp {
     pub(crate) cpu_preview: Option<CpuPreview>,
     /// 有 PNG 正在后台编码时为 `Some`；同一时间只允许一个保存任务。
     pub(crate) pending_png_save: Option<PngSave>,
+    /// 上一帧的关键控件矩形（见 [`LayoutRects]`）。
+    pub(crate) layout_rects: LayoutRects,
 }
 
 impl SmallptApp {
@@ -345,12 +385,76 @@ impl SmallptApp {
             error: None,
             cpu_preview: None,
             pending_png_save: None,
+            layout_rects: LayoutRects::default(),
         })
     }
 
     /// 当前是否已经达到用户设置的目标采样数。
     pub(crate) fn is_complete(&self) -> bool {
         self.target_samples > 0 && self.gpu.sample_count() >= self.target_samples
+    }
+
+    // ---------- 给自动验收脚本的只读钩子（不是稳定 API） ----------
+
+    /// 上一帧的布局矩形。
+    #[doc(hidden)]
+    pub fn qa_layout(&self) -> QaLayout {
+        QaLayout {
+            viewport_image: self.layout_rects.viewport_image,
+            scene_tab_button: self.layout_rects.scene_tab_button,
+            scene_cards: self.layout_rects.scene_cards.clone(),
+        }
+    }
+
+    /// 当前状态快照。
+    #[doc(hidden)]
+    pub fn qa_snapshot(&self) -> QaSnapshot {
+        QaSnapshot {
+            selected_sphere: self.selected_sphere,
+            camera: self.scene.camera.clone(),
+            running: self.running,
+            focus_mode: self.focus_mode,
+            help_open: self.help_open,
+            log_open: self.log_open,
+            left_tab_is_scene: self.left_tab == LeftTab::Scene,
+            cpu_preview_open: self.cpu_preview.is_some(),
+            scene_id: match &self.scene_source {
+                SceneSource::Builtin(id) => Some(*id),
+                SceneSource::File(_) => None,
+            },
+            scene_title: self.scene_title.clone(),
+            toast: self.toast.as_ref().map(|toast| toast.text.clone()),
+        }
+    }
+
+    /// 场景里第一个镜面球的下标（QA 点选用，默认康奈尔盒里就是那颗镜面球）。
+    #[doc(hidden)]
+    pub fn qa_first_specular_sphere(&self) -> Option<usize> {
+        self.scene
+            .spheres
+            .iter()
+            .position(|sphere| sphere.material == scene::Material::Specular)
+    }
+
+    /// 把第 `index` 个球体的球心投影到**上一帧**的视口图片矩形里，返回屏幕坐标。
+    /// 球心在相机后方或画面外时返回 `None`。
+    #[doc(hidden)]
+    pub fn qa_sphere_screen_position(&self, index: usize) -> Option<egui::Pos2> {
+        let rect = self.layout_rects.viewport_image?;
+        let sphere = self.scene.spheres.get(index)?;
+        let (width, height) = self.gpu.size();
+        let (px, py) = self
+            .scene
+            .camera
+            .basis(width, height)
+            .project(sphere.center)?;
+        if px < 0.0 || py < 0.0 || px > width as f32 || py > height as f32 {
+            return None;
+        }
+        Some(egui::pos2(
+            rect.left() + px / width as f32 * rect.width(),
+            rect.top() + py / height as f32 * rect.height(),
+        ))
     }
 
     /// 顶部状态标签用的文字与颜色语义。

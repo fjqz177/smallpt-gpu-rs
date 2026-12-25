@@ -246,6 +246,26 @@ impl CameraBasis {
         let origin = self.origin + direction * self.ray_start_offset;
         Ray::new(origin, direction.normalize())
     }
+
+    /// [`Self::ray`] 的逆运算：把世界空间的一点投影成**像素坐标**（左上角原点，可为小数）。
+    ///
+    /// 由 `offset = point − origin` 在三根轴上分解得到
+    /// `kcx = offset·right / (depth·|right|²)`、`kcy = offset·up / (depth·|up|²)`，
+    /// 其中 `depth = offset·forward`。点在相机后方（`depth ≤ 0.05`）时返回 `None`；
+    /// 落在画面外时仍返回坐标，由调用方决定是否裁掉。瞄准圈与 QA 脚本的点击定位共用它。
+    pub fn project(&self, point: Vec3) -> Option<(f32, f32)> {
+        let offset = point - self.origin;
+        let depth = offset.dot(self.forward);
+        if depth <= 0.05 {
+            return None;
+        }
+        let kcx = offset.dot(self.right) / (depth * self.right.length_sq());
+        let kcy = offset.dot(self.up) / (depth * self.up.length_sq());
+        Some((
+            (kcx + 0.5) * self.width as f32,
+            (0.5 - kcy) * self.height as f32,
+        ))
+    }
 }
 
 /// 把前向向量绕世界 Y 轴转 `yaw`，再绕相机的「右」轴转 `pitch`（受俯仰上限约束）。
@@ -491,5 +511,37 @@ mod tests {
         assert_vec_near(ray.origin, expected_origin);
         assert_vec_near(ray.direction, direction.normalize());
         assert_eq!(basis.ray_start_offset, 140.0);
+    }
+
+    #[test]
+    fn project_inverts_ray_generation() {
+        let basis = test_camera().basis(800, 600);
+        // 画面中心正前方 5 单位的点落在正中像素。
+        let center = Vec3::new(0.0, 0.0, 0.0);
+        let (px, py) = basis.project(center).unwrap();
+        assert_near(px, 400.0);
+        assert_near(py, 300.0);
+
+        // 任取一个像素，沿它中心射线走一段，再投影回来应回到同一个像素。
+        for (x, y) in [(120_u32, 90_u32), (779, 12), (400, 599)] {
+            let ray = basis.ray(x, y, 0.0, 0.0);
+            let point = ray.at(37.0);
+            let (px, py) = basis.project(point).unwrap();
+            assert!(
+                (px - (x as f32 + 0.5)).abs() < 1.0e-2,
+                "x 方向偏差 {} px",
+                px - x as f32
+            );
+            assert!(
+                (py - (y as f32 + 0.5)).abs() < 1.0e-2,
+                "y 方向偏差 {} px",
+                py - y as f32
+            );
+        }
+
+        // 相机后方的点不投影；前方但偏离画面的点仍给出画外坐标。
+        assert!(basis.project(Vec3::new(0.0, 0.0, 9.0)).is_none());
+        let (far_x, _) = basis.project(Vec3::new(50.0, 0.0, 0.0)).unwrap();
+        assert!(far_x > 800.0);
     }
 }

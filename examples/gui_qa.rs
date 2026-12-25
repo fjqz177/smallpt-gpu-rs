@@ -1,13 +1,19 @@
-//! 自动界面验收工具（开发用）：启动真实窗口，按脚本注入键盘事件并保存截图。
+//! 真实窗口自动验收：启动 eframe 窗口、按帧注入键盘/指针事件、截图到 `target/qa/`。
 //!
-//! 用法：`cargo run --release --example gui_qa`
-//! 截图输出到 `target/qa/`。它不参与主程序，也不依赖桌面自动化授权。
+//! 与早期版本不同，脚本**不再硬编码坐标**：
+//! - 点击位置从上一帧的布局矩形推导（视口图片矩形、页签按钮、场景卡片），
+//!   由 `SmallptApp::qa_layout` / `qa_sphere_screen_position` 提供。面板宽度、字号或
+//!   窗口尺寸变化后不需要同步维护坐标；
+//! - 每一步注入事件后都用 `SmallptApp::qa_snapshot` **断言状态**（选中了哪颗球、
+//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 14 张 PNG。
+//!
+//! 运行：`cargo run --release --example gui_qa`，退出码非零即有断言失败。
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui;
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use smallpt_gpu_rs::app::SmallptApp;
+use smallpt_gpu_rs::camera::Camera;
 
 /// 第几帧请求截图 → 文件名。
 const SCREENSHOTS: &[(u32, &str)] = &[
@@ -33,6 +39,15 @@ struct QaApp {
     inner: SmallptApp,
     frame: u32,
     out_dir: PathBuf,
+    /// 点选的镜面球下标（从场景里找，不硬编码）。
+    mirror_index: Option<usize>,
+    /// 各导航步骤开始前的相机，用来断言「改了什么、没改什么」。
+    orbit_start: Option<Camera>,
+    /// 环绕结束、尚未取消时的相机；取消后必须回到这里。
+    orbit_end: Option<Camera>,
+    pan_start: Option<Camera>,
+    zoom_start: Option<Camera>,
+    wheel_start: Option<Camera>,
 }
 
 fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
@@ -90,123 +105,226 @@ fn pointer_button_with_modifiers(
     }
 }
 
+/// 左键在 `pos` 点一下：`at` 移动过去，`at + 1` 按下，`at + 2` 松开。
+fn click_at(events: &mut Vec<egui::Event>, frame: u32, at: u32, pos: Pos2) {
+    match frame {
+        f if f == at => events.push(Event::PointerMoved(pos)),
+        f if f == at + 1 => events.push(pointer_button(pos, PointerButton::Primary, true)),
+        f if f == at + 2 => events.push(pointer_button(pos, PointerButton::Primary, false)),
+        _ => {}
+    }
+}
+
+/// 从 `start` 用中键拖到 `end`：`at` 移动、`at + 1` 按下、中间线性插值、`at + steps + 2` 松开。
+fn drag_with_middle(
+    events: &mut Vec<egui::Event>,
+    frame: u32,
+    at: u32,
+    start: Pos2,
+    end: Pos2,
+    steps: u32,
+    modifiers: Modifiers,
+) {
+    if frame == at {
+        if modifiers != Modifiers::NONE {
+            events.push(Event::ModifiersChanged(modifiers));
+        }
+        events.push(Event::PointerMoved(start));
+    } else if frame == at + 1 {
+        events.push(pointer_button_with_modifiers(
+            start,
+            PointerButton::Middle,
+            true,
+            modifiers,
+        ));
+    } else if (at + 2..=at + 1 + steps).contains(&frame) {
+        let t = (frame - at - 1) as f32 / steps as f32;
+        events.push(Event::PointerMoved(start.lerp(end, t)));
+    } else if frame == at + steps + 2 {
+        events.push(pointer_button_with_modifiers(
+            end,
+            PointerButton::Middle,
+            false,
+            modifiers,
+        ));
+        if modifiers != Modifiers::NONE {
+            events.push(Event::ModifiersChanged(Modifiers::NONE));
+        }
+    }
+}
+
+fn check(condition: bool, frame: u32, what: &str) {
+    if condition {
+        eprintln!("[qa] ✓ 第 {frame} 帧：{what}");
+    } else {
+        panic!("[qa] 第 {frame} 帧断言失败：{what}");
+    }
+}
+
+/// 两个方向向量是否一致（平移会同时移动起点与注视点，差 1 ulp 也算一致）。
+fn same_direction(a: smallpt_gpu_rs::math::Vec3, b: smallpt_gpu_rs::math::Vec3) -> bool {
+    (a - b).length() < 1.0e-5
+}
+
 impl eframe::App for QaApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.frame += 1;
         let frame = self.frame;
         let events = &mut raw_input.events;
+
+        // ---------- 断言上一步的结果 ----------
+        let snapshot = self.inner.qa_snapshot();
+        match frame {
+            102 => check(snapshot.help_open, frame, "按 H 应打开快捷键帮助"),
+            126 => check(!snapshot.help_open, frame, "Esc 应关闭帮助"),
+            133 => check(snapshot.focus_mode, frame, "Ctrl+B 应进入专注模式"),
+            158 => check(!snapshot.focus_mode, frame, "再按 Ctrl+B 应退出专注模式"),
+            165 => check(!snapshot.running, frame, "Space 应暂停渲染"),
+            196 => check(
+                snapshot.selected_sphere == self.mirror_index && self.mirror_index.is_some(),
+                frame,
+                "点击镜面球投影位置应选中那颗镜面球",
+            ),
+            212 => self.orbit_start = Some(snapshot.camera.clone()),
+            226 => {
+                let start = self.orbit_start.as_ref().expect("212 帧应已记录相机");
+                check(
+                    snapshot.camera != *start,
+                    frame,
+                    "中键水平拖动应环绕相机（暂停中也应补 1 个样本的预览）",
+                );
+                self.orbit_end = Some(snapshot.camera.clone());
+            }
+            241 => {
+                let end = self.orbit_end.as_ref().expect("226 帧应已记录环绕后的相机");
+                check(
+                    snapshot.camera == *end,
+                    frame,
+                    "中键拖动中按右键取消，相机应回到拖动前",
+                );
+            }
+            246 => self.pan_start = Some(snapshot.camera.clone()),
+            260 => {
+                let start = self.pan_start.as_ref().expect("246 帧应已记录相机");
+                let moved = snapshot.camera.origin != start.origin;
+                let same_dir = same_direction(snapshot.camera.axes().forward, start.axes().forward);
+                check(
+                    moved && same_dir,
+                    frame,
+                    "Shift+中键平移应只移动位置、不改变朝向",
+                );
+            }
+            270 => self.zoom_start = Some(snapshot.camera.clone()),
+            284 => {
+                let start = self.zoom_start.as_ref().expect("270 帧应已记录相机");
+                let moved = snapshot.camera.origin != start.origin;
+                let same_dir = same_direction(snapshot.camera.axes().forward, start.axes().forward);
+                // origin 与 target 一起平移，二者之差（方向锚点的相对位置）应保持不变。
+                let anchor_offset = (snapshot.camera.target - snapshot.camera.origin)
+                    - (start.target - start.origin);
+                let kept_anchor = anchor_offset.length() < 1.0e-4;
+                check(
+                    moved && same_dir && kept_anchor,
+                    frame,
+                    "Ctrl+中键缩放应沿视线推近、朝向与锚点距离不变",
+                );
+            }
+            294 => self.wheel_start = Some(snapshot.camera.clone()),
+            300 => {
+                let start = self.wheel_start.as_ref().expect("294 帧应已记录相机");
+                check(
+                    snapshot.camera.origin != start.origin
+                        && same_direction(snapshot.camera.axes().forward, start.axes().forward),
+                    frame,
+                    "滚轮应沿视线缩放",
+                );
+            }
+            333 => check(
+                snapshot.left_tab_is_scene,
+                frame,
+                "点击「场景」页签应切回场景库",
+            ),
+            341 => check(
+                snapshot.scene_id == Some("simple") && snapshot.scene_title == "三原色球",
+                frame,
+                "点击「三原色球」卡片应切换场景",
+            ),
+            364 => check(snapshot.cpu_preview_open, frame, "按 C 应打开 CPU 参考快照"),
+            386 => check(!snapshot.cpu_preview_open, frame, "Esc 应关闭 CPU 参考快照"),
+            392 => check(snapshot.log_open, frame, "F12 应打开运行日志"),
+            414 => check(!snapshot.log_open, frame, "Esc 应关闭运行日志"),
+            _ => {}
+        }
+
+        // ---------- 布局矩形来自上一帧；第一帧还没画视口时什么都不做 ----------
+        let layout = self.inner.qa_layout();
+        let Some(viewport) = layout.viewport_image else {
+            return;
+        };
+        // 导航拖动与右键菜单都从视口中心附近开始。
+        let nav_start = viewport.center();
+
         tap(events, frame, 100, egui::Key::H);
         tap(events, frame, 124, egui::Key::Escape);
         tap_with_modifiers(events, frame, 131, Key::B, Modifiers::COMMAND);
         tap_with_modifiers(events, frame, 156, Key::B, Modifiers::COMMAND);
         tap(events, frame, 163, egui::Key::Space);
 
-        // 在画面里左键点击镜面球（由 960×720 画面等比缩放后换算出的逻辑坐标）。
-        let mirror_pos = Pos2::new(590.0, 544.0);
-        match frame {
-            190 | 191 => events.push(Event::PointerMoved(mirror_pos)),
-            192 => events.push(pointer_button(mirror_pos, PointerButton::Primary, true)),
-            193 => events.push(pointer_button(mirror_pos, PointerButton::Primary, false)),
-            _ => {}
+        // 左键点击镜面球：把球心投影到上一帧的图片矩形，点在球心正上方。
+        if let Some(index) = self.inner.qa_first_specular_sphere()
+            && let Some(pos) = self.inner.qa_sphere_screen_position(index)
+        {
+            if frame == 190 {
+                self.mirror_index = Some(index);
+            }
+            click_at(events, frame, 190, pos);
         }
 
         // Blender 式导航：中键水平拖动 60 个逻辑点，测试「绕注视点环绕」。
-        let drag_start = Pos2::new(700.0, 470.0);
-        if frame == 212 {
-            events.push(Event::PointerMoved(drag_start));
-        } else if frame == 213 {
-            events.push(pointer_button(drag_start, PointerButton::Middle, true));
-        } else if (214..=222).contains(&frame) {
-            let step = f32::from((frame - 213) as u16) * 6.0;
-            events.push(Event::PointerMoved(Pos2::new(
-                drag_start.x + step,
-                drag_start.y,
-            )));
-        } else if frame == 223 {
-            let end = Pos2::new(drag_start.x + 60.0, drag_start.y);
-            events.push(pointer_button(end, PointerButton::Middle, false));
-        }
+        let drag_end = nav_start + egui::vec2(60.0, 0.0);
+        drag_with_middle(events, frame, 212, nav_start, drag_end, 9, Modifiers::NONE);
 
-        // 中键拖动中按右键取消：应该回到 06_orbit 结束时的相机（06a 应与 06 像素一致）。
+        // 中键拖动中按右键取消：相机应回到 06_orbit 结束时的状态（06a 与 06 像素一致）。
+        let cancel_end = nav_start + egui::vec2(30.0, 0.0);
         if frame == 230 {
-            events.push(Event::PointerMoved(drag_start));
+            events.push(Event::PointerMoved(nav_start));
         } else if frame == 231 {
-            events.push(pointer_button(drag_start, PointerButton::Middle, true));
+            events.push(pointer_button(nav_start, PointerButton::Middle, true));
         } else if (232..=236).contains(&frame) {
-            let step = f32::from((frame - 231) as u16) * 6.0;
-            events.push(Event::PointerMoved(Pos2::new(
-                drag_start.x + step,
-                drag_start.y,
-            )));
+            let t = (frame - 231) as f32 / 6.0;
+            events.push(Event::PointerMoved(nav_start.lerp(cancel_end, t)));
         } else if frame == 237 {
-            let end = Pos2::new(drag_start.x + 30.0, drag_start.y);
-            events.push(pointer_button(end, PointerButton::Secondary, true));
+            events.push(pointer_button(cancel_end, PointerButton::Secondary, true));
         } else if frame == 238 {
-            let end = Pos2::new(drag_start.x + 30.0, drag_start.y);
-            events.push(pointer_button(end, PointerButton::Middle, false));
-            events.push(pointer_button(end, PointerButton::Secondary, false));
+            events.push(pointer_button(cancel_end, PointerButton::Middle, false));
+            events.push(pointer_button(cancel_end, PointerButton::Secondary, false));
         }
 
         // Shift + 中键拖动：平移相机。
-        if frame == 246 {
-            events.push(Event::PointerMoved(drag_start));
-        } else if frame == 247 {
-            events.push(Event::ModifiersChanged(Modifiers::SHIFT));
-            events.push(pointer_button_with_modifiers(
-                drag_start,
-                PointerButton::Middle,
-                true,
-                Modifiers::SHIFT,
-            ));
-        } else if (248..=256).contains(&frame) {
-            let step = f32::from((frame - 247) as u16) * 6.0;
-            events.push(Event::PointerMoved(Pos2::new(
-                drag_start.x + step,
-                drag_start.y,
-            )));
-        } else if frame == 257 {
-            let end = Pos2::new(drag_start.x + 60.0, drag_start.y);
-            events.push(pointer_button_with_modifiers(
-                end,
-                PointerButton::Middle,
-                false,
-                Modifiers::SHIFT,
-            ));
-            events.push(Event::ModifiersChanged(Modifiers::NONE));
-        }
+        drag_with_middle(
+            events,
+            frame,
+            246,
+            nav_start,
+            nav_start + egui::vec2(60.0, 0.0),
+            9,
+            Modifiers::SHIFT,
+        );
 
         // Ctrl + 中键向上拖动：以注视点为中心缩放（推近）。
-        if frame == 270 {
-            events.push(Event::PointerMoved(drag_start));
-        } else if frame == 271 {
-            events.push(Event::ModifiersChanged(Modifiers::CTRL));
-        } else if frame == 272 {
-            events.push(pointer_button_with_modifiers(
-                drag_start,
-                PointerButton::Middle,
-                true,
-                Modifiers::CTRL,
-            ));
-        } else if (273..=280).contains(&frame) {
-            let step = f32::from((frame - 272) as u16) * 5.0;
-            events.push(Event::PointerMoved(Pos2::new(
-                drag_start.x,
-                drag_start.y - step,
-            )));
-        } else if frame == 281 {
-            let end = Pos2::new(drag_start.x, drag_start.y - 45.0);
-            events.push(pointer_button_with_modifiers(
-                end,
-                PointerButton::Middle,
-                false,
-                Modifiers::CTRL,
-            ));
-            events.push(Event::ModifiersChanged(Modifiers::NONE));
-        }
+        drag_with_middle(
+            events,
+            frame,
+            270,
+            nav_start,
+            nav_start + egui::vec2(0.0, -45.0),
+            8,
+            Modifiers::CTRL,
+        );
 
         // 滚轮缩放：一格向上（Line +1），等 egui 的平滑滚动把缩放送完。
         if frame == 294 {
-            events.push(Event::PointerMoved(drag_start));
+            events.push(Event::PointerMoved(nav_start));
         } else if frame == 296 {
             events.push(Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Line,
@@ -217,22 +335,14 @@ impl eframe::App for QaApp {
             });
         }
 
-        // 点击左侧「场景」页签（约逻辑坐标 79, 79），回到场景库。
-        let scene_tab = Pos2::new(79.0, 79.0);
-        match frame {
-            328 => events.push(Event::PointerMoved(scene_tab)),
-            329 => events.push(pointer_button(scene_tab, PointerButton::Primary, true)),
-            330 => events.push(pointer_button(scene_tab, PointerButton::Primary, false)),
-            _ => {}
+        // 点击左栏「场景」页签，回到场景库；再点「三原色球」卡片。位置都来自上一帧的矩形。
+        if let Some(tab) = layout.scene_tab_button {
+            click_at(events, frame, 328, tab.center());
         }
-        // 再点击场景网格第一行第二列的「三原色球」（按 1480×920 逻辑布局换算）。
-        let simple_card = Pos2::new(221.0, 344.0);
-        match frame {
-            336 => events.push(Event::PointerMoved(simple_card)),
-            337 => events.push(pointer_button(simple_card, PointerButton::Primary, true)),
-            338 => events.push(pointer_button(simple_card, PointerButton::Primary, false)),
-            _ => {}
+        if let Some((_, card)) = layout.scene_cards.iter().find(|(id, _)| *id == "simple") {
+            click_at(events, frame, 336, card.center());
         }
+
         // C：用 CPU 参考实现渲染当前场景的小图（教学对照弹窗）。
         tap(events, frame, 360, Key::C);
         // 关闭 CPU 对照弹窗后，F12 打开运行日志窗口；再关闭并右键打开视图菜单。
@@ -240,11 +350,11 @@ impl eframe::App for QaApp {
         tap(events, frame, 390, Key::F12);
         tap(events, frame, 412, Key::Escape);
         if frame == 420 {
-            events.push(Event::PointerMoved(drag_start));
+            events.push(Event::PointerMoved(nav_start));
         } else if frame == 421 {
-            events.push(pointer_button(drag_start, PointerButton::Secondary, true));
+            events.push(pointer_button(nav_start, PointerButton::Secondary, true));
         } else if frame == 422 {
-            events.push(pointer_button(drag_start, PointerButton::Secondary, false));
+            events.push(pointer_button(nav_start, PointerButton::Secondary, false));
         }
     }
 
@@ -258,6 +368,9 @@ impl eframe::App for QaApp {
                 Ok(()) => eprintln!("[qa] 截图已保存：{}", path.display()),
                 Err(error) => eprintln!("[qa] 截图保存失败：{error}"),
             });
+        }
+        if self.frame == CLOSE_AT_FRAME - 1 {
+            eprintln!("[qa] 全部状态断言通过，14 张截图已写入 target/qa/");
         }
         if self.frame >= CLOSE_AT_FRAME {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -297,8 +410,8 @@ fn main() -> anyhow::Result<()> {
             .with_icon(smallpt_gpu_rs::branding::window_icon()?)
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1120.0, 720.0])
-            // QA 的硬编码坐标和截图以 1480×920 逻辑窗口为基准；不同显示器上不要让
-            // eframe 把它钳制到屏幕大小，否则坐标和截图都会随环境漂移。
+            // 截图以 1480×920 逻辑窗口为基准；不同显示器上不要让 eframe 把它钳制到
+            // 屏幕大小，否则截图会随环境漂移。点击坐标是动态算的，不受影响。
             .with_clamp_size_to_monitor_size(false),
         renderer: eframe::Renderer::Wgpu,
         centered: true,
@@ -315,6 +428,12 @@ fn main() -> anyhow::Result<()> {
                 inner,
                 frame: 0,
                 out_dir,
+                mirror_index: None,
+                orbit_start: None,
+                orbit_end: None,
+                pan_start: None,
+                zoom_start: None,
+                wheel_start: None,
             }))
         }),
     )

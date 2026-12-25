@@ -37,7 +37,11 @@ fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
             let selected = app.left_tab == tab;
             let button =
                 egui::Button::new(RichText::new(label).size(13.0).strong()).selected(selected);
-            if ui.add_sized([width, 30.0], button).clicked() {
+            let response = ui.add_sized([width, 30.0], button);
+            if tab == LeftTab::Scene {
+                app.layout_rects.scene_tab_button = Some(response.rect);
+            }
+            if response.clicked() {
                 app.left_tab = tab;
             }
         }
@@ -78,6 +82,8 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
     widgets::section_title(ui, "切换内置场景");
     let gap = ui.spacing().item_spacing.x;
     let cell_width = ((ui.available_width() - gap) / 2.0).max(80.0);
+    // 每帧重置：滚动区只画可见的卡片，列表里只应保留这一帧真的画出来的。
+    app.layout_rects.scene_cards.clear();
     for chunk in BUILTIN_SCENES.chunks(2) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -88,11 +94,11 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
                 );
                 let button = egui::Button::new(RichText::new(entry.short_title).size(12.5))
                     .selected(selected);
-                if ui
+                let response = ui
                     .add_sized([cell_width, 30.0], button)
-                    .on_hover_text(format!("{}\n{}", entry.title, entry.blurb))
-                    .clicked()
-                {
+                    .on_hover_text(format!("{}\n{}", entry.title, entry.blurb));
+                app.layout_rects.scene_cards.push((entry.id, response.rect));
+                if response.clicked() {
                     actions.push(Action::LoadBuiltin(entry.id));
                 }
             }
