@@ -78,8 +78,11 @@ impl Material {
 /// 并只在「上一次弹射是镜面」时把命中发光体的能量加进画面。原版 smallpt 的
 /// [`TracingMode::ClassicSmallpt`] 则不给漫反射做直接光采样：路径靠随机弹射命中发光体，
 /// 发光不按上一次弹射类型门控，超过 5 次弹射后用俄罗斯轮盘决定是否继续。
+/// [`TracingMode::SmallpaintPainterly`] 是另一个教学项目 smallpaint 的「画家笔触」内核：
+/// 它刻意保留原版两个采样 bug（两个 Halton 维度完全相关、半球样本没有转进法线坐标系也
+/// 没有归一化），因此**不是**无偏的路径追踪。
 ///
-/// 两种语义都是无偏的，但同一个场景在两种算法下观感会明显不同。Kevin Beason 的
+/// 前两种 smallpt 语义都是无偏的，但同一个场景在两种算法下观感会明显不同。Kevin Beason 的
 /// `extraScenes.txt` 是为原版 smallpt 写的（大量使用内向发光的天空球和近完美镜面），
 /// 所以那八个内置场景用 `tracer smallpt` 显式选择经典语义；其余场景保持默认。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -90,9 +93,19 @@ pub enum TracingMode {
     ExplicitLights = 0,
     /// Kevin Beason 原版 smallpt 的路径追踪语义（无直接光采样、发光不门控、俄罗斯轮盘）。
     ClassicSmallpt = 1,
+    /// Károly Zsolnai-Fehér 的 smallpaint（绘画感 bug 版）：相关 Halton、未旋转且未归一化的
+    /// 半球采样、不用直接光采样。只用于还原「美丽的 bug」，不是正确的蒙特卡洛估计。
+    SmallpaintPainterly = 2,
 }
 
 impl TracingMode {
+    /// 界面上可供切换的全部追踪语义，顺序就是按钮顺序。
+    pub const ALL: [Self; 3] = [
+        Self::ExplicitLights,
+        Self::ClassicSmallpt,
+        Self::SmallpaintPainterly,
+    ];
+
     /// `.scn` 与 GPU 全局参数里使用的编号。
     #[inline]
     pub const fn code(self) -> u32 {
@@ -104,6 +117,20 @@ impl TracingMode {
         match self {
             TracingMode::ExplicitLights => "显式光采样",
             TracingMode::ClassicSmallpt => "原版 smallpt",
+            TracingMode::SmallpaintPainterly => "smallpaint 绘画感",
+        }
+    }
+
+    /// 给右侧「路径追踪器」选项用的一句话说明。
+    pub const fn description(self) -> &'static str {
+        match self {
+            TracingMode::ExplicitLights => "SmallptGPU：漫反射做直接光采样，光照收敛得更干净。",
+            TracingMode::ClassicSmallpt => {
+                "Kevin Beason 原版 smallpt：不采样光源，靠随机路径撞灯并用俄罗斯轮盘。"
+            }
+            TracingMode::SmallpaintPainterly => {
+                "smallpaint 的画家笔触：有意保留相关 Halton 和未旋转/未归一化的半球采样两个采样 bug，不是无偏渲染。"
+            }
         }
     }
 }

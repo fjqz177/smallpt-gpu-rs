@@ -6,6 +6,7 @@ use super::theme::*;
 use super::widgets::{self, UiExt};
 use crate::app::{Action, MAX_UI_DIMENSION, MIN_UI_DIMENSION, RESOLUTION_PRESETS, SmallptApp};
 use crate::render::tonemap::ToneMap;
+use crate::scene::TracingMode;
 
 /// 画完整右侧栏，返回本帧触发的动作。
 pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
@@ -15,6 +16,8 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             render_controls(app, ui, &mut actions);
+            ui.add_space(9.0);
+            tracing_section(app, ui, &mut actions);
             ui.add_space(9.0);
             resolution_section(app, ui);
             ui.add_space(9.0);
@@ -28,6 +31,73 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
             ui.add_space(8.0);
         });
     actions
+}
+
+/// 三条路径追踪语义的切换区。之前 `tracer` 只能写在 `.scn` 头部；现在可以从界面上
+/// 即时切换（仍然只是改 `scene.tracing_mode`，由统一的 `history.track` / `sync_after_ui`
+/// 负责上传与清空累积）。这同时是体验 smallpaint 绘画感 bug 的入口。
+fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    widgets::section_title(ui, "路径追踪器");
+    app.layout_rects.smallpaint_scene_button = None;
+    app.layout_rects.smallpaint_display_button = None;
+    let gap = ui.spacing().item_spacing.x;
+    let width = ((ui.available_width() - 2.0 * gap) / 3.0).max(56.0);
+    app.layout_rects.tracing_mode_buttons.clear();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for mode in TracingMode::ALL {
+            let short_label = match mode {
+                TracingMode::ExplicitLights => "显式光采样",
+                TracingMode::ClassicSmallpt => "原版 smallpt",
+                TracingMode::SmallpaintPainterly => "smallpaint",
+            };
+            let response = ui
+                .add_sized(
+                    [width, 27.0],
+                    egui::Button::new(RichText::new(short_label).size(font::CAPTION))
+                        .selected(app.scene.tracing_mode == mode),
+                )
+                .on_hover_text(mode.description());
+            app.layout_rects
+                .tracing_mode_buttons
+                .push((mode, response.rect));
+            if response.clicked() {
+                app.scene.tracing_mode = mode;
+            }
+        }
+    });
+    widgets::hint(ui, app.scene.tracing_mode.description());
+
+    if app.scene.tracing_mode == TracingMode::SmallpaintPainterly {
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            let load_scene = ui
+                .button("载入 smallpaint 原作场景")
+                .on_hover_text("切到 10 球的原作场景：红色左墙、绿色右墙、蓝球、玻璃、镜面和 0.0001 半径的点光源");
+            app.layout_rects.smallpaint_scene_button = Some(load_scene.rect);
+            if load_scene.clicked() {
+                actions.push(Action::LoadBuiltin("smallpaint"));
+            }
+            let display = ui
+                .button("原作显示（Gamma 1.0）")
+                .on_hover_text("smallpaint 不作色调映射，直接写 0–255；这里切到 Clamp + EV 0 + Gamma 1.0 以对齐它的观感");
+            app.layout_rects.smallpaint_display_button = Some(display.rect);
+            if display.clicked() {
+                app.settings.tone_map = ToneMap::Clamp;
+                app.settings.exposure_ev = 0.0;
+                app.settings.gamma = 1.0;
+            }
+        });
+        widgets::hint(
+            ui,
+            "这是有意保留的采样 bug：两个 Halton 维度完全相关，半球样本不旋转也不归一化，还会让原版的球面求交出现假命中。不是无偏路径追踪。",
+        );
+    } else {
+        widgets::hint(
+            ui,
+            "切换只改变当前场景的追踪语义并从头采样，可以用 Ctrl+Z 撤销。",
+        );
+    }
 }
 
 fn render_controls(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -196,7 +266,7 @@ fn camera_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) 
         ui.label(RichText::new("注视点").size(font::SMALL).color(TEXT_MUTED));
         ui.vec3_row(&mut app.scene.camera.target, 0.5, -100_000.0..=100_000.0, 2);
         ui.add(
-            egui::Slider::new(&mut app.scene.camera.fov_degrees, 15.0..=100.0)
+            egui::Slider::new(&mut app.scene.camera.fov_degrees, 15.0..=130.0)
                 .text("视野 FOV")
                 .suffix("°")
                 .fixed_decimals(1),

@@ -1131,6 +1131,154 @@ mod tests {
     }
 
     #[test]
+    fn gpu_and_cpu_agree_for_smallpaint_painterly_statistically() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = crate::scene::library::find_builtin("smallpaint")
+            .expect("smallpaint 应存在")
+            .load();
+        assert_eq!(
+            scene.tracing_mode,
+            crate::scene::TracingMode::SmallpaintPainterly,
+            "这个测试必须覆盖 smallpaint 绘画感分支"
+        );
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+
+        // smallpaint 的假命中会让个别 `cost` 变负，因此不能直接套用只接受非负色的
+        // assert_parity；CPU/GPU 对拍按同一口径检查有限性、误差与亮度相关性。
+        let mut finite = true;
+        let mut absolute_sum = 0.0_f64;
+        let mut reference_sum = 0.0_f64;
+        let mut gpu_luma = Vec::with_capacity(gpu.len());
+        let mut cpu_luma = Vec::with_capacity(cpu.len());
+        let inv_samples = 1.0 / samples as f32;
+        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "像素 {index} 的样本计数不对");
+            let g = Vec3::new(g[0] * inv_samples, g[1] * inv_samples, g[2] * inv_samples);
+            finite &= g.is_finite() && c.is_finite();
+            absolute_sum += (g - *c).length() as f64;
+            reference_sum += c.length().max(1.0e-4) as f64;
+            gpu_luma.push(g.x + g.y + g.z);
+            cpu_luma.push(c.x + c.y + c.z);
+        }
+        assert!(finite, "smallpaint 对拍出现了非有限值");
+        let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
+        let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
+        let mut covariance = 0.0_f64;
+        let mut var_gpu = 0.0_f64;
+        let mut var_cpu = 0.0_f64;
+        for (&g, &c) in gpu_luma.iter().zip(cpu_luma.iter()) {
+            let dg = f64::from(g - mean_gpu);
+            let dc = f64::from(c - mean_cpu);
+            covariance += dg * dc;
+            var_gpu += dg * dg;
+            var_cpu += dc * dc;
+        }
+        let correlation = covariance / (var_gpu * var_cpu).sqrt();
+        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+        eprintln!(
+            "[gpu smallpaint parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}"
+        );
+        assert!(
+            relative_l1 < 0.02,
+            "smallpaint GPU/CPU 相对误差过大：{relative_l1}"
+        );
+        assert!(
+            correlation > 0.99,
+            "smallpaint GPU/CPU 相关性过低：{correlation}"
+        );
+    }
+
+    #[test]
+    fn gpu_smallpaint_display_matches_cpu_for_clamp_and_reinhard() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU smallpaint 显示对拍：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = crate::scene::library::find_builtin("smallpaint")
+            .expect("smallpaint 应存在")
+            .load();
+        let (width, height, samples, seed) = (32_u32, 24_u32, 4_u32, 2026_u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+
+        let gpu_linear = renderer.read_display_linear();
+        let cpu_linear = render_reference_display(&scene, width, height, samples, seed);
+        assert_eq!(gpu_linear.len(), cpu_linear.len());
+        let mut absolute_sum = 0.0_f64;
+        let mut reference_sum = 0.0_f64;
+        let mut above_one = 0usize;
+        for (g, c) in gpu_linear.iter().zip(cpu_linear.iter()) {
+            assert!(g.is_finite() && c.is_finite());
+            absolute_sum += (*g - *c).length() as f64;
+            reference_sum += c.length().max(1.0e-4) as f64;
+            above_one += usize::from(c.max_component() > 1.0);
+        }
+        assert!(
+            above_one > 0,
+            "smallpaint 的样本里应该有 >1 的均值，才能检验预 clamp 问题"
+        );
+        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+        assert!(
+            relative_l1 < 0.02,
+            "smallpaint 显示线性口径误差过大：{relative_l1}"
+        );
+
+        for tone_map in [ToneMap::Clamp, ToneMap::Reinhard] {
+            renderer.set_tone_mapping(tone_map, 0.0, 2.2);
+            let gpu_rgba = renderer.read_display_rgba8();
+            let mut difference_sum = 0.0_f64;
+            let mut maximum_difference = 0_u32;
+            for (index, cpu) in cpu_linear.iter().enumerate() {
+                let expected = encode_rgb8(*cpu, tone_map, 0.0, 2.2);
+                for channel in 0..3 {
+                    let actual = gpu_rgba[index * 4 + channel];
+                    let difference = u32::from(actual.abs_diff(expected[channel]));
+                    difference_sum += f64::from(difference);
+                    maximum_difference = maximum_difference.max(difference);
+                }
+            }
+            let mean_difference = difference_sum / (cpu_linear.len() * 3) as f64;
+            eprintln!(
+                "[smallpaint display parity] {tone_map:?}: mean={mean_difference:.4}/255 max={maximum_difference}/255 above_one={above_one}/{}",
+                cpu_linear.len()
+            );
+            assert!(
+                mean_difference < 0.5,
+                "smallpaint CPU/GPU 显示口径平均差过大：{mean_difference}/255"
+            );
+            assert!(
+                maximum_difference <= 8,
+                "smallpaint CPU/GPU 显示口径最大差过大：{maximum_difference}/255"
+            );
+        }
+    }
+
+    #[test]
     fn gpu_classic_display_clamps_subpixels_and_matches_cpu_display_reference() {
         let Some(test_gpu) = create_test_gpu() else {
             eprintln!("跳过 GPU 经典显示对拍测试：没有可用的 wgpu 适配器");
@@ -1314,6 +1462,30 @@ mod tests {
                 .iter()
                 .all(|pixel| pixel[3] == 1.0),
             "从 4 槽切回单槽后继续渲染，单槽缓冲应被正确重建"
+        );
+
+        // smallpaint 也用单槽：分别验证 单槽→经典 4 槽、经典 4 槽→smallpaint 单槽。
+        let smallpaint = crate::scene::library::find_builtin("smallpaint")
+            .expect("smallpaint 应存在")
+            .load();
+        renderer.set_scene(&smallpaint, width, height);
+        assert_eq!(renderer.sample_count(), 0, "切到 smallpaint 必须清空积累");
+        renderer.render_samples(3);
+        assert!(
+            renderer
+                .read_accumulation()
+                .iter()
+                .all(|pixel| pixel[3] == 3.0 && pixel[..3].iter().all(|v| v.is_finite())),
+            "smallpaint 应使用单槽累积且得到有限的样本"
+        );
+        renderer.set_scene(&classic, width, height);
+        renderer.render_samples(1);
+        assert!(
+            renderer
+                .read_accumulation()
+                .iter()
+                .all(|pixel| pixel[3] == 1.0),
+            "从 smallpaint 单槽切回经典 4 槽后，四槽缓冲应被正确重建"
         );
     }
 

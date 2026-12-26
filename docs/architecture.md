@@ -56,7 +56,7 @@
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
 | 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
-| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、16 个内置场景与两种追踪语义 | 不做求交、不接触 GPU |
+| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、17 个内置场景与三种追踪语义 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
@@ -148,7 +148,8 @@ radiance(ray, rng):
 ```
 
 上面是默认的 SmallptGPU 显式光采样语义（以及 `radiance` 的写法）。`tracer smallpt`
-的经典语义见 §4.5，其中经典模式的玻璃分支概率与权重有一处只为降低方差、期望不变的改动。
+的经典语义见 §4.5，其中经典模式的玻璃分支概率与权重有一处只为降低方差、期望不变的改动；
+`tracer smallpaint` 的绘画感 bug 语义见 §4.6，它不是无偏估计。
 
 ### 4.1 关键常量与规则
 
@@ -193,7 +194,8 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 ```
 
 **要使 CPU 与 GPU 对拍通过，两边必须按完全相同的顺序消耗随机数**（下面默认语义；
-`tracer smallpt` 的顺序见 §4.5）：
+`tracer smallpt` 的顺序见 §4.5；`tracer smallpaint` 在两次抖动后只抽一次 `next_u32`
+作为 Halton 起始下标，见 §4.6）：
 
 1. 显式模式：每个样本先 `next_signed()` 两次 → `(jitter_x, jitter_y)`；
 2. 进入 `radiance`；
@@ -318,7 +320,7 @@ f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不�
 
 #### 4.5.3 内置场景的作者/来源分组（`BuiltinOrigin`）
 
-16 个内置场景分为三组，`BuiltinScene.origin` 是唯一数据源，界面标题下、卡片悬停
+17 个内置场景分为四组，`BuiltinScene.origin` 是唯一数据源，界面标题下、卡片悬停
 和文档都用它（详细证据与逐项表见 [scenes.md](scenes.md)）：
 
 | 分组 | 数量 | 来源 |
@@ -326,6 +328,7 @@ f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不�
 | `BeasonSmallpt` | 1 | `smallpt_cornell`：Kevin Beason `smallpt.cpp` 的 `spheres[]` 原文（灯半径 600、`.999` 镜面、`fov 0.5135 rad`、`offset 140`） |
 | `BeasonExtraScenes` | 9 | `sky`…`forest` 等 8 个 `extraScenes.txt` 声明，外加 `vista_declaration` 声明对照（`vista` 本身按站点参考图重建） |
 | `BucciarelliSmallptGpu` | 6 | `cornell`、`simple`、`caustic`、`caustic3`、`cornell_large`、`complex`——David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包自带 `.scn` |
+| `ZsolnaiSmallpaint` | 1 | `smallpaint`——Károly Zsolnai-Fehér 的 smallpaint 绘画感场景（2010；2026-12-20 官方 GitHub 归档，MITNC-1.0） |
 
 **SmallptGPU/SmallptGPU2 不是 Kevin 的声明**：它们由 David Bucciarelli 编写，是基于
 smallpt 的社区 OpenCL 移植，Kevin 的 smallpt 主页在 Ports 栏链接它们。两个官方分发包
@@ -337,7 +340,8 @@ smallpt 的社区 OpenCL 移植，Kevin 的 smallpt 主页在 Ports 栏链接它
 
 `smallptGPU-Py`（旧文档写 smallpt-gpu-py）是本仓库作者 fjqz177 的 Python/OpenCL 移植版，
 用于行为参照，既不是 Kevin 的原文也不属于 Ports 栏；作者页上的 tokaspt、BSGP、
-JavaScript/Haskell/Swift 移植、smallpaint 等其余社区项目没有内置场景进入本软件。
+JavaScript/Haskell/Swift 移植没有内置场景进入本软件。smallpaint 自 2026-12-20 有官方
+GitHub 仓库后新增了第 17 个内置场景 `smallpaint`（见 §4.6），它不是 smallpt 的移植。
 
 #### 4.5.4 overlap 的持久噪点：玻璃分支权重与萤火虫
 
@@ -416,6 +420,91 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 `gpu_classic_display_clamps_subpixels_and_matches_cpu_display_reference`、
 `gpu_rebuilds_accumulation_layout_when_tracing_mode_changes`。
 
+### 4.6 smallpaint 绘画感语义（`tracer smallpaint`）
+
+2026-12-20，Károly Zsolnai-Fehér 把 2010 年的教学渲染器
+[smallpaint](https://github.com/twominutepapers/smallpaint) 放上了 GitHub。它的
+`smallpaint_painterly.cpp` 因为一个「美丽的 bug」得到油画般的笔触；README 点名前两条，
+但在原来的代码里，未归一化方向还会引发第三个重要后果。本版把这套行为完整地保留成
+第三种 [`TracingMode::SmallpaintPainterly`]，只在 `tracer smallpaint` 时启用，**不是**
+无偏的路径追踪，也不改动默认两种 smallpt 语义。
+
+#### 4.6.1 场景怎么迁进来
+
+`scenes/smallpaint.scn` 是原版 `smallpaint_painterly.cpp` 的 10 个图元：3 颗小球
+（镜面/玻璃/漫反射）、6 个白/红/绿平面、1 颗半径 `0.0001`、发光 120 的点光源。原版
+把 x 轴当竖直方向、相机在原点看向 `-Z`；场景旋转成项目的 `+Y` 朝上
+（`X=原 y, Y=原 -x, Z=原 z`），颜色、半径、坐标关系逐项保留。6 个平面没有对应的
+场景格式，因此用中心在房间外、半径 10000 的巨型球近似；原图是 900×900 正方形，旧式
+FOV 刻度 `fov 114.59156`（2 rad）在正方形下对应原版 `tan(π/4)=1` 的 90° 水平视场
+（默认 960×720 时垂直仍是 90°，水平会宽出约 1/3；想对齐原作构图可改成 900×900），
+`offset 0`。
+
+smallpaint 原版的 `Plane::intersect` 与方向长度无关；但如果把墙做成球、又套用原版
+「方向是单位向量」的球面求交，非单位方向会让巨型球的行为完全偏离原平面。因此
+`smallpaint_intersect_scene` / WGSL 的 `smallpaint_intersect_scene` 对**半径 ≥ 1000**
+的球改用切平面：`n = -normalize(center)`、`n·p + (|center|-radius) = 0`，法线直接取
+`n`；其余球仍走原版球面求交。阈值规则只属于 smallpaint 模式（其它模式仍按原球面
+求交），是「球体格式承载原版平面场景」的桥；推荐只用内置 `smallpaint` 场景体验。
+
+#### 4.6.2 刻意保留的采样错误
+
+1. **两个 Halton 维度变成同一条对角线。** 原版 `hal.number(0,2); hal2.number(0,2);`
+   对两个维度都从 base 2、下标 0 开始，而且每次漫反射同步 `next()`。于是
+   `u1 == u2`，`hemisphere(u1,u2)` 的二维低差异序列退化成一条曲线。CPU 的
+   `radical_inverse_base2`（[`src/sampling.rs`](../src/sampling.rs)）与 WGSL 同名函数
+   都用 `reverseBits(index) / 2³²` 生成同一个值。
+2. **半球样本没有转进法线坐标系，也不归一化。** 原版 `hemisphere` 返回局部 +Z 半球里
+   的单位向量，随后直接 `ray.d = N + hemisphere(...)`。这一方向既不围绕 N 旋转，也
+   不再单位化；`cost = ray.d·N` 被原样当权重。
+3. **非单位方向让原版求交「假命中」。** 原版 `Sphere::intersect` 的
+   `b = 2(op·d), disc = b²-4c, t=(-b±√disc)/2` 偷偷假设了 `a=d·d=1`。正常的相机射线
+   在构造时归一化过，所以平时没事；但 bug #2 绕过了构造函数。`|d|>1` 时判别式会被
+   `b²` 放大，本来不穿过球的射线也会得到正根——半径 0.0001 的点光源因此被「命中」很多次，
+   形成大片亮斑。原版 `Sphere::normal` 的 `(p−c)/r` 也不再是单位法线，后续反射/折射
+   同样被扭曲。本版 CPU 的 `smallpaint_intersect_sphere` 与 WGSL 版逐句保留这些公式
+   （包括 `t > 1e-4`）。
+4. **路径规则也照抄。** 不做直接光采样；任何命中都先加 `emission × 2`（没有吞吐量门控，
+   递归的每一层都加）；漫反射权重是 `cost × color × 0.1`（魔法系数 0.1）；镜面
+   不乘物体颜色；玻璃永远只折射（IOR 1.9，没有菲涅耳选择，无透射解直接结束）；
+   硬上限 20 次表面命中，没有俄罗斯轮盘赌。原版递归改成带 `weight` 的迭代循环，权重
+   语义等价。
+
+#### 4.6.3 可复现的改动与显示
+
+原版 `#pragma omp parallel for ... firstprivate(hal, hal2)` 的 Halton 状态会跨像素/
+样本一直累积，结果随线程调度漂移；本版在每样本开头只抽一次 `rng.next_u32()` 作为
+Halton 起始下标（相机抖动已经先消耗两次），每次漫反射 `wrapping_add(1)`。这样保留了
+「同一 base-2 序列、两个坐标永远相等、逐层推进」的核心，又让 CPU 与 GPU 的 RNG 顺序
+一致、同种子可复现。原版用 double、本版用 f32，所以不承诺逐像素复刻原图。64×48×4 spp
+的 CPU/GPU 对拍 `gpu_and_cpu_agree_for_smallpaint_painterly_statistically` 实测
+relative L1 ≈ 7.48e-5、相关 0.999998；其它回归见 `smallpaint_*` 单元测试。
+因此这是**可复现的近似改编**而不是逐像素复制：原版每线程跨样本持久推进的 Halton 相位
+被换成了每样本 PCG 起点，笔触的具体形态会不同；保留的是「相关维度 + 该 bug 族」的机制。
+相机抖动仍是项目统一的像素中心 ±0.5 px（原版是 `RND/700` 的 NDC 偏移），
+远平面初值用 `1e20`（原版 `1e9`）；这些是保持本项目随机数契约的轻微改编。
+
+原版对浮点通道做 0–255 的截断后直接 `(int)` 写进 PPM，没有色调映射。本版的累积仍走
+同一条 `vec4(xyz 总和, w 计数)` 单槽路径（只有经典模式用 4 个子像素槽），但
+`radiance_smallpaint_painterly` / `radiance_smallpaint` 在返回前统一除以
+`SMALLPAINT_DISPLAY_DIVISOR = 255`。因此默认显示管线会把原作的 0–255 换成 0–1：
+右侧点「原作显示（Gamma 1.0）」会设为 Clamp / EV 0 / Gamma 1.0，此时显示几乎就是原作的
+直接截断观感（只差 8 位量化的舍入方式）；留着默认 Gamma 2.2 也能看，只是更亮更粉。渲染器只改当前
+`scene.tracing_mode`，因此仍由 `history.track` → `sync_after_ui` 统一清累积/重建布局，
+撤销也可恢复。
+
+同一轮还修正了 CPU `render_reference_display` 的一个既有显示口径问题：之前它对
+**所有**模式都先 `clamp` 每个槽的均值。非经典模式只有一个槽，这会把 >1 的均值提前
+压到 1，导致 CPU `C` 快照的 Reinhard / ACES 与 GPU `present`（先 tone map、最后
+clamp）不一致。现在只有经典 smallpt 走「子像素先 clamp 再按计数平均」，显式与
+smallpaint 直接返回 raw mean；新增 `display_reference_does_not_preclamp_non_classic_modes`
+和 `gpu_smallpaint_display_matches_cpu_for_clamp_and_reinhard` 回归测试
+（Clamp / Reinhard 的平均差约 0.03/255、最大 1/255）。
+
+**许可边界。** smallpaint 衍生部分遵循上游的 MITNC-1.0（MIT + NO CLAUDE）而非本项目
+的纯 MIT，详见 [`LICENSES/README.md`](../LICENSES/README.md)。由于原版把「bug」本身当作
+教学材料，这里的 fidelity 目标就是保留错误；报告「画面不符合真实光照」不是缺陷。
+
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
 `src/render/gpu.rs` 里的 `GpuRenderer` 拥有全部 GPU 资源和同步逻辑。
@@ -427,7 +516,7 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 | 0 | `globals: Globals` | uniform buffer | 48 B | `UNIFORM \| COPY_DST` |
 | 1 | `camera: GpuCamera` | uniform buffer | 64 B | `UNIFORM \| COPY_DST` |
 | 2 | `spheres: array<GpuSphere>` | storage buffer（只读） | 48 B × N（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
-| 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 显式 16 B × W×H；经典 64 B × W×H（2×2 四槽） | `STORAGE \| COPY_SRC \| COPY_DST` |
+| 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 显式与 smallpaint 16 B × W×H；经典 64 B × W×H（2×2 四槽） | `STORAGE \| COPY_SRC \| COPY_DST` |
 | 4 | `display_texture` | storage texture | `rgba8unorm`，W×H，`write` | `STORAGE_BINDING \| TEXTURE_BINDING \| COPY_SRC` |
 | 5 | `light_indices: array<u32>` | storage buffer（只读） | 4 B × L（发光球下标，升序；至少 1 个占位） | `STORAGE \| COPY_DST` |
 | 6 | `df_zero_source: array<u32>` | storage buffer（只读） | 1 个 u32，创建后写 0 | `STORAGE \| COPY_DST` |
@@ -471,7 +560,7 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 | 24 | `tone_map: u32` | 0 Clamp / 1 Reinhard / 2 ACES |
 | 28 | `exposure_ev: f32` | 曝光（EV） |
 | 32 | `gamma: f32` | Gamma（≥ 0.05） |
-| 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 |
+| 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 / 2 smallpaint 绘画感 |
 | 40 | `light_count: u32` | `light_indices` 里的条目数（发光球个数） |
 | 44 | `_pad: u32` | 对齐留白到 48 B（恒写 0，只保持布局；不再是 `df_guard` 的零来源） |
 
@@ -492,14 +581,16 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
             color = radiance_classic(ray.origin, ray.direction, &rng)
             slot = idx * 4 + (s & 3)
             accumulation[slot] += vec4(color, 1.0)          // xyz 总和, w 计数
-    else:                                      // 显式：单槽
+    else:                                      // 显式 / smallpaint：单槽
         acc = accumulation[idx]
         for k in 0..globals.samples_to_add:
             s = globals.sample_index + k
             rng = Rng(seed_for_pixel(globals.seed, idx, s))
             jx = rng_next_signed(&rng); jy = rng_next_signed(&rng)
             ray = camera_ray(gid.x, gid.y, jx, jy)
-            color = radiance(ray.origin, ray.direction, &rng)
+            color = globals.tracing_mode == 2
+                    ? radiance_smallpaint(ray.origin, ray.direction, &rng)
+                    : radiance(ray.origin, ray.direction, &rng)
             acc = vec4(acc.xyz + color, acc.w + 1.0)
         accumulation[idx] = acc
 
@@ -622,6 +713,10 @@ sequenceDiagram
 **简单数值编辑不经过 Action**——egui 控件直接改 `scene` / `settings`，而 `sync_after_ui`
 用 `Scene ==` 自动发现变化，统一做「记历史 → 上传 GPU → 清累积」。
 这避免了「某控件忘了调用 notify」这类经典 bug。
+右侧「路径追踪器」的三个选项也直接改 `scene.tracing_mode`（不新增 Action）；
+`gpu.upload_scene` 发现 `tracing_mode` 从经典 4 槽变到 1 槽时会重建累积缓冲，
+从显式/绘画感切到经典时反之。界面里的「载入 smallpaint 原作场景」走 `LoadBuiltin`，
+「原作显示（Gamma 1.0）」只改 `settings.tone_map / exposure_ev / gamma`，不丢样本。
 
 ### 6.4 撤销 / 重做
 
@@ -745,14 +840,15 @@ egui 临时数据里）。
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
-  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十六个内置场景逐个冒烟渲染；overlap 的经典语义
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十七个内置场景逐个冒烟渲染；overlap 的经典语义
   CPU/GPU 对拍（本机 64×48×4：relative L1 ≈ 3.88e-4、相关 0.999979）；sky 的巨型球经典对拍
   （relative L1 ≈ 4.00e-4、相关 0.999999，同时验证 WGSL 的 `Df`、`df_guard` 与逐球自交保护）；
   `smallpt_cornell` 的经典显示口径对拍（32×24×8：GPU `read_display_linear`、CPU
   `render_reference_display` 与显示纹理平均差 0.002/255，且约 1/3 像素被子像素 clamp 改变）；
   在显式 1 槽 ↔ 经典 4 槽之间切换并继续采样、三盏灯之间夹着不发光球的多光源对拍
   （relative L1 ≈ 9e-5、相关 0.999999），专门钉住 `light_indices` 的顺序；接缝与 tent 采样的
-  单元回归测试见 §4.5.6。
+  单元回归测试见 §4.5.6。smallpaint 的 64×48×4 spp 对拍（relative L1 ≈ 7.48e-5、相关
+  0.999998）覆盖新分支的假命中、权重、法线长度与 Halton 起点顺序。
 
 ## 8. 与 C++ 原版的对应表
 
@@ -796,11 +892,11 @@ egui 临时数据里）。
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
 | 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
-| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、16 个内置场景的球数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值 |
-| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
-| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
+| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、17 个内置场景的球数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值 |
+| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays` |
+| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 16 个状态的注入事件 + 截图（见 README） |
+| 真实窗口验收 | `examples/gui_qa.rs` | 17 个状态的注入事件 + 截图（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 
@@ -813,7 +909,7 @@ egui 临时数据里）。
 3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
    可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
    `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
-4. 界面场景网格按 2 列布局自动排列（当前 16 个正好 8 行；场景页有滚动区）；
+4. 界面场景网格按 2 列布局自动排列（当前 17 个排成 9 行；场景页有滚动区）；
 
 ### 9.2 添加一种材质 / 改算法
 

@@ -179,7 +179,7 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
             ui.label(RichText::new("算法血统").size(font::BODY).strong().color(TEXT));
             widgets::hint(
                 ui,
-                "Kevin Beason 的 smallpt（2008）→ David Bucciarelli 的 SmallptGPU/SmallptGPU2（2009）→ 本仓库作者的 smallptGPU-Py → 本项目。内置场景按作者分组：Kevin 的 smallpt.cpp 原版、Kevin 的 extraScenes.txt、以及 SmallptGPU 社区移植示例（docs/scenes.md）。原版与移植版都采用 MIT 许可证，署名见仓库 LICENSE。",
+                "Kevin Beason 的 smallpt（2008）→ David Bucciarelli 的 SmallptGPU/SmallptGPU2（2009）→ 本仓库作者的 smallptGPU-Py → 本项目。内置场景按作者分组：Kevin 的 smallpt.cpp 原版、Kevin 的 extraScenes.txt、SmallptGPU 社区移植示例，以及 Károly Zsolnai-Fehér 的 smallpaint 绘画感场景（docs/scenes.md）。smallpaint 部分采用 MITNC-1.0，其余采用 MIT；署名见 LICENSES/ 与 README。",
             );
             ui.add_space(6.0);
 
@@ -189,6 +189,7 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
                 "• 与 GPU 同构的 CPU 参考实现：教学、自动测试与统计对照都用它；两者的随机数顺序严格一致。",
                 "• 全新 egui 中文界面：场景卡片、球体编辑器、相机控制、色调映射、性能统计、PNG 导出、内置运行日志与快捷键帮助。",
                 "• 保留原版算法：EPSILON 0.01、最多 7 次表面交互、45° 平面缩放、Gamma 2.2、玻璃折射率 1.5、DIFF 直接光采样。",
+                "• 路径追踪器可切换：显式光采样 / 原版 smallpt / smallpaint 绘画感（有意复刻相关 Halton、未旋转未归一化半球采样等 bug，不是无偏渲染）。",
             ] {
                 ui.label(RichText::new(line).size(font::SMALL).color(TEXT));
             }
@@ -202,7 +203,10 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
             ui.add_space(6.0);
 
             ui.label(
-                RichText::new(format!("版本 {} · MIT License", env!("CARGO_PKG_VERSION")))
+                RichText::new(format!(
+                    "版本 {} · MIT License · smallpaint 部分 MITNC-1.0",
+                    env!("CARGO_PKG_VERSION")
+                ))
                     .size(font::SMALL)
                     .color(TEXT_MUTED),
             );

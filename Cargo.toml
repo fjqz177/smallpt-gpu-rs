@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "用 Rust 重写的 SmallptGPU 教学级路径追踪演示：wgpu 计算着色器 + egui 中文界面"
-license = "MIT"
+license = "MIT AND LicenseRef-MITNC-1.0"
 readme = "README.md"
 keywords = ["path-tracing", "wgpu", "ray-tracing", "egui", "smallpt"]
 categories = ["graphics", "rendering"]
@@ -35,7 +35,7 @@ winresource = { version = "0.1.34", default-features = false, features = ["toml"
 ProductName = "Smallpt GPU · Rust 路径追踪实验室"
 FileDescription = "SmallptGPU 教学级路径追踪器的 Rust 重写：wgpu 计算着色器 + egui 中文界面"
 CompanyName = "smallpt-gpu-rs contributors"
-LegalCopyright = "MIT License · 基于 Kevin Beason 的 smallpt 与 David Bucciarelli 的 SmallptGPU2"
+LegalCopyright = "MIT License (smallpaint 部分: MITNC-1.0) · 基于 Kevin Beason 的 smallpt、David Bucciarelli 的 SmallptGPU2 与 Károly Zsolnai-Fehér 的 smallpaint"
 OriginalFilename = "smallpt-gpu-rs.exe"
 
 [dev-dependencies]

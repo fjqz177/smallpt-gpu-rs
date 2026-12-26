@@ -54,7 +54,10 @@ use std::thread;
 use crate::camera::CameraBasis;
 use crate::math::{Ray, Vec3};
 use crate::rng::{Rng, seed_for_pixel};
-use crate::sampling::{sample_cosine_hemisphere, sample_uniform_sphere};
+use crate::sampling::{
+    radical_inverse_base2, sample_cosine_hemisphere, sample_uniform_sphere,
+    smallpaint_correlated_hemisphere,
+};
 use crate::scene::{Material, Scene, Sphere, TracingMode};
 
 /// 光线与表面相交时允许的最近距离，沿用原版的 `EPSILON 0.01`。
@@ -78,6 +81,30 @@ pub const MAX_DEPTH: u32 = 6;
 
 /// 玻璃的折射率（原版写死 `nt = 1.5`，外部介质 `nc = 1.0`）。
 pub const GLASS_IOR: f32 = 1.5;
+
+/// smallpaint 原作递归的硬上限：`if (depth >= 20) return`。
+pub const SMALLPAINT_MAX_HITS: u32 = 20;
+/// smallpaint painterly 版写死的折射率（`params["refr_index"] = 1.9`）。
+pub const SMALLPAINT_IOR: f32 = 1.9;
+/// smallpaint 自己的 `eps = 1e-4`（平面与球求交共用）。
+pub const SMALLPAINT_EPSILON: f32 = 1.0e-4;
+/// 半径不小于这个值的球体在 smallpaint 模式里按「房间平面」处理。
+///
+/// smallpaint 原作的墙是六个平面；本项目的场景格式只有球体，所以内置
+/// `scenes/smallpaint.scn` 用半径 10000 的巨型球近似它们。若沿用原版「假设方向是
+/// 单位向量」的球面求交，巨型球并不会等价于平面（未归一化的方向会得到完全不同
+/// 的判别式）。因此 smallpaint 内核把半径 ≥ 1000 的球换成它的切平面来求交与取法线，
+/// 正好还原原版 `Plane::intersect` / `Plane::normal` 的语义。普通 smallpt 路径不使用
+/// 这条规则，仍走它们原本的球面求交。
+pub const SMALLPAINT_PLANE_RADIUS: f32 = 1000.0;
+/// 原版每命中一次都把 `emission` 乘 2 直接加到结果里（没有吞吐量、也不门控）。
+pub const SMALLPAINT_EMISSION_SCALE: f32 = 2.0;
+/// 原版漫反射权重里的魔法系数：`cost * color * 0.1`。
+pub const SMALLPAINT_DIFFUSE_SCALE: f32 = 0.1;
+/// 原版直接把 0–255 的浮点值写进 PPM；本项目的显示管线从 `[0, 1]` 开始，所以统一除以 255。
+/// Gamma 调成 1.0 并使用 Clamp 色调映射时，显示结果与原作的直接截断输出只差 8 位量化
+/// 的舍入方式（本项目 +0.5，原版直接截断，通常 ≤1 级）。
+pub const SMALLPAINT_DISPLAY_DIVISOR: f32 = 255.0;
 
 /// 「光线打到了哪个球、距离多远」。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -414,6 +441,7 @@ pub fn radiance(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
     match scene.tracing_mode {
         TracingMode::ExplicitLights => radiance_explicit_lights(scene, start_ray, rng),
         TracingMode::ClassicSmallpt => radiance_classic_smallpt(scene, start_ray, rng),
+        TracingMode::SmallpaintPainterly => radiance_smallpaint_painterly(scene, start_ray, rng),
     }
 }
 
@@ -635,6 +663,166 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
     }
 }
 
+/// smallpaint（原版 painterly bug 版）的路径追踪内核。
+///
+/// 这不是一个正确的蒙特卡洛积分器，而是对 Károly Zsolnai-Fehér 的
+/// `smallpaint_painterly.cpp` 的忠实复刻（2010；2026-12-20 官方公开）。和本项目另外
+/// 两条语义相比，它刻意保留以下「错误」：
+///
+/// 1. **两个 Halton 维度共用同一个 base-2 序列**：局部半球的 `u1 == u2`，二维低差异
+///    采样塌缩成一条对角线。这里用 PCG 给路径选一个起始下标，每次漫反射 +1（原因见
+///    [`radical_inverse_base2`]）。
+/// 2. **没有把半球样本转进法线坐标系**：`direction = normal + local`，直接相加；
+///    也不归一化。小球的法线朝外、墙面巨型球的法线朝房间里，方向分布会随法线方向
+///    扭曲成彩色笔触；后续的余弦权重、反射和折射都会继承这个偏差。
+/// 3. **不使用直接光采样**：命中发光球时直接加 `emission * 2`（递归的每一层都加），
+///    光路还会继续弹射；镜面不乘物体颜色、玻璃永远只折射、没有菲涅耳选择。
+/// 4. **硬深度 20**（原版 `if (depth >= 20) return`）；没有俄罗斯轮盘。
+///
+/// 权重 `weight` 是把原版递归改成迭代后的等价物：漫反射分支乘 `cost * color * 0.1`，
+/// 镜面/折射分支保持权重不变。和原版一样，数值最终除以 [`SMALLPAINT_DISPLAY_DIVISOR`]，
+/// 让默认的显示管线可以直接使用；把 Gamma 设为 1.0 时与原作直接写 PPM 的观感一致。
+///
+/// 原版逐线程持久的 Halton 状态会受 OpenMP 调度影响；本实现在每个样本开头只消耗
+/// `rng.next_u32()` 作为 Halton 起始下标，之后不再消耗随机数，CPU/GPU 的消耗顺序一致。
+/// 这是对上游 smallpaint 的衍生实现，许可见 `LICENSES/README.md`（MITNC-1.0）。
+fn radiance_smallpaint_painterly(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
+    let mut halton_index = rng.next_u32();
+    let mut ray = start_ray;
+    let mut total = Vec3::ZERO;
+    let mut weight = Vec3::ONE;
+    let mut depth = 0_u32;
+
+    while depth < SMALLPAINT_MAX_HITS {
+        let Some(hit) = smallpaint_intersect_scene(scene, &ray) else {
+            break;
+        };
+        let object = &scene.spheres[hit.index];
+        let hit_point = ray.at(hit.t);
+        // 原版的 Sphere::normal 是 (p - c) / r，不归一化；未归一化方向导致的「假命中」
+        // 处 hit_point 根本不在球面上，normal 的长度也就不是 1。这里必须忠实保留。
+        let normal = if object.radius >= SMALLPAINT_PLANE_RADIUS {
+            (-object.center).normalize()
+        } else {
+            (hit_point - object.center) / object.radius
+        };
+
+        // 原版在进入任何材质分支之前都执行：clr += Vec(emission) * 2。
+        // 这里用 weight 表达「祖先的漫反射权重」：原版递归在回溯时才乘这些权重，
+        // 迭代写法在当前层把同一份权重乘给 emission 即可。
+        total += weight * object.emission * SMALLPAINT_EMISSION_SCALE;
+
+        match object.material {
+            Material::Diffuse => {
+                halton_index = halton_index.wrapping_add(1);
+                let u = radical_inverse_base2(halton_index);
+                let local = smallpaint_correlated_hemisphere(u);
+                // 关键 bug：不转正交基，也不归一化。
+                let new_direction = normal + local;
+                let cost = new_direction.dot(normal);
+                weight *= object.color * (cost * SMALLPAINT_DIFFUSE_SCALE);
+                ray = Ray::new(hit_point, new_direction);
+            }
+            Material::Specular => {
+                let cost = ray.direction.dot(normal);
+                let reflected = ray.direction - normal * (2.0 * cost);
+                // 原版反射分支里调用了 .norm()，但不乘物体颜色。
+                ray = Ray::new(hit_point, reflected.normalize());
+            }
+            Material::Refractive => {
+                // 照抄 smallpaint_painterly.cpp 的折射分支：没有菲涅耳选择，只走折射；
+                // 无透射解时直接结束（连反射都不加）。n 被连续取了两次倒数，故意保留。
+                let mut n = SMALLPAINT_IOR;
+                let mut n_normal = normal;
+                if n_normal.dot(ray.direction) > 0.0 {
+                    n_normal = -n_normal;
+                    n = 1.0 / n;
+                }
+                n = 1.0 / n;
+                let cost1 = -n_normal.dot(ray.direction);
+                let cost2 = 1.0 - n * n * (1.0 - cost1 * cost1);
+                if cost2 <= 0.0 {
+                    break;
+                }
+                let direction = ray.direction * n + n_normal * (n * cost1 - cost2.sqrt());
+                ray = Ray::new(hit_point, direction.normalize());
+            }
+        }
+        depth += 1;
+    }
+
+    total * (1.0 / SMALLPAINT_DISPLAY_DIVISOR)
+}
+
+/// smallpaint 原版的 `Sphere::intersect` 逐句翻译。
+///
+/// 原版的二次方程**假设射线方向是单位向量**，所以漏掉了 `a = d·d`：
+/// `disc = b² − 4c`、`t = (−b ± √disc) / 2`。正常情况下 camera 会在 `Ray` 构造时
+/// 归一化方向；但 smallpaint 的漫反射 bug 把 `ray.d = N + hemisphere(...)` 直接赋给
+/// 已有射线、绕过了构造函数。于是 `|d|` 不再为 1，这套单位假设的求交会产生大量
+/// 几何上并不存在的「假命中」——尤其把半径 0.0001 的点光源放大成画笔亮点。
+/// 这个函数刻意保留同一套错误公式（以及 `t > 1e-4` 的阈值）。
+#[inline]
+fn smallpaint_intersect_sphere(sphere: &Sphere, ray: &Ray) -> Option<f32> {
+    let op = ray.origin - sphere.center;
+    let b = 2.0 * op.dot(ray.direction);
+    let c = op.length_sq() - sphere.radius * sphere.radius;
+    let discriminant = b * b - 4.0 * c;
+    if discriminant < 0.0 {
+        return None;
+    }
+    let root = discriminant.sqrt();
+    let sol1 = -b + root;
+    let sol2 = -b - root;
+    if sol2 > SMALLPAINT_EPSILON {
+        Some(sol2 * 0.5)
+    } else if sol1 > SMALLPAINT_EPSILON {
+        Some(sol1 * 0.5)
+    } else {
+        None
+    }
+}
+
+/// 把大型「房间球」当作原版平面：`n = −normalize(c)`，`n·p + (|c| − r) = 0`。
+///
+/// 六个墙球的球心都在房间外，原点附近的房间一侧正是球的内侧；这个切平面与球面在
+/// 房间中心附近相切，并且不受射线方向长度的影响——和原版 `Plane::intersect` 一样。
+#[inline]
+fn smallpaint_intersect_plane(sphere: &Sphere, ray: &Ray) -> Option<f32> {
+    if sphere.radius < SMALLPAINT_PLANE_RADIUS {
+        return None;
+    }
+    let normal = (-sphere.center).normalize();
+    let offset = sphere.center.length() - sphere.radius;
+    let denominator = normal.dot(ray.direction);
+    if denominator == 0.0 {
+        return None;
+    }
+    let t = -(normal.dot(ray.origin) + offset) / denominator;
+    (t > SMALLPAINT_EPSILON).then_some(t)
+}
+
+/// smallpaint 版的最近命中：**从前往后**遍历（原版 `for x=0..size` + 严格小于，tie 取小下标），
+/// 大球用平面近似、小球用原版那套单位方向的球面求交。
+fn smallpaint_intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
+    let mut best_t = 1.0e20_f32;
+    let mut best_index = None;
+    for (index, sphere) in scene.spheres.iter().enumerate() {
+        let hit = if sphere.radius >= SMALLPAINT_PLANE_RADIUS {
+            smallpaint_intersect_plane(sphere, ray)
+        } else {
+            smallpaint_intersect_sphere(sphere, ray)
+        };
+        if let Some(t) = hit
+            && t < best_t
+        {
+            best_t = t;
+            best_index = Some(index);
+        }
+    }
+    best_index.map(|index| Hit { t: best_t, index })
+}
+
 /// 经典 smallpt 的 tent 滤波器抖动：输入两次随机数之一，返回 [-1, 1] 内的偏移。
 ///
 /// 原版 `smallpt.cpp` 用 `r = 2·u`，前半段取 `√r−1`、后半段取 `1−√(2−r)`。
@@ -816,9 +1004,11 @@ pub fn render_reference_parallel(
 
 /// 与屏幕显示口径一致的 CPU 参考图（线性空间、尚未做 EV / 色调映射 / 伽马）。
 ///
-/// 经典 smallpt 场景会先对每个 2×2 子像素的均值 clamp 到 `[0, 1]`，再按路径数加权平均；
-/// 显式模式没有子像素槽，结果与 [`render_reference`] 相同。CPU 参考快照与
-/// 16 位 PNG / HDR 导出都应该使用这个口径，才能和 GPU 显示纹理走同一条曲线。
+/// 只有经典 smallpt 场景会先对每个 2×2 子像素的均值 clamp 到 `[0, 1]`，再按路径数
+/// 加权平均；显式与 smallpaint 模式没有子像素槽，结果与 [`render_reference`] 相同。
+/// 这个区分很重要：如果先对整像素均值 clamp，Reinhard / ACES 的输入会被悄悄截掉，
+/// 与 GPU `present`（先 tone map、最后 clamp）不一致。CPU 参考快照与 16 位 PNG / HDR
+/// 导出都使用这个口径，才能和 GPU 显示纹理走同一条曲线。
 pub fn render_reference_display(
     scene: &Scene,
     width: u32,
@@ -828,7 +1018,13 @@ pub fn render_reference_display(
 ) -> Vec<Vec3> {
     render_slots(scene, width, height, samples, seed, false)
         .into_iter()
-        .map(|pixel| pixel.display_linear_mean())
+        .map(|pixel| {
+            if scene.tracing_mode == TracingMode::ClassicSmallpt {
+                pixel.display_linear_mean()
+            } else {
+                pixel.raw_mean(samples)
+            }
+        })
         .collect()
 }
 
@@ -842,7 +1038,13 @@ pub fn render_reference_parallel_display(
 ) -> Vec<Vec3> {
     render_slots(scene, width, height, samples, seed, true)
         .into_iter()
-        .map(|pixel| pixel.display_linear_mean())
+        .map(|pixel| {
+            if scene.tracing_mode == TracingMode::ClassicSmallpt {
+                pixel.display_linear_mean()
+            } else {
+                pixel.raw_mean(samples)
+            }
+        })
         .collect()
 }
 
@@ -1167,6 +1369,32 @@ mod tests {
         let raw = pixel.raw_mean(3);
         assert_near(raw.x, 18.25 / 3.0, 1.0e-5);
         assert_near(raw.clamp(0.0, 1.0).x, 1.0, 1.0e-6);
+    }
+
+    #[test]
+    fn display_reference_does_not_preclamp_non_classic_modes() {
+        // 非经典模式没有 2×2 子像素槽：显示口径必须与 raw_mean 相同，保留 >1 的值，
+        // 让后续 Reinhard / ACES 收到和 GPU present 一样的输入。
+        for scene in [
+            default_scene().load(),
+            crate::scene::library::find_builtin("smallpaint")
+                .unwrap()
+                .load(),
+        ] {
+            let (width, height, samples, seed) = (32_u32, 24_u32, 2_u32, 42_u32);
+            let raw = render_reference(&scene, width, height, samples, seed);
+            let display = render_reference_display(&scene, width, height, samples, seed);
+            assert_eq!(
+                raw, display,
+                "{:?} 模式不应在 tone map 前把均值 clamp 到 [0,1]",
+                scene.tracing_mode
+            );
+            assert!(
+                raw.iter().any(|color| color.max_component() > 1.0),
+                "{:?} 的测试样本应包含 >1 的亮度，否则验证不到预 clamp",
+                scene.tracing_mode
+            );
+        }
     }
 
     #[test]
@@ -1517,6 +1745,106 @@ mod tests {
         assert!(
             maximum < 8.0,
             "玻璃/镜面往返路径再次产生巨大样本（萤火虫）：max={maximum}"
+        );
+    }
+
+    #[test]
+    fn smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays() {
+        // 半径 1e-4 的点光源在 (0,0,-5)。方向与 -Z 夹角约 8.1°，几何上离球心
+        // 还有约 0.7 的距离；原版假设 |d|=1 的二次方程却会因为把方向放大 1.05 倍
+        // 而得到正判别式 → 假命中。这正是点光源能贡献大片亮斑的原因。
+        let light = Sphere::new(
+            Vec3::new(0.0, 0.0, -5.0),
+            0.0001,
+            Vec3::ONE,
+            Material::Diffuse,
+        );
+        let cos_theta = 0.99_f32;
+        let sin_theta = (1.0 - cos_theta * cos_theta).sqrt();
+        let unit = Vec3::new(sin_theta, 0.0, -cos_theta);
+
+        let unit_ray = Ray::new(Vec3::ZERO, unit);
+        assert!(intersect_sphere(&light, &unit_ray).is_none());
+        assert!(smallpaint_intersect_sphere(&light, &unit_ray).is_none());
+
+        let non_unit_ray = Ray::new(Vec3::ZERO, unit * 1.05);
+        assert!(
+            intersect_sphere(&light, &non_unit_ray).is_none(),
+            "把 a=d·d 算进去后，这是一条几何上不命中的射线"
+        );
+        assert!(
+            smallpaint_intersect_sphere(&light, &non_unit_ray).is_some(),
+            "smallpaint 的单位方向假设应把这条射线误判为命中点光源"
+        );
+    }
+
+    #[test]
+    fn smallpaint_giant_room_spheres_keep_original_plane_semantics() {
+        // 背墙：原来 smallpaint 的 Plane(5.5,(0,0,1)) 即 z=-5.5。
+        // 巨型球 c=(0,0,-10005.5), r=10000 的切平面是 z=-5.5。
+        let back_wall = Sphere::new(
+            Vec3::new(0.0, 0.0, -10005.5),
+            10000.0,
+            Vec3::ONE,
+            Material::Diffuse,
+        );
+        for direction in [
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(0.1, 0.2, -1.0),
+            Vec3::new(0.3, -0.4, -3.0), // 非单位方向（小画家 bug 之后的方向）
+        ] {
+            let ray = Ray::new(Vec3::ZERO, direction);
+            let t = smallpaint_intersect_plane(&back_wall, &ray).expect("应命中背墙平面");
+            let point = ray.at(t);
+            assert!(
+                (point.z + 5.5).abs() < 1.0e-5,
+                "平面应始终是 z=-5.5: {point:?}"
+            );
+            assert!(t > 0.0);
+        }
+        assert!(smallpaint_intersect_plane(&back_wall, &Ray::new(Vec3::ZERO, Vec3::Z)).is_none());
+        assert!(
+            smallpaint_intersect_plane(&back_wall, &Ray::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn smallpaint_builtin_scene_renders_lit_finite_values() {
+        let scene = crate::scene::library::find_builtin("smallpaint")
+            .expect("smallpaint 应存在")
+            .load();
+        assert_eq!(scene.tracing_mode, TracingMode::SmallpaintPainterly);
+        assert_eq!(scene.spheres[9].radius, 0.0001, "点光源半径应忠于原版");
+        let image = render_reference(&scene, 32, 24, 2, 2026);
+        let mut sum = 0.0_f64;
+        for color in &image {
+            assert!(color.is_finite(), "smallpaint 渲染出现非有限值: {color:?}");
+            sum += f64::from(color.x + color.y + color.z) / 3.0;
+        }
+        let mean = sum / image.len() as f64;
+        eprintln!("[smallpaint cpu] mean={mean:.4}");
+        assert!(
+            mean > 0.1,
+            "smallpaint 场景不应全黑（假命中让点光源亮起来），均值 {mean}"
+        );
+        assert!(mean < 2.0, "smallpaint 均值高得离谱，可能权重发散: {mean}");
+    }
+
+    #[test]
+    fn smallpaint_path_consumes_only_one_random_word_for_its_halton_offset() {
+        let scene = crate::scene::library::find_builtin("smallpaint")
+            .unwrap()
+            .load();
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+        let mut actual = Rng::new(99);
+        let mut expected = Rng::new(99);
+        let _ = expected.next_u32(); // radiance_smallpaint_painterly 只抽这一个起始下标
+        let _ = radiance(&scene, ray, &mut actual);
+        assert_eq!(
+            actual.next_u32(),
+            expected.next_u32(),
+            "路径内必须只消耗一次随机字，其余全由 Halton 下标决定"
         );
     }
 }

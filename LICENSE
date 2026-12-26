@@ -1,5 +1,10 @@
 MIT License
 
+Scope note: smallpaint-derived portions of this repository are licensed under
+the MIT + NO CLAUDE License (MITNC-1.0), not the MIT grant below. See
+LICENSES/README.md and LICENSES/MITNC-1.0.txt. The MIT license below applies
+to the remaining portions.
+
 Copyright (c) 2026 smallpt-gpu-rs contributors
 Copyright (c) 2009 David Bucciarelli
 Copyright (c) 2008 Kevin Beason
@@ -21,4 +26,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-

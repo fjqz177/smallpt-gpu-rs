@@ -1,9 +1,10 @@
 # 内置场景来源
 
 这份文档回答一个容易被界面里的「原版」二字搞混的问题：**每个内置场景到底是谁写的？**
-结论是：16 个内置场景里，10 个来自 Kevin Beason 本人的材料（`smallpt.cpp` 的 1 个 +
+结论是：17 个内置场景里，10 个来自 Kevin Beason 本人的材料（`smallpt.cpp` 的 1 个 +
 `extraScenes.txt` 的 8 个场景 + vista 的声明对照 1 个），另外 6 个来自 David Bucciarelli
-的 SmallptGPU / SmallptGPU2——那是 Kevin 主页 Ports 栏里链接的**社区 OpenCL 移植项目**。
+的 SmallptGPU / SmallptGPU2——那是 Kevin 主页 Ports 栏里链接的**社区 OpenCL 移植项目**；
+最后 1 个是 Károly Zsolnai-Fehér 的 **smallpaint 绘画感场景**（2026-12-20 官方公开仓库）。
 
 ## 总览
 
@@ -12,6 +13,7 @@
 | `BeasonSmallpt` | 1 | Kevin Beason，`smallpt.cpp` 自带的原始 Cornell Box | `smallpt_cornell` |
 | `BeasonExtraScenes` | 9 | Kevin Beason，`extraScenes.txt`（8 个场景 + vista 两版） | `sky`, `nightsky`, `island`, `vista`, `overlap`, `wada`, `wada2`, `forest`, `vista_declaration` |
 | `BucciarelliSmallptGpu` | 6 | David Bucciarelli，SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包 | `cornell`, `simple`, `caustic`, `caustic3`, `cornell_large`, `complex` |
+| `ZsolnaiSmallpaint` | 1 | Károly Zsolnai-Fehér，smallpaint 的 `smallpaint_painterly.cpp` | `smallpaint` |
 
 界面上，当前场景标题下、场景卡片的悬停提示里都会显示对应分组（如
 「Kevin Beason · extraScenes.txt」或「David Bucciarelli · SmallptGPU（社区移植）」）。
@@ -53,8 +55,9 @@ Kevin 的主页 <http://www.kevinbeason.com/smallpt/> 提供两份「作者原�
   用来做行为参照。它既不是 Kevin Beason 的原文，也不在 Kevin 主页的 Ports 栏里；
   内置场景没有从它引入。
 - Kevin 主页的 **Ports** 栏还列出 tokaspt、BSGP port、JavaScript port、Haskell port、
-  smallpaint、Swift port 等社区实现——这些项目**没有**内置场景。唯一进入内置库的
-  社区衍生项目是下一节的 SmallptGPU 系列。
+  smallpaint、Swift port 等社区实现。除 smallpaint 外，这些项目**没有**内置场景；
+  唯一进入内置库的社区衍生项目是下一节的 SmallptGPU 系列。smallpaint 在 2026-12-20
+  由原作者公开了 GitHub 官方仓库后，本版新增了它的一个场景（见下一节）。
 
 ## David Bucciarelli 的 SmallptGPU / SmallptGPU2（6 个）
 
@@ -87,11 +90,37 @@ implementations based on smallpt.”——它属于开源社区衍生项目，�
 | `extraScenes.txt` | `843be2acd42745fdd05fd026b4528c46d8215db49b8eff4b5fa65af13d8d0c7c` |
 | `smallpt.txt` | `43fcaca577824073f2ab384c0aa0fda5acdd57b6dee5041bdaa1d99a37f69fa1` |
 
+## Károly Zsolnai-Fehér 的 smallpaint（1 个）
+
+`smallpaint` 来自 [twominutepapers/smallpaint](https://github.com/twominutepapers/smallpaint)
+的 `smallpaint_painterly.cpp`（2010 年写成，2026-12-20 由作者首次发到 GitHub）。
+它是 TU Wien Rendering 课程的另一条教学渲染器支线，**不是** smallpt 的移植，也不是
+上面「社区贡献」里 Lucas Franca 的 Rust 版。仓库里的 `smallpt_fixed.cpp` 是去掉采样 bug
+后的版本，本版没有引入它。
+
+原场景由 3 颗小球（镜面、玻璃、漫反射）、6 个平面（红/绿侧墙与白色房间）、1 颗半径
+0.0001 的点光源组成，相机在原点看向 −Z。本项目只有球体格式，所以：
+
+- 颜色、半径、相机与材质照抄 `smallpaint_painterly.cpp`；
+- 原版平面换成切平面相同的半径 10000 巨型球（中心在房间外、法线朝房间里）；
+- 原版把 x 轴当竖直方向，本场景旋转成项目的 +Y 朝上（X=原 y、Y=原 −x、Z=原 z）；
+- 用旧式 FOV 刻度 `114.59156°`（2 rad）还原原版 90° 水平视场；`offset 0`。
+
+`tracer smallpaint` 会让 smallpaint 内核把半径 ≥ 1000 的「墙球」按切平面求交和取法线，
+其它球仍用原版假设单位方向的球面公式。**这是有意保留的 bug 模式**，不是无偏路径追踪：
+两个 Halton 维度完全相关、半球样本不旋转也不归一化，非单位方向还会让球面求交产生
+几何上不存在的假命中——半径 0.0001 的点光源能贡献大片亮斑，就是这些错误共同造成的。
+原理、对拍与观感设置（建议点界面里的「原作显示（Gamma 1.0）」）见
+[architecture.md](architecture.md) §4.6 与 [README](../README.md)。
+
+许可是 **MITNC-1.0（MIT + NO CLAUDE）**，不是纯 MIT；全文与覆盖文件见
+[`LICENSES/README.md`](../LICENSES/README.md)。
+
 ## 最容易搞混的一对：名叫 cornell 的默认场景
 
 默认打开、排第一的 **`cornell`（「康奈尔盒 · SmallptGPU 版」）不是** `smallpt.cpp` 原版！
 它来自 SmallptGPU 的 `scenes/cornell.scn`，被 David 改过相机、灯和镜面参数。原版由
-`smallpt_cornell` 单独提供（排在列表最后）。关键差别：
+`smallpt_cornell` 单独提供。关键差别：
 
 | 参数 | `cornell`（SmallptGPU） | `smallpt_cornell`（Kevin smallpt.cpp） |
 |---|---|---|

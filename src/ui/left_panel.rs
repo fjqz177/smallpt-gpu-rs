@@ -53,7 +53,7 @@ fn tabs(app: &mut SmallptApp, ui: &mut Ui) {
 // ============================================================================
 
 fn scene_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    // 场景从 6 个扩到 16 个（6 个 SmallptGPU + 9 个 extraScenes + 1 个 smallpt 原版）后，卡片列表变长；用滚动区保证
+    // 场景从 6 个扩到 17 个（6 个 SmallptGPU + 9 个 extraScenes + smallpt 原版 + smallpaint）后，卡片列表变长；用滚动区保证
     // 小窗口里也能看到底部说明。和 objects_tab 一样，外层滚动包住整页内容。
     egui::ScrollArea::vertical()
         .id_salt("scene_tab_scroll")
@@ -183,7 +183,7 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
         ui.add_space(2.0);
         widgets::hint(
             ui,
-            "来源分三组：6 个来自 David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包（Kevin 主页 Ports 栏链接的社区 OpenCL 移植，不是 Kevin 本人的声明）；9 个来自 Kevin Beason 的 extraScenes.txt（含 vista 的站点重建版与声明对照）；「smallpt 原版」才是 Kevin smallpt.cpp 自带的原始康奈尔盒。世界里只有球体——墙、地板和天花板都是巨型球面。切换内置场景会重置编辑历史与采样。",
+            "来源分四组：6 个来自 David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包（Kevin 主页 Ports 栏链接的社区 OpenCL 移植，不是 Kevin 本人的声明）；9 个来自 Kevin Beason 的 extraScenes.txt（含 vista 的站点重建版与声明对照）；「smallpt 原版」才是 Kevin smallpt.cpp 自带的原始康奈尔盒；最后的 smallpaint 是 Károly Zsolnai-Fehér 的绘画感 bug 教学场景（MITNC-1.0）。世界里只有球体——墙、地板和天花板都是巨型球面。切换内置场景会重置编辑历史与采样。",
         );
     });
 }
@@ -194,6 +194,17 @@ fn scene_stats(app: &SmallptApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         widgets::pill(ui, &format!("{total} 个球体"), TEXT);
         widgets::pill(ui, &format!("{lights} 个光源"), ACCENT);
+    });
+    ui.horizontal(|ui| {
+        widgets::pill(
+            ui,
+            app.scene.tracing_mode.label(),
+            if app.scene.tracing_mode == crate::scene::TracingMode::SmallpaintPainterly {
+                ACCENT
+            } else {
+                BLUE
+            },
+        );
     });
     ui.horizontal(|ui| {
         for material in Material::ALL {

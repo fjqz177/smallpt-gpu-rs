@@ -5,7 +5,7 @@
 //! ```text
 //! camera  ox oy oz  tx ty tz
 //! fov     degrees              （可选；省略时为 45）
-//! tracer  gpu | smallpt        （可选；省略时为 gpu）
+//! tracer  gpu | smallpt | smallpaint （可选；省略时为 gpu）
 //! offset  distance             （可选；射线起点前移距离，省略时为 0.1）
 //! size    n
 //! sphere  rad  px py pz  er eg eb  cr cg cb  material
@@ -18,7 +18,8 @@
 //! 45°，Kevin Beason 的 extraScenes 则沿用 smallpt 原版的 0.5135 rad ≈ 29.421383°。
 //! `tracer` 也是可选扩展：`gpu` 是默认的 SmallptGPU 显式光采样语义；`smallpt` 复刻
 //! Kevin Beason 原版 smallpt 的路径追踪语义（不使用直接光采样、发光不门控、俄罗斯轮盘），
-//! 供 `extraScenes` 这类为原版 smallpt 写的场景使用。`offset` 对应原版相机射线
+//! 供 `extraScenes` 这类为原版 smallpt 写的场景使用；`smallpaint` 选择 Károly Zsolnai-Fehér
+//! 的绘画感 bug 采样（见 [`TracingMode`]）。`offset` 对应原版相机射线
 //! `cam.o + d * 140` 里的 140（其它场景缺省 0.1）。三条可选行谁先谁后都可以。
 //!
 //! 相比原版的 `fscanf`，这里做了几件对学习者更友好的事：
@@ -217,7 +218,7 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
                 return Err(SceneParseError::at(
                     header_line,
                     format!(
-                        "tracer 需要且只能有 1 个名字（gpu 或 smallpt），实际有 {} 个参数",
+                        "tracer 需要且只能有 1 个名字（gpu、smallpt 或 smallpaint），实际有 {} 个参数",
                         tracer_tokens.len() - 1
                     ),
                 ));
@@ -225,10 +226,11 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
             tracing_mode = match tracer_tokens[1] {
                 "gpu" => TracingMode::ExplicitLights,
                 "smallpt" => TracingMode::ClassicSmallpt,
+                "smallpaint" => TracingMode::SmallpaintPainterly,
                 other => {
                     return Err(SceneParseError::at(
                         header_line,
-                        format!("未知的 tracer `{other}`（可用：gpu、smallpt）"),
+                        format!("未知的 tracer `{other}`（可用：gpu、smallpt、smallpaint）"),
                     ));
                 }
             };
@@ -521,6 +523,19 @@ mod tests {
     }
 
     #[test]
+    fn tracer_line_can_select_smallpaint_in_either_header_order() {
+        for header in [
+            "tracer smallpaint\nfov 114.59156",
+            "fov 114.59156\ntracer smallpaint",
+        ] {
+            let source = format!("camera 0 0 5 0 0 0\n{header}\nsize 0\n");
+            let scene = parse_scene(&source).unwrap();
+            assert_eq!(scene.tracing_mode, TracingMode::SmallpaintPainterly);
+            assert_eq!(scene.camera.fov_degrees, 114.59156);
+        }
+    }
+
+    #[test]
     fn offset_line_sets_the_camera_ray_advance() {
         let source = "camera 50 52 295.6 50 51.957388 294.6\n\
             fov 29.421383\ntracer smallpt\noffset 140\nsize 0\n";
@@ -557,7 +572,7 @@ mod tests {
         let error = parse_scene("camera 0 0 5 0 0 0\ntracer mystery\nsize 0\n").unwrap_err();
         assert_eq!(error.line, Some(2));
         assert!(error.message.contains("未知的 tracer `mystery`"));
-        assert!(error.message.contains("gpu、smallpt"));
+        assert!(error.message.contains("gpu、smallpt、smallpaint"));
     }
 
     #[test]

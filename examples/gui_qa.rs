@@ -5,7 +5,7 @@
 //!   由 `SmallptApp::qa_layout` / `qa_sphere_screen_position` 提供。面板宽度、字号或
 //!   窗口尺寸变化后不需要同步维护坐标；
 //! - 每一步注入事件后都用 `SmallptApp::qa_snapshot` **断言状态**（选中了哪颗球、
-//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 16 张 PNG。
+//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 17 张 PNG。
 //!
 //! 运行：`cargo run --release --example gui_qa`，退出码非零即有断言失败。
 
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use smallpt_gpu_rs::app::SmallptApp;
 use smallpt_gpu_rs::camera::Camera;
+use smallpt_gpu_rs::scene::TracingMode;
 
 /// 第几帧请求截图 → 文件名。
 const SCREENSHOTS: &[(u32, &str)] = &[
@@ -33,9 +34,10 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (432, "10_context_menu.png"),
     (510, "11_wheel_outside.png"),
     (638, "12_wheel_recovered.png"),
+    (760, "13_smallpaint.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 650;
+const CLOSE_AT_FRAME: u32 = 775;
 
 struct QaApp {
     inner: SmallptApp,
@@ -298,6 +300,29 @@ impl eframe::App for QaApp {
                     "三格向上滚轮应穿过前墙恢复缩远前的相机与室内后墙画面",
                 );
             }
+            648 => check(
+                snapshot.tracing_mode == TracingMode::SmallpaintPainterly,
+                frame,
+                "点击右侧「smallpaint」应切到绘画感追踪器并重采样",
+            ),
+            654 => check(
+                snapshot.scene_id == Some("smallpaint")
+                    && snapshot.tracing_mode == TracingMode::SmallpaintPainterly,
+                frame,
+                "点击「载入 smallpaint 原作场景」应切到 10 球绘画感场景",
+            ),
+            662 => check(
+                (snapshot.gamma - 1.0).abs() < 1.0e-6,
+                frame,
+                "点击「原作显示」应把 Gamma 设为 1.0（原作直接写 0–255）",
+            ),
+            764 => check(
+                snapshot.scene_id == Some("smallpaint")
+                    && snapshot.tracing_mode == TracingMode::SmallpaintPainterly
+                    && (snapshot.gamma - 1.0).abs() < 1.0e-6,
+                frame,
+                "smallpaint 体验状态应保持到截图之后",
+            ),
             _ => {}
         }
 
@@ -424,6 +449,23 @@ impl eframe::App for QaApp {
         }
         // 640 帧（最后一格滚轮后约 1.2 秒）等 egui 的 wheel 平滑完全送完，才能要求
         // 相机精确回到缩远前的位置；512 帧的断言只检查已经缩出外壳。
+
+        // ---------- smallpaint 绘画感入口 ----------
+        // 先在右侧「路径追踪器」点击 smallpaint，再点击出现的「载入 smallpaint 原作场景」
+        // 与「原作显示（Gamma 1.0）」。所有点击位置仍来自上一帧布局矩形。
+        if let Some((_, rect)) = layout
+            .tracing_mode_buttons
+            .iter()
+            .find(|(mode, _)| *mode == TracingMode::SmallpaintPainterly)
+        {
+            click_at(events, frame, 644, rect.center());
+        }
+        if let Some(rect) = layout.smallpaint_scene_button {
+            click_at(events, frame, 650, rect.center());
+        }
+        if let Some(rect) = layout.smallpaint_display_button {
+            click_at(events, frame, 658, rect.center());
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -438,7 +480,10 @@ impl eframe::App for QaApp {
             });
         }
         if self.frame == CLOSE_AT_FRAME - 1 {
-            eprintln!("[qa] 全部状态断言通过，16 张截图已写入 target/qa/");
+            eprintln!(
+                "[qa] 全部状态断言通过，{} 张截图已写入 target/qa/",
+                SCREENSHOTS.len()
+            );
         }
         if self.frame >= CLOSE_AT_FRAME {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

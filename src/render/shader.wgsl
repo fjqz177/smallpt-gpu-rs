@@ -18,6 +18,13 @@ const EPSILON: f32 = 0.01; // 与原版相同的最近交点下限
 const CLASSIC_EPSILON: f32 = 0.0001; // 原版 smallpt.cpp 的 eps：接缝处不能用 0.01
 const MAX_DEPTH: u32 = 6u; // depth = 0..=6，共 7 次表面命中
 const GLASS_IOR: f32 = 1.5;
+const SMALLPAINT_MAX_HITS: u32 = 20u;
+const SMALLPAINT_IOR: f32 = 1.9;
+const SMALLPAINT_EPSILON: f32 = 0.0001;
+const SMALLPAINT_PLANE_RADIUS: f32 = 1000.0;
+const SMALLPAINT_EMISSION_SCALE: f32 = 2.0;
+const SMALLPAINT_DIFFUSE_SCALE: f32 = 0.1;
+const SMALLPAINT_DISPLAY_DIVISOR: f32 = 255.0;
 
 // 与 Rust 里的 GpuSphere 一一对应，共 48 字节。
 // 注意 vec3<f32> 在 uniform/storage 里的对齐是 16 字节，所以每个 vec3 后面的
@@ -137,6 +144,18 @@ fn sample_cosine_hemisphere(normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<
     return normalize(
         u * (cos(r1) * r2s) + v * (sin(r1) * r2s) + w * sqrt(max(0.0, 1.0 - r2))
     );
+}
+
+// smallpaint 绘画感专用：两个 Halton 维度永远使用同一个 base-2 radical inverse。
+// 与 src/sampling.rs 的 radical_inverse_base2 / smallpaint_correlated_hemisphere 一致。
+fn radical_inverse_base2(index: u32) -> f32 {
+    return f32(reverseBits(index)) * 2.3283064e-10;
+}
+
+fn smallpaint_correlated_hemisphere(u: f32) -> vec3<f32> {
+    let r = sqrt(max(0.0, 1.0 - u * u));
+    let phi = 2.0 * PI * u;
+    return vec3<f32>(cos(phi) * r, sin(phi) * r, u);
 }
 
 // ============================================================================
@@ -358,6 +377,89 @@ fn intersect_scene_precise(
             best = t;
             id = i32(i);
         }
+    }
+    *best_t = best;
+    return id;
+}
+
+// smallpaint 的原版 Sphere::intersect 逐句翻译。原版假设 direction 是单位向量，
+// 漏掉了二次项系数 a=d·d；smallpaint 的漫反射 bug 把非单位方向直接塞回射线，
+// 于是这些「单位假设」的假命中成了绘画感的一部分（尤其会放大半径 1e-4 的点光源）。
+// 与 cpu.rs 的 smallpaint_intersect_sphere 一致。
+fn smallpaint_intersect_sphere(
+    center: vec3<f32>,
+    radius: f32,
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+) -> f32 {
+    let op = origin - center;
+    let b = 2.0 * dot(op, direction);
+    let c = dot(op, op) - radius * radius;
+    let discrim = b * b - 4.0 * c;
+    if (discrim < 0.0) {
+        return 0.0;
+    }
+    let root = sqrt(discrim);
+    let sol1 = -b + root;
+    let sol2 = -b - root;
+    if (sol2 > SMALLPAINT_EPSILON) {
+        return sol2 * 0.5;
+    }
+    if (sol1 > SMALLPAINT_EPSILON) {
+        return sol1 * 0.5;
+    }
+    return 0.0;
+}
+
+// 半径 >= 1000 的「房间球」按它的切平面求交：n = -normalize(center)、
+// 平面方程 n·p + (|center| - radius) = 0。与 cpu.rs 的 smallpaint_intersect_plane 一致。
+fn smallpaint_intersect_plane(
+    center: vec3<f32>,
+    radius: f32,
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+) -> f32 {
+    if (radius < SMALLPAINT_PLANE_RADIUS) {
+        return 0.0;
+    }
+    let n = normalize(-center);
+    let offset = length(center) - radius;
+    let denom = dot(n, direction);
+    if (denom == 0.0) {
+        return 0.0;
+    }
+    let t = -(dot(n, origin) + offset) / denom;
+    if (t > SMALLPAINT_EPSILON) {
+        return t;
+    }
+    return 0.0;
+}
+
+// smallpaint 的最近命中：从前往后遍历（tie 取小下标），大球用平面近似、小球用
+// 原版的单位方向假设求交。与 cpu.rs 的 smallpaint_intersect_scene 一致。
+fn smallpaint_intersect_scene(
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    best_t: ptr<function, f32>,
+) -> i32 {
+    var best = 1.0e20;
+    var id: i32 = -1;
+    var i: u32 = 0u;
+    loop {
+        if (i >= globals.sphere_count) {
+            break;
+        }
+        var t = 0.0;
+        if (spheres[i].radius >= SMALLPAINT_PLANE_RADIUS) {
+            t = smallpaint_intersect_plane(spheres[i].center, spheres[i].radius, origin, direction);
+        } else {
+            t = smallpaint_intersect_sphere(spheres[i].center, spheres[i].radius, origin, direction);
+        }
+        if (t != 0.0 && t < best) {
+            best = t;
+            id = i32(i);
+        }
+        i = i + 1u;
     }
     *best_t = best;
     return id;
@@ -631,6 +733,82 @@ fn radiance_classic(
     return total;
 }
 
+// smallpaint（原版 painterly bug 版）的路径追踪内核，与 cpu.rs 的
+// radiance_smallpaint_painterly 逐句对应。刻意复刻：
+//   * base-2 Halton 的两个维度相同（u1 == u2，永远在同一条对角线上）；
+//   * 半球样本直接加世界法线（不旋转进正交基）且不归一化；
+//   * 不采样光源、命中发光就加 emission*2、镜面不染 color、玻璃没有菲涅耳；
+//   * 硬上限 20 次表面命中。
+// 这是对上游 smallpaint 的衍生实现，许可见 LICENSES/README.md（MITNC-1.0）。
+fn radiance_smallpaint(
+    start_origin: vec3<f32>,
+    start_direction: vec3<f32>,
+    rng: ptr<function, Rng>,
+) -> vec3<f32> {
+    var halton_index = rng_next_u32(rng);
+    var ray_origin = start_origin;
+    var ray_direction = start_direction;
+    var total = vec3<f32>(0.0);
+    var weight = vec3<f32>(1.0);
+    var depth: u32 = 0u;
+
+    loop {
+        if (depth >= SMALLPAINT_MAX_HITS) {
+            break;
+        }
+        var t = 0.0;
+        let id = smallpaint_intersect_scene(ray_origin, ray_direction, &t);
+        if (id < 0) {
+            break;
+        }
+        let object = spheres[u32(id)];
+        let hit_point = ray_origin + ray_direction * t;
+        var normal = vec3<f32>(0.0);
+        if (object.radius >= SMALLPAINT_PLANE_RADIUS) {
+            normal = normalize(-object.center);
+        } else {
+            // 原版 Sphere::normal 是 (p - c) / r，不归一化；假命中点不在球面上。
+            normal = (hit_point - object.center) / object.radius;
+        }
+
+        total = total + weight * object.emission * SMALLPAINT_EMISSION_SCALE;
+
+        if (object.material == 0u) {
+            halton_index = halton_index + 1u;
+            let u = radical_inverse_base2(halton_index);
+            let local = smallpaint_correlated_hemisphere(u);
+            let new_direction = normal + local;
+            let cost = dot(new_direction, normal);
+            weight = weight * object.color * (cost * SMALLPAINT_DIFFUSE_SCALE);
+            ray_origin = hit_point;
+            ray_direction = new_direction;
+        } else if (object.material == 1u) {
+            let cost = dot(ray_direction, normal);
+            let reflected = ray_direction - normal * (2.0 * cost);
+            ray_origin = hit_point;
+            ray_direction = normalize(reflected);
+        } else {
+            var n = SMALLPAINT_IOR;
+            var n_normal = normal;
+            if (dot(n_normal, ray_direction) > 0.0) {
+                n_normal = -n_normal;
+                n = 1.0 / n;
+            }
+            n = 1.0 / n;
+            let cost1 = -dot(n_normal, ray_direction);
+            let cost2 = 1.0 - n * n * (1.0 - cost1 * cost1);
+            if (cost2 <= 0.0) {
+                break;
+            }
+            let direction = ray_direction * n + n_normal * (n * cost1 - sqrt(cost2));
+            ray_origin = hit_point;
+            ray_direction = normalize(direction);
+        }
+        depth = depth + 1u;
+    }
+    return total * (1.0 / SMALLPAINT_DISPLAY_DIVISOR);
+}
+
 // 相机射线：与 camera.rs 的 CameraBasis::ray 完全对应（左上角为像素原点）。
 fn camera_ray(x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
     let inv_width = 1.0 / f32(globals.size.x);
@@ -711,7 +889,12 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             let jitter_y = rng_next_signed(&rng);
             let ray = camera_ray(gid.x, gid.y, jitter_x, jitter_y);
 
-            let color = radiance(ray.origin, ray.direction, &rng);
+            var color = vec3<f32>(0.0);
+            if (globals.tracing_mode == 2u) {
+                color = radiance_smallpaint(ray.origin, ray.direction, &rng);
+            } else {
+                color = radiance(ray.origin, ray.direction, &rng);
+            }
             accum = vec4<f32>(accum.xyz + color, accum.w + 1.0);
         }
         accumulation[pixel_index] = accum;

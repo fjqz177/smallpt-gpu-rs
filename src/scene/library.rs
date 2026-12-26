@@ -1,11 +1,13 @@
-//! 内置场景库，按作者/来源分成三组：
+//! 内置场景库，按作者/来源分成四组：
 //! - 6 个 [`BuiltinOrigin::BucciarelliSmallptGpu`]：David Bucciarelli 的 SmallptGPU
 //!   v1.6 / SmallptGPU2 v2.0 分发包自带的 `scenes/*.scn`（社区 OpenCL 移植，**不是**
 //!   Kevin Beason 本人写的场景）；
 //! - 1 个 [`BuiltinOrigin::BeasonSmallpt`]：Kevin Beason `smallpt.cpp` 里自带的原始
 //!   Cornell Box；
 //! - 9 个 [`BuiltinOrigin::BeasonExtraScenes`]：Kevin Beason `extraScenes.txt` 的 8 个
-//!   声明（含 vista）外加保留声明原版的 vista 对照。
+//!   声明（含 vista）外加保留声明原版的 vista 对照；
+//! - 1 个 [`BuiltinOrigin::ZsolnaiSmallpaint`]：Károly Zsolnai-Fehér 的 smallpaint
+//!   painterly 原作场景（2026-12-20 才在 GitHub 官方公开）。
 //!
 //! 用 `include_str!` 嵌入的好处是：无论从哪个目录双击启动程序，内置场景都找得到，
 //! 不会出现原版那种「必须先 `cd` 到 scenes 目录」的问题。
@@ -26,6 +28,8 @@ pub enum BuiltinOrigin {
     BeasonExtraScenes,
     /// David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包自带 `.scn`。
     BucciarelliSmallptGpu,
+    /// Károly Zsolnai-Fehér 的 smallpaint（2010）的原作场景；MITNC-1.0。
+    ZsolnaiSmallpaint,
 }
 
 impl BuiltinOrigin {
@@ -35,12 +39,13 @@ impl BuiltinOrigin {
             Self::BeasonSmallpt => "Kevin Beason · smallpt.cpp 原版",
             Self::BeasonExtraScenes => "Kevin Beason · extraScenes.txt",
             Self::BucciarelliSmallptGpu => "David Bucciarelli · SmallptGPU（社区移植）",
+            Self::ZsolnaiSmallpaint => "Károly Zsolnai-Fehér · smallpaint（绘画感 bug）",
         }
     }
 
     /// 是否属于 Kevin Beason 本人给出的场景（`smallpt.cpp` 或 `extraScenes.txt`）。
     pub const fn is_beason(self) -> bool {
-        !matches!(self, Self::BucciarelliSmallptGpu)
+        matches!(self, Self::BeasonSmallpt | Self::BeasonExtraScenes)
     }
 }
 
@@ -73,12 +78,13 @@ impl BuiltinScene {
     }
 }
 
-/// 16 个内置场景。顺序：前六个是 David Bucciarelli 的 SmallptGPU/SmallptGPU2 自带场景
+/// 17 个内置场景。顺序：前六个是 David Bucciarelli 的 SmallptGPU/SmallptGPU2 自带场景
 /// （社区衍生项目）；随后是 Kevin Beason 的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)
 /// 的 8 个场景（其中 vista 按站点参考图重建、末尾附声明原版对照）；最后是
-/// Kevin Beason `smallpt.cpp` 自带的 original Cornell Box。
+/// Kevin Beason `smallpt.cpp` 自带的 original Cornell Box，以及 Károly Zsolnai-Fehér
+/// 的 smallpaint 绘画感场景。
 /// 第一个仍是默认的 SmallptGPU 版康奈尔盒，**不是** Kevin 的原始默认场景。
-pub const BUILTIN_SCENES: [BuiltinScene; 16] = [
+pub const BUILTIN_SCENES: [BuiltinScene; 17] = [
     BuiltinScene {
         id: "cornell",
         title: "康奈尔盒 · SmallptGPU 版",
@@ -207,6 +213,14 @@ pub const BUILTIN_SCENES: [BuiltinScene; 16] = [
         blurb: "Kevin Beason smallpt.cpp 自带的原始 Cornell Box：0.5135 rad 视场、140 起点前移、半径 600 的大面光与 .999 的镜面/玻璃球。",
         source: include_str!("../../scenes/smallpt_cornell.scn"),
     },
+    BuiltinScene {
+        id: "smallpaint",
+        title: "smallpaint · 绘画感",
+        short_title: "smallpaint 绘画感",
+        origin: BuiltinOrigin::ZsolnaiSmallpaint,
+        blurb: "Károly Zsolnai-Fehér 的 smallpaint 原作场景与画家笔触：两个相关的 Halton 维度、没有转进法线坐标系的半球采样，再加上未归一化的光线方向。这是有意复刻的采样 bug，不是无偏渲染。",
+        source: include_str!("../../scenes/smallpaint.scn"),
+    },
 ];
 
 /// 默认打开的场景（列表里的第一个：康奈尔盒）。
@@ -226,10 +240,11 @@ mod tests {
     /// (id, 球数, 光源数, 标称 fov 度数, 射线起点前移距离)。
     /// 前 6 个是 David Bucciarelli 的 SmallptGPU/SmallptGPU2 自带场景；接着 9 个是
     /// Kevin Beason 的 extraScenes（vista 按站点图重建，vista_declaration 保留声明原版）；
-    /// 最后一个是 Kevin Beason smallpt.cpp 自带的原始 Cornell Box。
+    /// 倒数第二个是 Kevin Beason smallpt.cpp 自带的原始 Cornell Box；最后一个是
+    /// Károly Zsolnai-Fehér 的 smallpaint 绘画感场景。
     /// fov 29.421383° 对应 smallpt 原版的 0.5135 rad。除 overlap 用默认 0.1 以复现作者
     /// 参考图外，其余 extraScenes 用原版的 140。
-    const EXPECTED: [(&str, usize, usize, f32, f32); 16] = [
+    const EXPECTED: [(&str, usize, usize, f32, f32); 17] = [
         ("cornell", 9, 1, 45.0, 0.1),
         ("simple", 5, 1, 45.0, 0.1),
         ("caustic", 3, 1, 45.0, 0.1),
@@ -246,6 +261,7 @@ mod tests {
         ("forest", 13, 1, 29.421383, 140.0),
         ("vista_declaration", 24, 2, 29.421383, 140.0),
         ("smallpt_cornell", 9, 1, 29.421383, 140.0),
+        ("smallpaint", 10, 1, 114.59156, 0.0),
     ];
 
     #[test]
@@ -270,6 +286,8 @@ mod tests {
             );
             let expected_mode = if index < 6 {
                 crate::scene::TracingMode::ExplicitLights
+            } else if id == "smallpaint" {
+                crate::scene::TracingMode::SmallpaintPainterly
             } else {
                 crate::scene::TracingMode::ClassicSmallpt
             };
@@ -328,8 +346,14 @@ mod tests {
                 "vista_declaration"
             ]
         );
+        assert_eq!(
+            ids_with(BuiltinOrigin::ZsolnaiSmallpaint),
+            ["smallpaint"],
+            "smallpaint 是 Károly Zsolnai-Fehér 的另一条教学渲染器支线"
+        );
         assert!(!find_builtin("cornell").unwrap().origin.is_beason());
         assert!(find_builtin("smallpt_cornell").unwrap().origin.is_beason());
+        assert!(!find_builtin("smallpaint").unwrap().origin.is_beason());
     }
 
     #[test]

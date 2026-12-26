@@ -1,0 +1,29 @@
+# Károly Zsolnai-Fehér · smallpaint（2010）的 painterly 场景
+# 来源：https://github.com/twominutepapers/smallpaint/blob/main/smallpaint_painterly.cpp
+#       2026-12-20 官方公开；许可证 MITNC-1.0，署名与条款见 LICENSES/MITNC-1.0.txt。
+#
+# 本项目的场景格式只有球体，所以原版的六个平面用半径 10000 的巨型球面近似：
+# 房间仍是 x∈[-2.75,2.75]、y∈[-2.5,3.0]、z∈[-5.5,0.5]。原版的 x 轴是竖直方向，
+# 这里旋转成项目的 +Y 朝上（X=原 y，Y=原 -x，Z=原 z）；三颗小球的坐标和颜色照抄。
+# 这颗半径 0.0001 的点光源也很小——原版就是这样，许多亮点是 bug 采样意外撞灯产生的。
+#
+# 原版 fovx=π/4 且用 tan(fovx) 做平面缩放；本项目沿用旧式「把度数当缩放系数」的 FOV：
+# 2.0 rad = 114.59156° 时，正方形画面上的缩放正好是 ±1，等价于原版的 90° 水平视场。
+camera 0 0 0  0 0 -1
+fov 114.59156
+tracer smallpaint
+offset 0
+size 10
+# 三颗小球（原版顺序：middle 镜面、right 玻璃、left 漫反射）
+sphere 1.05 -0.75 -1.45 -4.4  0 0 0  4 8 4  1
+sphere 0.45 0.8 -2.05 -3.7  0 0 0  10 10 1  2
+sphere 0.6 -1.75 -1.95 -3.1  0 0 0  4 4 12  0
+# 原版六个平面 → 内法线朝房间里的巨型球面
+sphere 10000 0 -10002.5 0  0 0 0  6 6 6  0
+sphere 10000 0 0 -10005.5  0 0 0  6 6 6  0
+sphere 10000 -10002.75 0 0  0 0 0  10 2 2  0
+sphere 10000 10002.75 0 0  0 0 0  2 10 2  0
+sphere 10000 0 10003 0  0 0 0  6 6 6  0
+sphere 10000 0 0 10000.5  0 0 0  6 6 6  0
+# 原版 light：Sphere(eps=1e-4, center(-1.9,0,-3))、emission 120、type 1（漫反射）
+sphere 0.0001 0 1.9 -3  120 120 120  0 0 0  0

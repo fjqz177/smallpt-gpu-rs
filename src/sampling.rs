@@ -62,6 +62,40 @@ pub fn sample_cosine_hemisphere(normal: Vec3, rng: &mut Rng) -> Vec3 {
     dir.normalize()
 }
 
+/// smallpaint 的 base-2 Halton radical inverse：把 `index` 的二进制位反转后除以 2³²。
+///
+/// 原版的 `Halton` 类对两个维度都用 `base == 2` 生成，而且每个漫反射命中都同步调用
+/// `next()`。于是两个坐标始终相等：低差异序列的二维结构坍缩成一条对角线。这正是
+/// smallpaint「画家笔触」的第一个来源（原作者的 GitHub README 也把它列为 bug）。
+///
+/// 原版每个 OpenMP 线程的 Halton 状态会跨像素持久保留，输出还会随线程调度漂移；
+/// 本项目改成由 `(seed, pixel, sample)` 的 PCG 选择起始下标，再在每次漫反射时 +1。
+/// 这样保留了「同一序列、两个坐标永远相同」的关键特征，同时保持 CPU/GPU 可复现。
+#[inline]
+pub fn radical_inverse_base2(index: u32) -> f32 {
+    const HALTON_SCALE: f32 = 2.3283064e-10; // 2^-32
+    (index.reverse_bits() as f32) * HALTON_SCALE
+}
+
+/// smallpaint 的「半球采样」：两个参数都取同一个 base-2 Halton 值 `u`。
+///
+/// 这是原版 `hemisphere(u1, u2)` 在 `u1 == u2 == u` 时的严格结果：
+///
+/// ```text
+/// r = sqrt(1 - u²), φ = 2πu
+/// local = (cos φ · r, sin φ · r, u)
+/// ```
+///
+/// 注意它返回的是**局部 +Z 半球**里的方向；调用方必须像原版那样直接把它加到世界空间
+/// 法线上（不转正交基、不归一化），才能复现绘画感。正常的路径追踪请用
+/// [`sample_cosine_hemisphere`]。
+#[inline]
+pub fn smallpaint_correlated_hemisphere(u: f32) -> Vec3 {
+    let r = (1.0 - u * u).max(0.0).sqrt();
+    let phi = 2.0 * std::f32::consts::PI * u;
+    Vec3::new(phi.cos() * r, phi.sin() * r, u)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +186,24 @@ mod tests {
                 sample_cosine_hemisphere(Vec3::Y, &mut a),
                 sample_cosine_hemisphere(Vec3::Y, &mut b)
             );
+        }
+    }
+
+    #[test]
+    fn base_two_halton_starts_at_one_half_and_reverses_bits() {
+        assert_eq!(radical_inverse_base2(0), 0.0);
+        assert_eq!(radical_inverse_base2(1), 0.5);
+        assert_eq!(radical_inverse_base2(2), 0.25);
+        assert_eq!(radical_inverse_base2(3), 0.75);
+        assert_eq!(radical_inverse_base2(4), 0.125);
+        // 同一个下标喂给两个坐标 → 永远落在对角线上。
+        for index in 1..64_u32 {
+            let u = radical_inverse_base2(index);
+            let local = smallpaint_correlated_hemisphere(u);
+            let radius_sq = local.x * local.x + local.y * local.y;
+            assert!((local.z - u).abs() < 1.0e-6);
+            assert!((radius_sq + local.z * local.z - 1.0).abs() < 1.0e-5);
+            assert!((local.length() - 1.0).abs() < 1.0e-5);
         }
     }
 }

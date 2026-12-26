@@ -34,7 +34,7 @@ use crate::history::EditHistory;
 use crate::math::Vec3;
 use crate::render::gpu::{DEFAULT_SEED, GpuRenderer};
 use crate::render::tonemap::{DEFAULT_EXPOSURE_EV, DEFAULT_GAMMA, ToneMap};
-use crate::scene::{self, BuiltinScene, Scene};
+use crate::scene::{self, BuiltinScene, Scene, TracingMode};
 
 /// 初始渲染宽度（4:3，兼顾画面与交互流畅度）。
 pub(crate) const INITIAL_WIDTH: u32 = 960;
@@ -162,6 +162,11 @@ pub(crate) struct LayoutRects {
     pub scene_tab_button: Option<egui::Rect>,
     /// 这一帧真的画出来的场景卡片 `(id, 矩形)`；滚动区外的卡片不在其中。
     pub scene_cards: Vec<(&'static str, egui::Rect)>,
+    /// 右侧「路径追踪器」三个选项按钮的矩形（每帧重写）。
+    pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
+    /// 绘画感模式下方两个快捷按钮（只在 painterly 模式画出来时记录）。
+    pub smallpaint_scene_button: Option<egui::Rect>,
+    pub smallpaint_display_button: Option<egui::Rect>,
 }
 
 /// 给自动验收脚本（`examples/gui_qa.rs`）用的上一帧布局矩形。不是稳定 API。
@@ -171,6 +176,9 @@ pub struct QaLayout {
     pub viewport_image: Option<egui::Rect>,
     pub scene_tab_button: Option<egui::Rect>,
     pub scene_cards: Vec<(&'static str, egui::Rect)>,
+    pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
+    pub smallpaint_scene_button: Option<egui::Rect>,
+    pub smallpaint_display_button: Option<egui::Rect>,
 }
 
 /// 给自动验收脚本用的状态快照：每一步注入事件后用它断言结果。
@@ -187,6 +195,8 @@ pub struct QaSnapshot {
     pub cpu_preview_open: bool,
     pub scene_id: Option<&'static str>,
     pub scene_title: String,
+    pub tracing_mode: TracingMode,
+    pub gamma: f32,
     pub toast: Option<String>,
 }
 
@@ -464,6 +474,9 @@ impl SmallptApp {
             viewport_image: self.layout_rects.viewport_image,
             scene_tab_button: self.layout_rects.scene_tab_button,
             scene_cards: self.layout_rects.scene_cards.clone(),
+            tracing_mode_buttons: self.layout_rects.tracing_mode_buttons.clone(),
+            smallpaint_scene_button: self.layout_rects.smallpaint_scene_button,
+            smallpaint_display_button: self.layout_rects.smallpaint_display_button,
         }
     }
 
@@ -484,6 +497,8 @@ impl SmallptApp {
                 SceneSource::File(_) => None,
             },
             scene_title: self.scene_title.clone(),
+            tracing_mode: self.scene.tracing_mode,
+            gamma: self.settings.gamma,
             toast: self.toast.as_ref().map(|toast| toast.text.clone()),
         }
     }
@@ -632,7 +647,12 @@ impl SmallptApp {
         self.pending_single_step = false;
         self.running = true;
         log::info!("切换到内置场景「{}」（{sphere_count} 个球体）", entry.title);
-        if entry.id == "complex" && self.settings.width > 800 {
+        if entry.id == "smallpaint" {
+            self.set_toast(
+                "已切换到「smallpaint · 绘画感」；点右侧「原作显示（Gamma 1.0）」更接近原作",
+                ToastTone::Success,
+            );
+        } else if entry.id == "complex" && self.settings.width > 800 {
             self.set_toast(
                 format!(
                     "已切换到「{}」；783 个球体较重，建议把分辨率降到 640×480 左右",
