@@ -552,10 +552,24 @@ egui 临时数据里）。
 场景几何在几百个单位外（Cornell 的 target 距离约 1，画面中心射线命中约 205）。所以
 平移/缩放不能像普通 look-at 相机那样用 `|target - origin|` 当尺度：
 `view_focus_distance()` 从画面中心发一条 CPU 射线取得真实命中深度（打空时退回 target
-距离），平移的 `units_per_point = fov_rad * depth / image_height` 才能 1:1 跟手；
-`Camera::zoom(factor, view_distance)` 则把 origin 与 target **一起**沿视线平移
-`view_distance * (1 - factor)`，于是方向不变、单次倍率夹在 0.1..=10，画面真的会进退。
+距离），平移的 `units_per_point = fov_rad * depth / image_height` 才能 1:1 跟手。
 环绕仍绕 `camera.target`（方向锚点）旋转，保持原来的「原地环顾」手感。
+
+缩放还有第二个坑：**不能每一步都拿「此刻最近命中」当尺度**。Cornell 盒的相机缩远到一定
+程度会越过前墙外壳，此时中心射线首先撞上黑色前墙的外表面，命中距离从约 250 突降到
+几十；若继续按 `view_distance * (1 - factor)` 挪动，向内滚只会让步长随这个距离一起
+趋零、无限逼近墙面。键盘 `W` 是固定速度，所以反而能直接穿回室内——这正是
+「缩出去变黑后拼命放大仍黑，只能用键盘移动回来」的根因。
+
+视口因此用 `ViewportZoom { camera, anchor }`（egui 临时数据）保存**固定的世界空间锚点**：
+第一次滚轮 / Ctrl+中键 / 触控板缩放时把画面中心命中点记为
+`origin + forward * view_focus_distance()`，之后每一步调用
+`Camera::zoom_about_anchor(factor, anchor)`，按当前相机到该锚点的距离等比进退
+（`origin` 与 `target` 一起平移，方向不变，倍率仍夹在 0.1..=10）。锚点不随最近命中
+改变，所以缩出外壳后再向内滚会沿同一把尺子穿回前墙、回到原视角。环绕、平移、键盘
+飞行、聚焦、切场景或撤销只要改过相机，`camera != saved.camera` 就会让下一次缩放重新
+取当前中心命中；`Camera::zoom(factor, view_distance)` 仍保留为单步 API。`Shift+滚轮`
+的竖直平移仍用当前命中深度换算。
 
 实现在 `SmallptApp::handle_shortcuts`，优先处理弹窗、文件快捷键与撤销；若
 `ctx.egui_wants_keyboard_input()`（正在文字输入）则让路。相机飞行/环顾与球体微调通过
@@ -686,7 +700,7 @@ egui 临时数据里）。
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 14 个状态的注入事件 + 截图（见 README） |
+| 真实窗口验收 | `examples/gui_qa.rs` | 16 个状态的注入事件 + 截图（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 

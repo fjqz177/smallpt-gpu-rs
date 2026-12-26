@@ -5,7 +5,7 @@
 //!   由 `SmallptApp::qa_layout` / `qa_sphere_screen_position` 提供。面板宽度、字号或
 //!   窗口尺寸变化后不需要同步维护坐标；
 //! - 每一步注入事件后都用 `SmallptApp::qa_snapshot` **断言状态**（选中了哪颗球、
-//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 14 张 PNG。
+//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 16 张 PNG。
 //!
 //! 运行：`cargo run --release --example gui_qa`，退出码非零即有断言失败。
 
@@ -31,9 +31,11 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (378, "08_cpu_reference.png"),
     (406, "09_log_window.png"),
     (432, "10_context_menu.png"),
+    (510, "11_wheel_outside.png"),
+    (638, "12_wheel_recovered.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 440;
+const CLOSE_AT_FRAME: u32 = 650;
 
 struct QaApp {
     inner: SmallptApp,
@@ -48,6 +50,8 @@ struct QaApp {
     pan_start: Option<Camera>,
     zoom_start: Option<Camera>,
     wheel_start: Option<Camera>,
+    /// 回到康奈尔盒后、缩远之前的相机；缩出再滚回来应恢复到这里。
+    wheel_roundtrip_start: Option<Camera>,
 }
 
 fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
@@ -102,6 +106,16 @@ fn pointer_button_with_modifiers(
         button,
         pressed,
         modifiers,
+    }
+}
+
+fn wheel_event(delta_y: f32) -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, delta_y),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
     }
 }
 
@@ -253,6 +267,37 @@ impl eframe::App for QaApp {
             386 => check(!snapshot.cpu_preview_open, frame, "Esc 应关闭 CPU 参考快照"),
             392 => check(snapshot.log_open, frame, "F12 应打开运行日志"),
             414 => check(!snapshot.log_open, frame, "Esc 应关闭运行日志"),
+            446 => check(
+                snapshot.scene_id == Some("cornell"),
+                frame,
+                "点击康奈尔盒卡片应回到滚轮回归场景",
+            ),
+            512 => {
+                let start = self
+                    .wheel_roundtrip_start
+                    .as_ref()
+                    .expect("458 帧应已记录缩远前的相机");
+                let moved = (snapshot.camera.origin - start.origin).length();
+                check(
+                    moved > 100.0 && self.inner.qa_center_hit_index() == Some(3),
+                    frame,
+                    "三格向下滚轮应缩出 Cornell 盒外壳，中心射线改命中外侧前墙",
+                );
+            }
+            640 => {
+                let start = self
+                    .wheel_roundtrip_start
+                    .as_ref()
+                    .expect("458 帧应已记录缩远前的相机");
+                check(
+                    snapshot.scene_id == Some("cornell")
+                        && (snapshot.camera.origin - start.origin).length() < 0.05
+                        && (snapshot.camera.target - start.target).length() < 0.05
+                        && self.inner.qa_center_hit_index() == Some(2),
+                    frame,
+                    "三格向上滚轮应穿过前墙恢复缩远前的相机与室内后墙画面",
+                );
+            }
             _ => {}
         }
 
@@ -356,6 +401,29 @@ impl eframe::App for QaApp {
         } else if frame == 422 {
             events.push(pointer_button(nav_start, PointerButton::Secondary, false));
         }
+
+        // 滚轮回归：关闭上下文菜单，重新载入康奈尔盒，向下滚三格直到越过黑色前墙，
+        // 再向上滚三格。修复前第二段只会无限逼近前墙外表面；固定锚点应原路回到室内。
+        tap(events, frame, 434, Key::Escape);
+        if let Some((_, card)) = layout.scene_cards.iter().find(|(id, _)| *id == "cornell") {
+            click_at(events, frame, 438, card.center());
+        }
+        if frame == 458 {
+            self.wheel_roundtrip_start = Some(snapshot.camera.clone());
+            events.push(Event::PointerMoved(nav_start));
+        }
+        for at in [460_u32, 464, 468] {
+            if frame == at {
+                events.push(wheel_event(-1.0));
+            }
+        }
+        for at in [514_u32, 518, 522] {
+            if frame == at {
+                events.push(wheel_event(1.0));
+            }
+        }
+        // 640 帧（最后一格滚轮后约 1.2 秒）等 egui 的 wheel 平滑完全送完，才能要求
+        // 相机精确回到缩远前的位置；512 帧的断言只检查已经缩出外壳。
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -370,7 +438,7 @@ impl eframe::App for QaApp {
             });
         }
         if self.frame == CLOSE_AT_FRAME - 1 {
-            eprintln!("[qa] 全部状态断言通过，14 张截图已写入 target/qa/");
+            eprintln!("[qa] 全部状态断言通过，16 张截图已写入 target/qa/");
         }
         if self.frame >= CLOSE_AT_FRAME {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -434,6 +502,7 @@ fn main() -> anyhow::Result<()> {
                 pan_start: None,
                 zoom_start: None,
                 wheel_start: None,
+                wheel_roundtrip_start: None,
             }))
         }),
     )

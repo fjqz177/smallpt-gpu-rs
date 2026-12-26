@@ -32,7 +32,7 @@
   并以外框中心对齐屏幕中心。
 - **为了学习而写**：中文模块文档与逐段注释；纯 Rust CPU 参考实现可以逐行对照
   WGSL；同一种子下两条路径使用**相同的随机数与采样顺序**，并有自动对拍测试。
-- **可复现、可验证**：133 个测试、14 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
+- **可复现、可验证**：140 个测试、16 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
   一个手动 GPU 性能探针；每个提交都是可编译、可测试的小里程碑。
 
 ## 界面预览
@@ -115,7 +115,7 @@ cargo build --release
 | **中键拖动** | 环绕相机（Blender 默认的转台环绕：向右拖 → 视线右转，向上拖 → 视线抬高） |
 | **Shift + 中键拖动** | 在画面平面内平移相机；缩放比例按画面中心命中的场景深度换算，1:1 跟随鼠标 |
 | **Ctrl + 中键拖动** | 缩放：向上拖推近，向下拖拉远 |
-| **滚轮**（鼠标在画面上） | 以视图中心为缩放中心推近 / 拉远（Blender 默认的 `Zoom to Mouse Position = 关`） |
+| **滚轮**（鼠标在画面上） | 以视图中心为锚点推近 / 拉远；连续滚动保持同一世界空间锚点，缩出封闭场景后反向滚可以原路回到室内（Blender 默认的 `Zoom to Mouse Position = 关`） |
 | **Shift + 滚轮** | 竖直平移视图（Blender 的 Shift-Wheel 习惯） |
 | **中键拖动中按右键** | 取消本次导航，视角立刻回到开始拖拽之前 |
 | **右键单击画面** | 打开视图上下文菜单：聚焦选中球体、恢复初始视角、暂停/继续渲染、重新采样、专注模式 |
@@ -123,6 +123,12 @@ cargo build --release
 
 鼠标导航只响应画面矩形内的操作。环绕/平移/缩放和相机参数走同一条同步路径：暂停时
 也会自动补 1 个样本的预览，并且可以用 `Ctrl+Z` 撤销。
+
+滚轮第一次缩放时会把画面中心命中的点固定为世界空间锚点，后续滚轮、Ctrl+中键或触控板
+缩放都按到该锚点的距离等比进退，不会因为相机缩到房间外壳之外、最近命中变成外侧前墙，
+就把缩放步长改小。环绕、平移、键盘飞行、聚焦、撤销或切场景改变相机后，下一次缩放会
+自动重新取当前画面中心的锚点。缩出封闭场景外壳时画面仍可能暂时是黑色（前墙挡住了
+视线），但反向滚轮现在会沿原路穿回，不会再被困在外面。
 
 ### 键盘
 
@@ -306,19 +312,20 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
 ## 测试、验收与性能
 
 ```powershell
-cargo test                                              # 133 个测试通过（+1 个 ignored 性能探针）
+cargo test                                              # 139 个测试通过（+1 个 ignored 性能探针）
 cargo clippy --all-targets -- -D warnings               # 0 警告
 cargo fmt --check
 cargo doc --no-deps                                     # API 文档
-cargo run --release --example gui_qa                    # 真实窗口 14 张截图 → target/qa/
+cargo run --release --example gui_qa                    # 真实窗口 16 张截图 → target/qa/
 cargo run --release --example noise_probe -- 128 96 32768 # overlap 双种子噪声验收
 cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性能探针
 ```
 
-### 自动化测试覆盖面（133 个）
+### 自动化测试覆盖面（140 个）
 
 - 数学/相机/随机数/采样：向量代数与布局、原版视场缩放、俯仰夹紧、轨道与平移、
-  `zoom(factor, view_distance)` 保持方向、倍率夹紧、
+  `zoom(factor, view_distance)` 保持方向、倍率夹紧、固定锚点缩放可逆且拒绝无效锚点；
+  滚轮缩出康奈尔盒外壳后能由同一锚点穿回室内，相机被外部改变后会重新取锚点；
   `CameraBasis::project` 是射线生成的逆运算、
   PCG 输出向量、均匀球面与余弦半球分布、RNG 顺序契约。
 - 鼠标环绕：中键向上拖抬高视线、向下拖压低视线，且左右方向保持不变。
@@ -354,7 +361,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 
 `gui_qa` 用真正的 eframe 窗口 + `raw_input_hook` 注入键盘/指针事件，再用
 `ctx.request_screenshot` 保存 2220×1380 PNG。脚本固定 1480×920 逻辑窗口
-（`clamp_size_to_monitor_size(false)`，避免显示器尺寸影响坐标），当前覆盖 14 个状态：
+（`clamp_size_to_monitor_size(false)`，避免显示器尺寸影响坐标），当前覆盖 16 个状态：
 
 | 截图 | 触发路径 |
 |---|---|
@@ -372,12 +379,14 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 | `08_cpu_reference.png` | 按 `C`：CPU 参考快照弹窗（240×180×4 spp，当前种子/色调） |
 | `09_log_window.png` | `F12` 打开「运行日志」：GPU/初始化/暂停/换场景/CPU 快照 5 条记录与筛选条 |
 | `10_context_menu.png` | 右键单击画面：Blender 式视图上下文菜单 |
+| `11_wheel_outside.png` | 重载康奈尔盒，向下滚三格缩出外壳：中心射线改命中外侧前墙，暂时黑屏 |
+| `12_wheel_recovered.png` | 向上滚三格：固定锚点带相机穿过前墙，恢复缩远前位置与康奈尔盒画面 |
 
 截图人工检查通过；README 里的图片就是它们的缩小版（缩到 1480×920）。
 脚本**不硬编码坐标**：点击位置从上一帧的布局矩形推导（视口图片矩形、页签按钮、场景卡片，
 由 `SmallptApp::qa_layout` / `qa_sphere_screen_position` 提供，镜面球按球心投影定位），
 并且每一步注入事件后都断言状态（选中了哪颗球、取消导航后相机是否回到拖动前、弹窗开没开……
-共 20 条，失败即 panic、退出码非零）。改面板宽度、字号或窗口尺寸不需要同步维护脚本，
+失败即 panic、退出码非零）。改面板宽度、字号或窗口尺寸不需要同步维护脚本，
 只需重跑并看截图。
 
 ### GPU 性能基线

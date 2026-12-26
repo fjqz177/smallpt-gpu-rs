@@ -14,6 +14,7 @@ use super::widgets::{self, paint_chip};
 use crate::app::{Action, LeftTab, SmallptApp, ToastTone};
 use crate::camera::Camera;
 use crate::render::cpu::intersect_scene;
+use crate::scene::Scene;
 
 /// Blender 风格环绕：每个逻辑点的偏航/俯仰弧度。
 const ORBIT_RADIANS_PER_POINT: f32 = 0.0075;
@@ -38,6 +39,51 @@ fn orbit_from_drag(camera: &mut Camera, drag_delta: Vec2) {
 struct NavigationDrag {
     start_camera: Camera,
     cancelled: bool,
+}
+
+/// 一次连续滚轮 / 缩放手势使用的固定锚点。
+///
+/// `camera` 用来判断锚点是否仍对应当前视图：只要其他操作动过相机，下一次缩放
+/// 就会从新的画面中心命中重新取锚点。`anchor` 本身始终留在世界空间里，不随
+/// 「此刻最近命中的表面」改变。
+#[derive(Clone, Debug)]
+struct ViewportZoom {
+    camera: Camera,
+    anchor: crate::math::Vec3,
+}
+
+/// 以当前视图中心为锚点做一步缩放，并把锚点保存在 `state` 里供连续滚动复用。
+///
+/// 只在相机未变时复用锚点。这样缩出封闭房间后向内滚仍以房间内的原锚点为准，
+/// 不会把前墙外表面误当成新的缩放中心；环绕、平移、键盘飞行或撤销改变相机后，
+/// 下一次缩放会按新的视图中心重新取景深。
+fn zoom_at_view_center(
+    scene: &mut Scene,
+    width: u32,
+    height: u32,
+    factor: f32,
+    state: &mut Option<ViewportZoom>,
+) -> bool {
+    if !factor.is_finite() || factor <= 0.0 {
+        return false;
+    }
+    let before = scene.camera.clone();
+    let anchor = match state {
+        Some(saved) if saved.camera == before => saved.anchor,
+        _ => {
+            let depth = view_focus_distance(scene, width, height);
+            before.origin + before.axes().forward * depth
+        }
+    };
+    scene.camera.zoom_about_anchor(factor, anchor);
+    if scene.camera == before {
+        return false;
+    }
+    *state = Some(ViewportZoom {
+        camera: scene.camera.clone(),
+        anchor,
+    });
+    true
 }
 
 /// 画中央视口并处理其上的鼠标操作。
@@ -98,6 +144,9 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
     let drag_delta = image_response.drag_delta();
     let drag_state_id = ui.scope_id().with("viewport_navigation_drag");
     let suppress_menu_id = ui.scope_id().with("viewport_suppress_context_menu");
+    let zoom_state_id = ui.scope_id().with("viewport_zoom_anchor");
+    let mut zoom_state = ui.data(|data| data.get_temp::<ViewportZoom>(zoom_state_id));
+    let mut zoom_state_dirty = false;
     let middle_down = ui.input(|i| i.pointer.button_down(PointerButton::Middle));
 
     if image_response.drag_started_by(PointerButton::Middle) {
@@ -132,7 +181,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
             if shift_held {
                 // 平移：画面跟着鼠标走。一个逻辑点对应的世界距离由渲染用的同一套
                 // 视场约定（fov 弧度直接当作成像平面缩放）与当前视图深度换算，保证 1:1 跟手。
-                let depth = view_focus_distance(app, width, height);
+                let depth = view_focus_distance(&app.scene, width, height);
                 let units_per_point = app.scene.camera.fov_degrees.to_radians() * depth
                     / image_rect.height().max(1.0);
                 app.scene.camera.pan(
@@ -141,10 +190,13 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
                 );
             } else if ctrl_held {
                 // 向上拖 = 推近；向下拖 = 拉远。
-                let depth = view_focus_distance(app, width, height);
-                app.scene
-                    .camera
-                    .zoom((drag_delta.y * DRAG_ZOOM_PER_POINT).exp(), depth);
+                zoom_state_dirty |= zoom_at_view_center(
+                    &mut app.scene,
+                    width,
+                    height,
+                    (drag_delta.y * DRAG_ZOOM_PER_POINT).exp(),
+                    &mut zoom_state,
+                );
             } else {
                 // 环绕：向右拖 → 视线向右转；向上拖 → 视线抬高（垂直方向与屏幕 y 相反）。
                 orbit_from_drag(&mut app.scene.camera, drag_delta);
@@ -162,8 +214,13 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         let mut changed = false;
         if (zoom_delta - 1.0).abs() > 1.0e-4 {
             // egui 会把 Ctrl + 滚轮 / 触控板捏合折算成 zoom_delta，也当作相机缩放。
-            let depth = view_focus_distance(app, width, height);
-            app.scene.camera.zoom(1.0 / zoom_delta, depth);
+            zoom_state_dirty |= zoom_at_view_center(
+                &mut app.scene,
+                width,
+                height,
+                1.0 / zoom_delta,
+                &mut zoom_state,
+            );
             changed = true;
         }
         if shift_held {
@@ -174,7 +231,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
                 scroll.y
             };
             if vertical.abs() > 0.01 {
-                let depth = view_focus_distance(app, width, height);
+                let depth = view_focus_distance(&app.scene, width, height);
                 let units_per_point = app.scene.camera.fov_degrees.to_radians() * depth
                     / image_rect.height().max(1.0);
                 app.scene.camera.pan(0.0, vertical * units_per_point);
@@ -182,15 +239,21 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
             }
         } else if scroll.y.abs() > 0.01 {
             // Blender 默认以视图中心（我们的注视点）为缩放中心，而不是鼠标位置。
-            let depth = view_focus_distance(app, width, height);
-            app.scene
-                .camera
-                .zoom((-scroll.y * WHEEL_ZOOM_PER_POINT).exp(), depth);
+            zoom_state_dirty |= zoom_at_view_center(
+                &mut app.scene,
+                width,
+                height,
+                (-scroll.y * WHEEL_ZOOM_PER_POINT).exp(),
+                &mut zoom_state,
+            );
             changed = true;
         }
         if changed {
             ctx.request_repaint();
         }
+    }
+    if zoom_state_dirty && let Some(state) = zoom_state {
+        ui.data_mut(|data| data.insert_temp(zoom_state_id, state));
     }
 
     if image_response.clicked_by(PointerButton::Primary)
@@ -351,12 +414,12 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
 /// smallpt 风格的 `camera.target` 往往只是原点前方 1 个单位的方向锚点（真正的几何体
 /// 在几百个单位之外），不能当作平移/缩放的比例尺。这里复用 CPU 拾取求交取得真实
 /// 命中深度，让 Shift+中键和滚轮的手感与 Blender 一致；打空时退回目标距离。
-fn view_focus_distance(app: &SmallptApp, width: u32, height: u32) -> f32 {
-    let basis = app.scene.camera.basis(width, height);
+fn view_focus_distance(scene: &Scene, width: u32, height: u32) -> f32 {
+    let basis = scene.camera.basis(width, height);
     let ray = basis.ray(width / 2, height / 2, 0.0, 0.0);
-    match intersect_scene(&app.scene, &ray) {
+    match intersect_scene(scene, &ray) {
         Some(hit) if hit.t.is_finite() && hit.t > 0.05 => hit.t,
-        _ => (app.scene.camera.target - app.scene.camera.origin)
+        _ => (scene.camera.target - scene.camera.origin)
             .length()
             .max(0.25),
     }
@@ -510,5 +573,102 @@ mod tests {
         let mut left = test_camera();
         orbit_from_drag(&mut left, Vec2::new(-20.0, 0.0));
         assert!(left.axes().forward.x < -0.05, "向左拖 → 视线向左转");
+    }
+
+    fn center_hit(scene: &Scene, width: u32, height: u32) -> Option<crate::render::cpu::Hit> {
+        let basis = scene.camera.basis(width, height);
+        let ray = basis.ray(width / 2, height / 2, 0.0, 0.0);
+        intersect_scene(scene, &ray)
+    }
+
+    #[test]
+    fn fixed_zoom_anchor_can_reenter_an_enclosed_scene_after_wheel_zooms_out() {
+        let mut scene = crate::scene::library::find_builtin("cornell")
+            .expect("应有康奈尔盒")
+            .load();
+        let original = scene.camera.clone();
+        let mut zoom_state = None;
+        let wheel_notch = (40.0 * WHEEL_ZOOM_PER_POINT).exp();
+
+        // 三格滚轮缩远会越过前端黑色墙的外表面；最近命中因此从后墙（2）变成前墙（3）。
+        for _ in 0..3 {
+            assert!(zoom_at_view_center(
+                &mut scene,
+                960,
+                720,
+                wheel_notch,
+                &mut zoom_state
+            ));
+        }
+        assert_eq!(
+            center_hit(&scene, 960, 720).map(|hit| hit.index),
+            Some(3),
+            "测试前提：相机应确实缩到了 Cornell 盒外壳之外"
+        );
+
+        // 原来的实现此时会用 36 左右的近墙命中距离当新尺度，放大只能无限逼近墙面。
+        // 固定锚点仍指向最初的场景中心，三格滚轮回来应穿过前墙并恢复原视角。
+        for _ in 0..3 {
+            assert!(zoom_at_view_center(
+                &mut scene,
+                960,
+                720,
+                wheel_notch.recip(),
+                &mut zoom_state
+            ));
+        }
+        assert!(
+            (scene.camera.origin - original.origin).length() < 0.01,
+            "回来的相机位置应接近出发位置：{:?}",
+            scene.camera.origin
+        );
+        assert!(
+            (scene.camera.target - original.target).length() < 0.01,
+            "回来的注视点应接近出发位置：{:?}",
+            scene.camera.target
+        );
+        assert_eq!(
+            center_hit(&scene, 960, 720).map(|hit| hit.index),
+            Some(2),
+            "回到室内后中心射线应重新看见后墙"
+        );
+    }
+
+    #[test]
+    fn changing_the_camera_reanchors_the_next_zoom_at_the_new_view_center() {
+        let mut scene = crate::scene::library::find_builtin("cornell")
+            .expect("应有康奈尔盒")
+            .load();
+        let mut zoom_state = None;
+        let wheel_notch = (40.0 * WHEEL_ZOOM_PER_POINT).exp();
+        for _ in 0..3 {
+            assert!(zoom_at_view_center(
+                &mut scene,
+                960,
+                720,
+                wheel_notch,
+                &mut zoom_state
+            ));
+        }
+
+        // 模拟环绕 / 键盘飞行 / 撤销等“不是这次滚轮手势”的相机变化。
+        scene.camera.translate(Vec3::new(7.0, 0.0, -12.0));
+        let moved = scene.camera.clone();
+        let new_depth = view_focus_distance(&scene, 960, 720);
+        assert!(zoom_at_view_center(
+            &mut scene,
+            960,
+            720,
+            0.9,
+            &mut zoom_state
+        ));
+
+        let saved = zoom_state.expect("缩放后应保存新锚点");
+        let expected_anchor = moved.origin + moved.axes().forward * new_depth;
+        assert!(
+            (saved.anchor - expected_anchor).length() < 1.0e-3,
+            "相机被外部改变后，应以新的中心命中重新取锚点"
+        );
+        assert_eq!(saved.camera, scene.camera);
     }
 }

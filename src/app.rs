@@ -497,6 +497,15 @@ impl SmallptApp {
             .position(|sphere| sphere.material == scene::Material::Specular)
     }
 
+    /// 当前画面中心射线命中的球体下标（QA 用来断言相机是否缩到了房间外壳之外）。
+    #[doc(hidden)]
+    pub fn qa_center_hit_index(&self) -> Option<usize> {
+        let (width, height) = self.gpu.size();
+        let basis = self.scene.camera.basis(width, height);
+        let ray = basis.ray(width / 2, height / 2, 0.0, 0.0);
+        crate::render::cpu::intersect_scene(&self.scene, &ray).map(|hit| hit.index)
+    }
+
     /// 把第 `index` 个球体的球心投影到**上一帧**的视口图片矩形里，返回屏幕坐标。
     /// 球心在相机后方或画面外时返回 `None`。
     #[doc(hidden)]

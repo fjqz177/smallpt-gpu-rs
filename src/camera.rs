@@ -198,7 +198,9 @@ impl Camera {
     /// 如果拿 `|target - origin|` 当缩放尺度，滚轮就几乎推不动画面。所以这里把
     /// `origin` 与 `target` **一起**沿视线平移 `view_distance * (1 - factor)`：
     /// 视线方向不变，`target` 相对相机的位置也不变，画面则按接近 Blender 缩放的手感
-    /// 朝屏幕中心进退。调用方每帧用当前中心射线的命中距离重新算 `view_distance` 即可。
+    /// 朝屏幕中心进退。这个函数只负责**一步**；需要连续缩放时请用
+    /// [`Camera::zoom_about_anchor`] 固定第一步算出的世界空间锚点，避免每帧重新取
+    /// 最近命中导致缩放尺度跳变。
     ///
     /// 单次倍率限制在 0.1..=10，一帧内最多前进到注视点前 10% 的位置，不会一下穿过
     /// 正在看的表面。
@@ -212,6 +214,32 @@ impl Camera {
         }
         let forward = (self.target - self.origin).normalized_or_zero();
         if forward.length_sq() < 0.5 {
+            return;
+        }
+        let anchor = self.origin + forward * view_distance;
+        self.zoom_about_anchor(factor, anchor);
+    }
+
+    /// 围绕一个固定的世界空间锚点推近 / 拉远视图。
+    ///
+    /// 与 [`Camera::zoom`] 的区别是：连续滚动时调用方可以把第一步的中心命中点保存下来，
+    /// 后续每一帧都朝同一个 `anchor` 缩放，而不是重新取「此刻射线最近命中的表面」。
+    /// 这对于 smallpt 的封闭场景很重要：相机缩到房间外壳之外时，中心射线会先撞到
+    /// 近处的前墙外表面；若把它当成新尺度，向内缩放只会越来越慢地逼近墙面，
+    /// 永远穿不回场景。固定锚点仍位于最初的场景中心，滚回去时就能穿过前墙。
+    ///
+    /// 只使用锚点在视线方向上的投影距离，所以 `anchor` 不需要恰好落在当前画面中心。
+    /// 单次倍率同样限制在 0.1..=10；锚点在相机后方或无效时保持不变。
+    pub fn zoom_about_anchor(&mut self, factor: f32, anchor: Vec3) {
+        if !factor.is_finite() || factor <= 0.0 || !anchor.is_finite() {
+            return;
+        }
+        let forward = (self.target - self.origin).normalized_or_zero();
+        if forward.length_sq() < 0.5 {
+            return;
+        }
+        let view_distance = (anchor - self.origin).dot(forward);
+        if !view_distance.is_finite() || view_distance <= 0.0 {
             return;
         }
         let step = view_distance * (1.0 - factor.clamp(0.1, 10.0));
@@ -471,6 +499,35 @@ mod tests {
         assert_vec_near(camera.origin, Vec3::new(0.0, 0.0, -4.0));
         assert_vec_near(camera.target, Vec3::new(0.0, 0.0, -9.0));
         assert!(camera.axes().forward.is_finite());
+    }
+
+    #[test]
+    fn zoom_about_a_fixed_anchor_is_reversible() {
+        let mut camera = test_camera();
+        let original = camera.clone();
+        let anchor = original.origin + original.axes().forward * 100.0;
+
+        camera.zoom_about_anchor(2.0, anchor);
+        assert_vec_near(camera.origin, Vec3::new(0.0, 0.0, 105.0));
+        assert_vec_near(camera.target, Vec3::new(0.0, 0.0, 100.0));
+
+        camera.zoom_about_anchor(0.5, anchor);
+        assert_vec_near(camera.origin, original.origin);
+        assert_vec_near(camera.target, original.target);
+        assert_vec_near(camera.axes().forward, original.axes().forward);
+    }
+
+    #[test]
+    fn zoom_about_anchor_ignores_invalid_or_behind_anchors() {
+        let mut camera = test_camera();
+        let untouched = camera.clone();
+
+        camera.zoom_about_anchor(0.5, Vec3::new(0.0, 0.0, 10.0));
+        camera.zoom_about_anchor(0.5, camera.origin);
+        camera.zoom_about_anchor(f32::NAN, Vec3::new(0.0, 0.0, -95.0));
+        camera.zoom_about_anchor(0.0, Vec3::new(0.0, 0.0, -95.0));
+        camera.zoom_about_anchor(0.5, Vec3::new(f32::NAN, 0.0, 0.0));
+        assert_eq!(camera, untouched);
     }
 
     #[test]
