@@ -55,7 +55,7 @@ struct Globals {
     gamma: f32,            // offset 32：伽马值
     tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义
     light_count: u32,      // offset 40：light_indices 里的条目数（发光球个数）
-    _pad2: u32,            // offset 44：必须为 0；df_guard 把它当作编译期未知的零来阻止浮点重结合
+    _pad2: u32,            // offset 44：对齐留白，主机写 0
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -66,6 +66,8 @@ struct Globals {
 // 发光球在 spheres 里的下标，按升序排列（主机端上传场景时算好）。
 // 直接光采样只需遍历这些下标，不必每条漫反射弹射都扫一遍全部球找灯。
 @group(0) @binding(5) var<storage, read> light_indices: array<u32>;
+// 一个只读存储槽，主机创建后始终写 0；经典模式在每个路径开头把它读入 df_zero。
+@group(0) @binding(6) var<storage, read> df_zero_source: array<u32>;
 
 struct Ray {
     origin: vec3<f32>,
@@ -192,12 +194,16 @@ struct Df {
 
 // WGSL 规范允许实现对浮点运算重新结合，NVIDIA 驱动会把 TwoSum 的
 // `a - (s - (s - a))` 这类式子用实数代数代简成 0，使 lo 恒为 0。
-// 这里把中间结果与 `globals._pad2`（主机永远写 0，但编译期不可知）异或，
-// 给优化器一个「值未知」的屏障；运行时它等价于原值。实测（见 gpu.rs 的
-// gpu_and_cpu_agree_for_classic_sky_with_huge_spheres）不加屏障时天空的 Df
-// 退化成普通 f32，加了之后 CPU 的 Df 中间值与 GPU 一致到 1 ulp。
+// 这里把中间结果与 df_zero（运行时为 0，但来自存储缓冲）异或，阻止优化器
+// 在浮点域里化简 TwoSum。零值必须在路径开头从存储缓冲读入，不能放在 Globals
+// 的 padding 里：uniform 字段的守卫在部分驱动编译中会被重结合/常量传播穿透，
+// 使整个场景偶尔退化成普通 f32，巨型墙球上出现随样本累积的条纹与自交伪影。
+// 存储读不能当作编译期常量；缓存在 per-invocation 的 private 变量里，每个
+// 样本只多一次全局读，不会让 df_guard 的每次调用都访问内存。
+var<private> df_zero: u32;
+
 fn df_guard(x: f32) -> f32 {
-    return bitcast<f32>(bitcast<u32>(x) ^ globals._pad2);
+    return bitcast<f32>(bitcast<u32>(x) ^ df_zero);
 }
 
 // Knuth 的 TwoSum：hi + lo 在数学上恰等于 a + b。
@@ -532,6 +538,7 @@ fn radiance_classic(
     start_direction: vec3<f32>,
     rng: ptr<function, Rng>,
 ) -> vec3<f32> {
+    df_zero = df_zero_source[0];
     var ray_origin = start_origin;
     var ray_direction = start_direction;
     var total = vec3<f32>(0.0);

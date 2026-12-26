@@ -208,7 +208,7 @@ caustic3 5/1、cornell_large 9/1、complex 783/1）。
 这一步文件最多、也最容易踩坑。按“数据先行”的顺序读：
 
 1. **`render/shader.wgsl` 顶部**：`GpuSphere`（48B）、`GpuCamera`（64B）、`Globals`（48B）与
-   五个 binding。注意 `vec3<f32>` 的 16 字节对齐与后面的标量刚好互补；文档里把偏移写成了表。
+   binding 表。注意 `vec3<f32>` 的 16 字节对齐与后面的标量刚好互补；文档里把偏移写成了表。
 2. **`render/gpu.rs` 的数据结构**：`GpuSphere/GpuCamera/GpuGlobals` 都是 `#[repr(C)] + Pod`；
    `const _: () = { assert!(size_of::<…>() == …) }` 在编译期检查；测试又用 `offset_of!` 逐字段钉死。
 3. **WGSL 算法部分**：`pcg_hash`/`seed_for_pixel`/`rng_next_*`、`sample_*`、`intersect_*`、
@@ -502,7 +502,9 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 
 > **后续补记（2026-12-26）**：对照作者站点参考图与 extraScenes.txt 后做了两处保真修复。
 > ① `tracer smallpt` 的求交改用 float-float（`Df` / `intersect_sphere_precise`），
-> 并在 WGSL 用 `df_guard`（异或恒 0 的 `globals._pad2`）阻止驱动重结合掉 TwoSum 补偿——
+> 并在 WGSL 用 `df_guard`（异或恒 0 的只读存储槽，后改为 binding 6 的
+> `df_zero_source`；旧的 `globals._pad2` 写法会偶发被驱动优化穿透并产生自交条纹）
+> 阻止驱动重结合掉 TwoSum 补偿——
 > 修复 sky 在巨型球上的 f32 抵消色偏；② 查明站点
 > [vista.png](../references/kevin-beason/vista.png) 与 extraScenes.txt 的 vista 声明矛盾
 > （站点图来自太阳 ×2、天空发光 ×1/3、草地 ×3、无玻璃球与灌木的较早版本），

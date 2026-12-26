@@ -267,10 +267,17 @@ double 就完全消失。
 `intersect_sphere_precise` / `intersect_scene_precise`。用 TwoSum 保存和误差、用
 `mul_add` / `fma` 保存积误差，并刻意保持 (s, e) 的未规范化（lazy）表示。**WGSL 的
 重结合许可**（规范允许实现重新结合浮点运算）会让 NVIDIA 驱动把 `a - (s - (s - a))`
-这种 TwoSum 补偿项代简成 0；所以 WGSL 的 `df_guard` 把中间值异或
-`globals._pad2`（主机永远写 0，但编译期不可知），阻止优化器化简。与官方 double 基准的
-均值差 ≤0.3/255；64×48×4 spp 的 `gpu_and_cpu_agree_for_classic_sky_with_huge_spheres`
-在稳定根与 tent 采样修复后实测 `relative_l1 ≈ 4.00e-4`、相关 0.999999。
+这种 TwoSum 补偿项代简成 0；所以 WGSL 的 `df_guard` 把中间值异或一个「运行时恒 0、
+但编译期未知」的值，阻止优化器化简。**这个零不能来自 uniform padding**：早期把零
+放在 `globals._pad2`，真实窗口里偶发整个画面变成随样本累积的巨型球自交条纹；与
+`df_guard(x) { return x; }` 的成图几乎一致，重采样不消失、重启进程才恢复。现在零值
+放在 binding 6 的只读存储槽，每条路径开头读入 `var<private> df_zero` 后复用；存储读
+不能被当作编译期常量，实测同一 UI 流程 10/10 次不再退化。回归测试
+`gpu_classic_smallpt_keeps_float_float_precision_in_render` 在 320×240×64 下钉住
+显示均值（正常约 113.8/255，守卫被去掉时约 151.6/255）。
+与官方 double 基准的均值差 ≤0.3/255；64×48×4 spp 的
+`gpu_and_cpu_agree_for_classic_sky_with_huge_spheres` 在稳定根与 tent 采样修复后实测
+`relative_l1 ≈ 4.00e-4`、相关 0.999999。
 
 判别式只是第一步：如果随后仍在 f32 里算 `(b−√D)/a`，在半径 1e5 的巨型球上会把两个 ~1e5
 的数相减到只剩 ~0.01 的误差，恰好骗过 `EPSILON`，使漫反射后的下一次弹射再次命中同一颗
@@ -423,6 +430,7 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 | 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 显式 16 B × W×H；经典 64 B × W×H（2×2 四槽） | `STORAGE \| COPY_SRC \| COPY_DST` |
 | 4 | `display_texture` | storage texture | `rgba8unorm`，W×H，`write` | `STORAGE_BINDING \| TEXTURE_BINDING \| COPY_SRC` |
 | 5 | `light_indices: array<u32>` | storage buffer（只读） | 4 B × L（发光球下标，升序；至少 1 个占位） | `STORAGE \| COPY_DST` |
+| 6 | `df_zero_source: array<u32>` | storage buffer（只读） | 1 个 u32，创建后写 0 | `STORAGE \| COPY_DST` |
 
 工作组分片固定为 `@workgroup_size(8, 8, 1)`，主机派发
 `(ceil(W/8), ceil(H/8), 1)`；边界线程直接 `return`。两条 compute pipeline
@@ -465,7 +473,7 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 | 32 | `gamma: f32` | Gamma（≥ 0.05） |
 | 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 |
 | 40 | `light_count: u32` | `light_indices` 里的条目数（发光球个数） |
-| 44 | `_pad: u32` | 留白到 48 B |
+| 44 | `_pad: u32` | 对齐留白到 48 B（恒写 0，只保持布局；不再是 `df_guard` 的零来源） |
 
 对应的 Rust/WGSL 结构在 `src/render/gpu.rs` 与 `src/render/shader.wgsl` 顶部，两侧字段顺序
 必须一致；`gpu_struct_layouts_match_the_wgsl_contract` 测试逐字段检查偏移。

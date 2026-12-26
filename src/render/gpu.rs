@@ -147,8 +147,8 @@ pub struct GpuGlobals {
     pub tracing_mode: u32,
     /// `light_indices` 缓冲里的条目数（发光球个数）。
     pub light_count: u32,
-    /// 留白到 48 字节，**必须始终写 0**：WGSL 的 `df_guard` 把它当作
-    /// 「编译期未知的 0」异或到 float-float 中间值上，阻止驱动把补偿项代数化简掉。
+    /// 对齐留白到 48 字节。原先用于 `df_guard` 的编译期未知零已迁到独立只读存储槽，
+    /// 不再使用这个 uniform padding 字段（它仍写 0，保持布局与旧版一致）。
     pub _pad: u32,
 }
 
@@ -190,6 +190,9 @@ pub struct GpuRenderer {
     light_index_buffer: wgpu::Buffer,
     light_index_capacity: usize,
     light_count: u32,
+    /// `df_guard` 的零值来源：只读存储槽，始终为 0，但编译期不知道其内容。
+    /// 不能改回用 `GpuGlobals::_pad`：uniform 字段的守卫在部分驱动编译中会失效。
+    df_zero_buffer: wgpu::Buffer,
     accumulation_buffer: wgpu::Buffer,
     display_texture: wgpu::Texture,
     display_view: wgpu::TextureView,
@@ -288,6 +291,16 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -335,6 +348,7 @@ impl GpuRenderer {
         });
         // 存储缓冲不能是 0 字节：没有灯的场景也占 1 个 u32。
         let light_index_buffer = create_light_index_buffer(&device, 1);
+        let df_zero_buffer = create_df_zero_buffer(&device);
         let accumulation_buffer = create_accumulation_buffer(&device, width, height, 0);
         let (display_texture, display_view) = create_display_texture(&device, width, height);
 
@@ -347,6 +361,7 @@ impl GpuRenderer {
             &light_index_buffer,
             &accumulation_buffer,
             &display_view,
+            &df_zero_buffer,
         );
 
         let renderer = Self {
@@ -362,6 +377,7 @@ impl GpuRenderer {
             light_index_buffer,
             light_index_capacity: 1,
             light_count: 0,
+            df_zero_buffer,
             accumulation_buffer,
             display_texture,
             display_view,
@@ -384,6 +400,9 @@ impl GpuRenderer {
             0,
             bytemuck::bytes_of(&GpuCamera::default()),
         );
+        renderer
+            .queue
+            .write_buffer(&renderer.df_zero_buffer, 0, bytemuck::bytes_of(&0u32));
         renderer
     }
 
@@ -730,6 +749,7 @@ impl GpuRenderer {
             &self.light_index_buffer,
             &self.accumulation_buffer,
             &self.display_view,
+            &self.df_zero_buffer,
         );
     }
 
@@ -885,6 +905,17 @@ fn create_light_index_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Bu
     })
 }
 
+/// 给 WGSL `df_guard` 提供「运行时恒为 0、编译期未知」的存储值。
+/// 它不随场景、尺寸或重采样变化，创建后写一次 0 即可。
+fn create_df_zero_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smallpt df guard zero"),
+        size: size_of::<u32>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_bind_group(
     device: &wgpu::Device,
@@ -895,6 +926,7 @@ fn create_bind_group(
     light_indices: &wgpu::Buffer,
     accumulation: &wgpu::Buffer,
     display_view: &wgpu::TextureView,
+    df_zero: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("smallpt bind group"),
@@ -923,6 +955,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: light_indices.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: df_zero.as_entire_binding(),
             },
         ],
     })
@@ -1179,6 +1215,53 @@ mod tests {
                     expected[channel]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpu_classic_smallpt_keeps_float_float_precision_in_render() {
+        // 回归：`df_guard` 曾用 `GpuGlobals::_pad` 这个 uniform padding 充当
+        // 「编译期未知的 0」。在真实窗口里偶尔会看到整个场景出现与
+        // df_guard 被优化掉（或退回普通 f32 求交）完全一致的条纹与自交
+        // 伪影；重新采样不修复、重启进程才恢复。这里用 320×240×64，把
+        // df_guard 换成恒等函数时，显示均值会从 113.8/255 升到 151.6/255；
+        // 现在零值来自只读存储槽（binding 6）并缓存在 per-invocation private
+        // 变量里，两个种子都应留在正常范围。
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU float-float 精度回归：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = crate::scene::library::find_builtin("smallpt_cornell")
+            .expect("smallpt_cornell 应存在")
+            .load();
+        let (width, height) = (320u32, 240u32);
+        for seed in [2026u32, 7] {
+            let mut renderer = GpuRenderer::new(
+                test_gpu.device.clone(),
+                test_gpu.queue.clone(),
+                width,
+                height,
+            );
+            renderer.set_seed(seed);
+            renderer.set_scene(&scene, width, height);
+            renderer.render_samples(64);
+            let display = renderer.read_display_rgba8();
+            let mean = display
+                .chunks(4)
+                .flat_map(|pixel| pixel[..3].iter())
+                .map(|v| f64::from(*v))
+                .sum::<f64>()
+                / (f64::from(width) * f64::from(height) * 3.0);
+            eprintln!("[df precision regression] seed={seed} mean={mean:.2}/255");
+            assert!(
+                mean < 125.0,
+                "smallpt_cornell 的 float-float 求交精度丢失（seed={seed}，均值 {mean:.2}/255）；\
+                 请确认 df_guard 的零来自存储缓冲 binding 6，而不是被优化成恒等函数"
+            );
+            assert!(
+                mean > 108.0,
+                "smallpt_cornell 显示异常偏暗（seed={seed}，均值 {mean:.2}/255）"
+            );
         }
     }
 

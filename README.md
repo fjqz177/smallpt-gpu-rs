@@ -310,8 +310,10 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
   1e4~1e5 的巨型球会让 f32 的 `b*b - op.dot(op) + rad*rad` 发生灾难性抵消：原本
   `2810.51` 的交点距离偏成 `2813.34`，最终画面（1024 spp）地面系统性少蓝约 4/255。
   `tracer smallpt` 现在使用 CPU `intersect_sphere_precise` / WGSL `intersect_sphere_precise`
-  的 float-float（约 48 位尾数）求交；WGSL 还必须在 TwoSum 的中间值上异或
-  `globals._pad2`（恒 0 但编译期未知），否则驱动会把补偿项代数化简成 0。
+  的 float-float（约 48 位尾数）求交；WGSL 还必须在 TwoSum 的中间值上异或一个
+  「运行时恒 0 但编译期未知」的值，否则驱动会把补偿项代数化简成 0。这个零来自
+  binding 6 的只读存储槽，不能放回 `Globals` 的 uniform padding（原写法会偶发被
+  驱动优化穿透，整个画面退化成巨型球自交条纹）。
   显式 SmallptGPU 语义仍保留原版的 f32 求交。
 - **vista 的官方图与声明互相矛盾**：[主页的 vista.png](http://www.kevinbeason.com/smallpt/vista.png)
   （[本地副本](references/kevin-beason/vista.png)）是暮色粉天空、没有玻璃球和灌木；
