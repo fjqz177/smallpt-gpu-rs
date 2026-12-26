@@ -247,7 +247,8 @@ DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分�
 #### 4.5.1 对齐原版 double 的 float-float 求交
 
 原版 smallpt 的 `Sphere::intersect` 用 `double`，而 SmallptGPU 的 `SphereIntersect` 用
-`float`。extraScenes 里有半径 1e4~1e5 的巨大球：`b*b - op.dot(op) + rad*rad` 三个约 1e10
+`float`。extraScenes 里有半径 1e4~1e5 的巨大球：按单位方向假设写成的
+`b*b - op.dot(op) + rad*rad` 三个约 1e10
 的数相减后只剩 1e5 量级，f32 的 24 位尾数会丢掉大量有效位。实测 sky 1024×768×1024 spp：
 朴素 f32 相当于 C++ 改用 float + 同一算法，地面系统性少蓝约 4/255（平均 RGB
 `[102.33,87.32,107.52]` 对 double 基准 `[101.83,88.09,111.52]`）；只要把 `intersect` 改回
@@ -319,6 +320,28 @@ JavaScript/Haskell/Swift 移植、smallpaint 等其余社区项目没有内置�
 额外权重方差；同样的 32768 spp 测试降到 RMSE 1.70/255，最大通道差大于 32 的像素为 0。
 修复后多用 8 倍样本时 RMSE 从 4.77 降到 1.70（约 2.8×，符合 `1/√N`）。显式
 SmallptGPU 模式的 `radiance` 仍保留原版 `P` 公式，`overlap` 使用的只是 `radiance_classic`。
+
+#### 4.5.5 `normalize` 的 1 ulp 与山湖云层暗带
+
+`vista_declaration` 的云由互相重叠的漫反射球组成。拖动中键改变视角后，GPU 云层上会出现
+一条只随视角移动的暗带，同一相机、同一种子的 CPU 参考没有；换种子后暗带仍在。根因不是
+场景几何，而是**把归一化后的 f32 方向当成严格单位向量求交**：
+
+- `normalize()` 后的 `d·d` 常是 `1 ± 1 ulp`；球面二次方程写成 `b² - (op·op - r²)` 等于
+  偷偷令 `a = d·d = 1`。云在约 2160 单位外，其中 `op² ≈ 4.8e6`，`a` 的 1e-7 相对误差
+  会把 ~919 的判别式改变约 0.1，再经 `t = b - √disc` 放大成 0.003~0.01 的交点径向误差。
+- 交点因此可能落到球面内侧。漫反射弹射从该点沿外法线半球出发，同一颗球的 `t_far`
+  变成 0.01 量级并大于 `EPSILON`，求交把它误当成一次新的表面命中；此时 `nl` 翻向球内，
+  路径被反复困住，形成暗带。CPU/GPU 的 `normalize()` 舍入方向不同，所以 GPU 明显、CPU
+  参考只有较轻的整体偏差；提高 `EPSILON` 只是掩盖症状。
+
+CPU 与 WGSL 的 `intersect_sphere` / `intersect_sphere_precise` 因此都改用保留二次项系数的
+完整公式：`a = d·d, b = op·d, c = op·op - r²`，`t = (b ± √(b² - a·c)) / a`。
+`EPSILON = 0.01`、球体几何和路径追踪语义都不变；单位方向场景下与原公式数学等价。
+`sphere_intersection_keeps_hit_points_on_the_surface_when_direction_is_not_exactly_unit`
+钉住径向误差；`gpu_and_cpu_agree_for_classic_vista_cloud_without_self_hit_band` 在这台机器的
+RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素的平均通道差
+0.054/255、最大 1.33/255（修复前 768 spp 云层平均差 7.7/255，集中成暗带）。
 
 ## 5. GPU 后端（wgpu 30 + WGSL）
 

@@ -145,21 +145,30 @@ fn sample_cosine_hemisphere(normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<
 // 只传球心与半径，而不是整个 GpuSphere：求交用不到发光、颜色与材质，
 // 每条光路要对全部球做 7 次弹射 + 阴影射线的求交，少读 32 字节 × 球数 × 次数的
 // 存储缓冲带宽。spheres[i].center / .radius 在 WGSL 里是单成员读取。
+//
+// 与 cpu.rs 的 intersect_sphere 一样，这里保留方向长度的二次项 a = d·d：
+// normalize 后的 f32 向量长度仍会差 1 ulp，在几千单位外会让交点偏出球面约 0.01，
+// 刚弹走的射线就可能立即“再次击中”同一颗球。
 fn intersect_sphere(center: vec3<f32>, radius: f32, origin: vec3<f32>, direction: vec3<f32>) -> f32 {
     let op = center - origin;
     let b = dot(op, direction);
-    let discriminant = b * b - dot(op, op) + radius * radius;
+    let a = dot(direction, direction);
+    if (a <= 0.0) {
+        return 0.0;
+    }
+    let c = dot(op, op) - radius * radius;
+    let discriminant = b * b - a * c;
     if (discriminant < 0.0) {
         return 0.0;
     }
     let root = sqrt(discriminant);
-    var t = b - root;
-    if (t > EPSILON) {
-        return t;
+    let t_near = (b - root) / a;
+    if (t_near > EPSILON) {
+        return t_near;
     }
-    t = b + root;
-    if (t > EPSILON) {
-        return t;
+    let t_far = (b + root) / a;
+    if (t_far > EPSILON) {
+        return t_far;
     }
     return 0.0;
 }
@@ -239,7 +248,9 @@ fn intersect_sphere_precise(
 
     let b = df_add(df_add(df_mul(opx, dx), df_mul(opy, dy)), df_mul(opz, dz));
     let op_sq = df_add(df_add(df_sq(opx), df_sq(opy)), df_sq(opz));
-    let disc_pair = df_add(df_sub(df_sq(b), op_sq), df_sq(Df(radius, 0.0)));
+    let a = df_add(df_add(df_sq(dx), df_sq(dy)), df_sq(dz));
+    let c = df_sub(op_sq, df_sq(Df(radius, 0.0)));
+    let disc_pair = df_sub(df_sq(b), df_mul(a, c));
     let discriminant = disc_pair.hi + disc_pair.lo;
     if (discriminant < 0.0) {
         return 0.0;
@@ -247,11 +258,15 @@ fn intersect_sphere_precise(
 
     let root = sqrt(discriminant);
     let b_value = b.hi + b.lo;
-    let t_near = b_value - root;
+    let a_value = a.hi + a.lo;
+    if (a_value <= 0.0) {
+        return 0.0;
+    }
+    let t_near = (b_value - root) / a_value;
     if (t_near > EPSILON) {
         return t_near;
     }
-    let t_far = b_value + root;
+    let t_far = (b_value + root) / a_value;
     if (t_far > EPSILON) {
         return t_far;
     }

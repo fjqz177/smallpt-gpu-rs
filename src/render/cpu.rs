@@ -80,13 +80,19 @@ pub struct Hit {
 
 /// 求一条射线与单个球面的最近正交点（射线方程见函数体注释）。
 ///
-/// 推导：设球心 `c`、半径 `r`、`op = c - o`，射线上点为 `o + t·d`（`d` 是单位向量）。
+/// 推导：设球心 `c`、半径 `r`、`op = c - o`，射线上点为 `o + t·d`。
 ///
 /// ```text
+/// a = d·d，b = op·d，c = op·op - r²
 /// |o + t·d - c|² = r²
-/// t² - 2·(op·d)·t + (op·op - r²) = 0
-/// t = (op·d) ± sqrt((op·d)² - op·op + r²)
+/// a·t² - 2·b·t + c = 0
+/// t = (b ± sqrt(b² - a·c)) / a
 /// ```
+///
+/// 这里**不假设 `d` 已精确归一化**。`normalize()` 后的 f32 方向长度仍可能差 1 ulp；
+/// 对几百到几千单位远的交点，这点平方长度误差会让交点沿半径偏出约 `t·ulp`，
+/// 掠射时甚至达到百分之几——刚弹走的射线会被误判成再次击中同一颗球。
+/// 保留二次项系数 `a = d·d` 才能让交点真正落回球面。
 ///
 /// 先试较小的根（从外面进入球体），它不大于 `EPSILON` 时再试较大的根
 /// （可能是相机/光线从球体内部射出）。两个根都不行就返回 `None`。
@@ -94,18 +100,23 @@ pub struct Hit {
 #[inline]
 pub fn intersect_sphere(sphere: &Sphere, ray: &Ray) -> Option<f32> {
     let op = sphere.center - ray.origin;
+    let direction_len_sq = ray.direction.length_sq();
+    if direction_len_sq <= 0.0 {
+        return None;
+    }
     let b = op.dot(ray.direction);
-    let discriminant = b * b - op.length_sq() + sphere.radius * sphere.radius;
+    let c = op.length_sq() - sphere.radius * sphere.radius;
+    let discriminant = b * b - direction_len_sq * c;
     if discriminant < 0.0 {
         return None;
     }
     let root = discriminant.sqrt();
 
-    let t_near = b - root;
+    let t_near = (b - root) / direction_len_sq;
     if t_near > EPSILON {
         return Some(t_near);
     }
-    let t_far = b + root;
+    let t_far = (b + root) / direction_len_sq;
     if t_far > EPSILON { Some(t_far) } else { None }
 }
 
@@ -187,7 +198,9 @@ pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
     let b = opx.mul(dx).add(opy.mul(dy)).add(opz.mul(dz));
     let op_sq = opx.sq().add(opy.sq()).add(opz.sq());
     let radius = Df::from_f32(sphere.radius);
-    let discriminant = b.sq().sub(op_sq).add(radius.sq());
+    let a = dx.sq().add(dy.sq()).add(dz.sq());
+    let c = op_sq.sub(radius.sq());
+    let discriminant = b.sq().sub(a.mul(c));
     let discriminant = discriminant.hi + discriminant.lo;
     if discriminant < 0.0 {
         return None;
@@ -195,11 +208,15 @@ pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
 
     let root = discriminant.sqrt();
     let b = b.hi + b.lo;
-    let t_near = b - root;
+    let a = a.hi + a.lo;
+    if a <= 0.0 {
+        return None;
+    }
+    let t_near = (b - root) / a;
     if t_near > EPSILON {
         return Some(t_near);
     }
-    let t_far = b + root;
+    let t_far = (b + root) / a;
     if t_far > EPSILON { Some(t_far) } else { None }
 }
 
@@ -729,6 +746,41 @@ mod tests {
     }
 
     #[test]
+    fn sphere_intersection_keeps_hit_points_on_the_surface_when_direction_is_not_exactly_unit() {
+        // normalize() 之后 f32 方向的平方长度仍可能是 0.9999999；若把方向当严格单位向量，
+        // 远处的掠射交点会陷进球面 0.006，下一条弹射射线就会立即再次命中同一颗球。
+        let direction = Vec3::new(1.0, 2.0, 3.0).normalize();
+        assert_ne!(
+            direction.length_sq(),
+            1.0,
+            "这个回归样本必须保留 normalize 的 1 ulp 误差，否则测试失去意义"
+        );
+        let sphere = Sphere::new(direction * 1000.0, 10.0, Vec3::ONE, Material::Diffuse);
+        let ray = Ray::new(Vec3::ZERO, direction);
+
+        // 旧的单位方向公式确实会让同一个样本偏出球面。
+        let b = sphere.center.dot(direction);
+        let old_t = b - (b * b - sphere.center.length_sq() + 100.0).sqrt();
+        let old_radial_error = (ray.at(old_t) - sphere.center).length() - sphere.radius;
+        assert!(
+            old_radial_error < -5.0e-3,
+            "旧公式应把交点陷进球面：实际径向误差 {old_radial_error}"
+        );
+
+        for (label, t) in [
+            ("f32", intersect_sphere(&sphere, &ray)),
+            ("Df", intersect_sphere_precise(&sphere, &ray)),
+        ] {
+            let t = t.unwrap_or_else(|| panic!("{label} 求交不应漏掉这个可见球"));
+            let radial_error = (ray.at(t) - sphere.center).length() - sphere.radius;
+            assert!(
+                radial_error.abs() < 5.0e-4,
+                "{label} 求交的交点应落回球面：径向误差 {radial_error}"
+            );
+        }
+    }
+
+    #[test]
     fn scene_intersection_picks_the_closest_sphere() {
         let scene = Scene::new(
             default_scene().load().camera,
@@ -767,15 +819,17 @@ mod tests {
             f64::from(ray.direction.z),
         );
         let b = ox * dx + oy * dy + oz * dz;
+        let a = dx * dx + dy * dy + dz * dz;
         let radius = f64::from(sphere.radius);
-        let discriminant = b * b - (ox * ox + oy * oy + oz * oz) + radius * radius;
+        let c = ox * ox + oy * oy + oz * oz - radius * radius;
+        let discriminant = b * b - a * c;
         assert!(discriminant >= 0.0);
         let root = discriminant.sqrt();
-        let near = b - root;
+        let near = (b - root) / a;
         if near > f64::from(EPSILON) {
             near
         } else {
-            let far = b + root;
+            let far = (b + root) / a;
             assert!(far > f64::from(EPSILON));
             far
         }

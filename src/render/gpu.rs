@@ -841,7 +841,7 @@ fn create_bind_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::cpu::render_reference;
+    use crate::render::cpu::{intersect_scene_precise, render_reference, sample_pixel_radiance};
     use crate::render::tonemap::encode_rgb8;
     use crate::scene::library::default_scene;
     use std::time::Instant;
@@ -1034,6 +1034,87 @@ mod tests {
         let gpu = renderer.read_accumulation();
         let cpu = render_reference(&scene, width, height, samples, seed);
         assert_parity("gpu classic sky parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_classic_vista_cloud_without_self_hit_band() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        // 截图里的拖动后相机：origin 变成 (49.81, 51.97, 295.58)，注视点保持不动。
+        // 此时 vista_declaration 的云层（球 19/20）会暴露下面这个回归。
+        let mut scene = crate::scene::library::find_builtin("vista_declaration")
+            .expect("vista_declaration 应存在")
+            .load();
+        scene.camera.origin = Vec3::new(49.81, 51.97, 295.58);
+        let (width, height) = (960u32, 720u32);
+        let samples = 96u32;
+        let seed = 2026u32;
+
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let basis = scene.camera.basis(width, height);
+        let inv_samples = 1.0 / samples as f32;
+
+        // 只看云层：CPU 以相同的像素/样本编号重算这两颗球覆盖的像素。
+        // 修复前它们平均差约 7/255，且差值集中在一条自命中暗带上。
+        let (x0, y0, cw, ch) = (520u32, 150u32, 125u32, 120u32);
+        let mut cloud_pixels = 0usize;
+        let mut absolute_sum = 0.0_f64;
+        let mut max_difference = 0.0_f32;
+        for y in y0..y0 + ch {
+            for x in x0..x0 + cw {
+                let center_ray = basis.ray(x, y, 0.0, 0.0);
+                let Some(hit) = intersect_scene_precise(&scene, &center_ray) else {
+                    continue;
+                };
+                if hit.index != 19 && hit.index != 20 {
+                    continue;
+                }
+                cloud_pixels += 1;
+                let mut cpu_sum = Vec3::ZERO;
+                for sample_index in 0..samples {
+                    cpu_sum += sample_pixel_radiance(&scene, &basis, seed, sample_index, x, y);
+                }
+                let cpu_mean = cpu_sum * inv_samples;
+                let g = gpu[(y * width + x) as usize];
+                let gpu_mean = Vec3::new(g[0], g[1], g[2]) * inv_samples;
+                let cpu_rgb = encode_rgb8(cpu_mean, ToneMap::Clamp, 0.0, 2.2);
+                let gpu_rgb = encode_rgb8(gpu_mean, ToneMap::Clamp, 0.0, 2.2);
+                let difference = cpu_rgb
+                    .iter()
+                    .zip(gpu_rgb.iter())
+                    .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                    .sum::<f64>()
+                    / 3.0;
+                absolute_sum += difference;
+                max_difference = max_difference.max(difference as f32);
+            }
+        }
+        assert!(cloud_pixels > 2000, "云层掩码太小：{cloud_pixels} 像素");
+        let mean_absolute_difference = absolute_sum / cloud_pixels as f64;
+        eprintln!(
+            "[vista cloud parity] {cloud_pixels} 像素，平均通道误差 {mean_absolute_difference:.3}/255，最大 {max_difference:.2}/255"
+        );
+        // 修复后 96 spp 实测平均约 0.08/255、最大约 1.3/255；
+        // 旧求交公式会在这片云上留下 7/255 量级差（单像素最大差值 >30）。
+        assert!(
+            mean_absolute_difference < 0.5,
+            "GPU/CPU 云层出现系统性亮度差：平均 {mean_absolute_difference:.3}/255"
+        );
+        assert!(
+            max_difference < 4.0,
+            "GPU/CPU 云层单个像素差过大：最大 {max_difference:.2}/255"
+        );
     }
 
     #[test]
