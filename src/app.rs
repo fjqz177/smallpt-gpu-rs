@@ -166,7 +166,7 @@ pub(crate) struct LayoutRects {
     pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
     /// 绘画感模式下方两个快捷按钮（只在 painterly 模式画出来时记录）。
     pub smallpaint_scene_button: Option<egui::Rect>,
-    pub smallpaint_display_button: Option<egui::Rect>,
+    pub smallpaint_context_button: Option<egui::Rect>,
 }
 
 /// 给自动验收脚本（`examples/gui_qa.rs`）用的上一帧布局矩形。不是稳定 API。
@@ -178,7 +178,7 @@ pub struct QaLayout {
     pub scene_cards: Vec<(&'static str, egui::Rect)>,
     pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
     pub smallpaint_scene_button: Option<egui::Rect>,
-    pub smallpaint_display_button: Option<egui::Rect>,
+    pub smallpaint_context_button: Option<egui::Rect>,
 }
 
 /// 给自动验收脚本用的状态快照：每一步注入事件后用它断言结果。
@@ -197,6 +197,8 @@ pub struct QaSnapshot {
     pub scene_title: String,
     pub tracing_mode: TracingMode,
     pub gamma: f32,
+    pub smallpaint_native: bool,
+    pub smallpaint_compat_scale: f32,
     pub toast: Option<String>,
 }
 
@@ -476,7 +478,7 @@ impl SmallptApp {
             scene_cards: self.layout_rects.scene_cards.clone(),
             tracing_mode_buttons: self.layout_rects.tracing_mode_buttons.clone(),
             smallpaint_scene_button: self.layout_rects.smallpaint_scene_button,
-            smallpaint_display_button: self.layout_rects.smallpaint_display_button,
+            smallpaint_context_button: self.layout_rects.smallpaint_context_button,
         }
     }
 
@@ -499,6 +501,8 @@ impl SmallptApp {
             scene_title: self.scene_title.clone(),
             tracing_mode: self.scene.tracing_mode,
             gamma: self.settings.gamma,
+            smallpaint_native: self.scene.smallpaint_native,
+            smallpaint_compat_scale: self.scene.smallpaint_compat_scale,
             toast: self.toast.as_ref().map(|toast| toast.text.clone()),
         }
     }
@@ -570,6 +574,80 @@ impl SmallptApp {
     /// 场景是否相对刚加载时被修改过。
     pub(crate) fn is_modified(&self) -> bool {
         self.scene != self.pristine
+    }
+
+    /// 界面切换路径追踪语义的唯一入口。
+    ///
+    /// 普通 smallpt 场景（`smallpaint_native == false`）第一次切到 smallpaint 时，
+    /// 需要重新标定亮度：原版 smallpaint 把材质颜色当 0–255 用、漫反射带 0.1 魔法
+    /// 系数并且最后 ÷255；普通 smallpt 的颜色在 0–1、光也按显式光采样标定。
+    /// 这里先用低分辨率 CPU 预采样估算一个倍率写回 `Scene`，之后 CPU 与 GPU 都乘它。
+    pub(crate) fn set_tracing_mode(&mut self, mode: TracingMode) {
+        if self.scene.tracing_mode == mode {
+            return;
+        }
+        self.scene.tracing_mode = mode;
+        if mode == TracingMode::SmallpaintPainterly && !self.scene.smallpaint_native {
+            self.fit_smallpaint_compat_scale();
+        }
+    }
+
+    /// 为当前普通场景估算 smallpaint 通用绘画感的亮度倍率。
+    ///
+    /// 只用 current-scene 的一次低分辨率 CPU 预采样（不碰 GPU 累积）。目标是把
+    /// 「Clamp + 当前 Gamma」下的平均显示亮度对齐到约 0.45，接近原版 smallpaint
+    /// 截图的整体亮度。重球场景会自动缩小预采样分辨率。
+    pub(crate) fn fit_smallpaint_compat_scale(&mut self) {
+        let heavy = self.scene.spheres.len() > 100;
+        let longest = self.settings.width.max(self.settings.height).max(1) as f32;
+        let max_side = if heavy { 24.0 } else { 48.0 };
+        let factor = (max_side / longest).min(1.0);
+        let width = ((self.settings.width as f32 * factor).round() as u32).max(8);
+        let height = ((self.settings.height as f32 * factor).round() as u32).max(8);
+        let samples = if heavy { 1 } else { 2 };
+
+        let saved_scale = self.scene.smallpaint_compat_scale;
+        self.scene.smallpaint_compat_scale = 1.0;
+        let preview = crate::render::cpu::render_reference_parallel_display(
+            &self.scene,
+            width,
+            height,
+            samples,
+            self.settings.seed,
+        );
+        let mean = if preview.is_empty() {
+            0.0
+        } else {
+            preview
+                .iter()
+                .map(|color| f64::from((color.x + color.y + color.z) / 3.0))
+                .sum::<f64>()
+                / preview.len() as f64
+        };
+        let target = 0.45_f64.powf(f64::from(self.settings.gamma.clamp(0.05, 3.5)));
+        if mean.is_finite() && mean > 1.0e-8 && target.is_finite() {
+            let scale = (target / mean).clamp(1.0e-4, 1.0e4) as f32;
+            self.scene.smallpaint_compat_scale = scale;
+            log::info!(
+                "smallpaint 通用绘画感亮度倍率：×{scale:.4}（预采样 {width}×{height}×{samples}，均值 {mean:.5}，Gamma {}）",
+                self.settings.gamma
+            );
+            self.set_toast(
+                format!("已切到 smallpaint 通用绘画感：按当前场景适配亮度 ×{scale:.2}（可继续调曝光/重新适配）"),
+                ToastTone::Info,
+            );
+        } else {
+            // 预采样全黑或数值异常：至少退回一个安全倍率，别把 0–1 场景再除 255。
+            self.scene.smallpaint_compat_scale = saved_scale.max(1.0);
+            log::warn!(
+                "smallpaint 通用绘画感预采样均值为 0 或非有限，沿用亮度倍率 ×{}",
+                self.scene.smallpaint_compat_scale
+            );
+            self.set_toast(
+                "已切到 smallpaint 通用绘画感；预采样全黑，可手动调曝光或换场景",
+                ToastTone::Warn,
+            );
+        }
     }
 
     /// 在屏幕底部弹出一条提示消息。

@@ -39,7 +39,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
 fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     widgets::section_title(ui, "路径追踪器");
     app.layout_rects.smallpaint_scene_button = None;
-    app.layout_rects.smallpaint_display_button = None;
+    app.layout_rects.smallpaint_context_button = None;
     let gap = ui.spacing().item_spacing.x;
     let width = ((ui.available_width() - 2.0 * gap) / 3.0).max(56.0);
     app.layout_rects.tracing_mode_buttons.clear();
@@ -62,7 +62,7 @@ fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
                 .tracing_mode_buttons
                 .push((mode, response.rect));
             if response.clicked() {
-                app.scene.tracing_mode = mode;
+                app.set_tracing_mode(mode);
             }
         }
     });
@@ -78,20 +78,37 @@ fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
             if load_scene.clicked() {
                 actions.push(Action::LoadBuiltin("smallpaint"));
             }
-            let display = ui
-                .button("原作显示（Gamma 1.0）")
-                .on_hover_text("smallpaint 不作色调映射，直接写 0–255；这里切到 Clamp + EV 0 + Gamma 1.0 以对齐它的观感");
-            app.layout_rects.smallpaint_display_button = Some(display.rect);
-            if display.clicked() {
-                app.settings.tone_map = ToneMap::Clamp;
-                app.settings.exposure_ev = 0.0;
-                app.settings.gamma = 1.0;
+            if app.scene.smallpaint_native {
+                let display = ui
+                    .button("原作显示（Gamma 1.0）")
+                    .on_hover_text("smallpaint 不作色调映射，直接写 0–255；这里切到 Clamp + EV 0 + Gamma 1.0 以对齐它的观感");
+                app.layout_rects.smallpaint_context_button = Some(display.rect);
+                if display.clicked() {
+                    app.settings.tone_map = ToneMap::Clamp;
+                    app.settings.exposure_ev = 0.0;
+                    app.settings.gamma = 1.0;
+                }
+            } else {
+                let fit = ui
+                    .button("适配亮度")
+                    .on_hover_text("用当前场景的低分辨率 CPU 预采样重新估计亮度倍率；改过 Gamma/颜色或换种子后可再点一次");
+                app.layout_rects.smallpaint_context_button = Some(fit.rect);
+                if fit.clicked() {
+                    app.fit_smallpaint_compat_scale();
+                }
             }
         });
-        widgets::hint(
-            ui,
-            "这是有意保留的采样 bug：两个 Halton 维度完全相关，半球样本不旋转也不归一化，还会让原版的球面求交出现假命中。不是无偏路径追踪。",
-        );
+        if app.scene.smallpaint_native {
+            widgets::hint(
+                ui,
+                "这是有意保留的采样 bug：两个 Halton 维度完全相关，半球样本不旋转也不归一化，还会让原版的球面求交出现假命中。不是无偏路径追踪。",
+            );
+        } else {
+            widgets::hint(
+                ui,
+                "通用绘画感：保留相关 Halton、未旋转未归一化半球与假命中；普通 smallpt 场景改用朝向法线、真实巨型球求交和 1.0 漫反射倍率，并按当前场景适配亮度。",
+            );
+        }
     } else {
         widgets::hint(
             ui,

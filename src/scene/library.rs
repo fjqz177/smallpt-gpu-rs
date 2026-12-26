@@ -295,6 +295,11 @@ mod tests {
                 scene.tracing_mode, expected_mode,
                 "场景 {id} 的追踪语义不对"
             );
+            assert_eq!(
+                scene.smallpaint_native,
+                id == "smallpaint",
+                "只有内置 smallpaint 场景使用原版 smallpaint 的原生亮度/平面约定"
+            );
             assert!(scene.camera.origin.is_finite());
         }
     }

@@ -371,6 +371,9 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
 
     let mut scene = Scene::new(camera, spheres);
     scene.tracing_mode = tracing_mode;
+    // `tracer smallpaint` 的 .scn 采用原版 smallpaint 的原生约定（切平面墙 + 0.1 权重）。
+    // 从界面把普通 smallpt 场景临时切到 smallpaint 时不会经过这里，兼容规则见架构文档。
+    scene.smallpaint_native = tracing_mode == TracingMode::SmallpaintPainterly;
     Ok(scene)
 }
 
@@ -531,6 +534,7 @@ mod tests {
             let source = format!("camera 0 0 5 0 0 0\n{header}\nsize 0\n");
             let scene = parse_scene(&source).unwrap();
             assert_eq!(scene.tracing_mode, TracingMode::SmallpaintPainterly);
+            assert!(scene.smallpaint_native);
             assert_eq!(scene.camera.fov_degrees, 114.59156);
         }
     }

@@ -5,7 +5,7 @@
 //!   由 `SmallptApp::qa_layout` / `qa_sphere_screen_position` 提供。面板宽度、字号或
 //!   窗口尺寸变化后不需要同步维护坐标；
 //! - 每一步注入事件后都用 `SmallptApp::qa_snapshot` **断言状态**（选中了哪颗球、
-//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 17 张 PNG。
+//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 18 张 PNG。
 //!
 //! 运行：`cargo run --release --example gui_qa`，退出码非零即有断言失败。
 
@@ -35,9 +35,10 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (510, "11_wheel_outside.png"),
     (638, "12_wheel_recovered.png"),
     (760, "13_smallpaint.png"),
+    (870, "14_smallpaint_compat.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 775;
+const CLOSE_AT_FRAME: u32 = 885;
 
 struct QaApp {
     inner: SmallptApp,
@@ -323,6 +324,29 @@ impl eframe::App for QaApp {
                 frame,
                 "smallpaint 体验状态应保持到截图之后",
             ),
+            774 => check(
+                snapshot.scene_id == Some("cornell")
+                    && snapshot.tracing_mode == TracingMode::ExplicitLights
+                    && !snapshot.smallpaint_native,
+                frame,
+                "点击康奈尔盒卡片应回到普通 smallpt 场景与显式光采样语义",
+            ),
+            782 => check(
+                snapshot.scene_id == Some("cornell")
+                    && snapshot.tracing_mode == TracingMode::SmallpaintPainterly
+                    && !snapshot.smallpaint_native
+                    && (snapshot.smallpaint_compat_scale - 1.0).abs() > 1.0e-4,
+                frame,
+                "普通场景切到 smallpaint 应启用通用绘画感兼容模式并自动适配亮度倍率",
+            ),
+            874 => check(
+                snapshot.scene_id == Some("cornell")
+                    && snapshot.tracing_mode == TracingMode::SmallpaintPainterly
+                    && !snapshot.smallpaint_native
+                    && (snapshot.smallpaint_compat_scale - 1.0).abs() > 1.0e-4,
+                frame,
+                "通用绘画感兼容状态应保持到 14 号截图之后",
+            ),
             _ => {}
         }
 
@@ -463,8 +487,19 @@ impl eframe::App for QaApp {
         if let Some(rect) = layout.smallpaint_scene_button {
             click_at(events, frame, 650, rect.center());
         }
-        if let Some(rect) = layout.smallpaint_display_button {
+        if let Some(rect) = layout.smallpaint_context_button {
             click_at(events, frame, 658, rect.center());
+        }
+        // ---------- smallpaint 通用绘画感（普通 smallpt 场景） ----------
+        if let Some((_, card)) = layout.scene_cards.iter().find(|(id, _)| *id == "cornell") {
+            click_at(events, frame, 768, card.center());
+        }
+        if let Some((_, rect)) = layout
+            .tracing_mode_buttons
+            .iter()
+            .find(|(mode, _)| *mode == TracingMode::SmallpaintPainterly)
+        {
+            click_at(events, frame, 776, rect.center());
         }
     }
 

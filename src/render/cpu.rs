@@ -701,10 +701,16 @@ fn radiance_smallpaint_painterly(scene: &Scene, start_ray: Ray, rng: &mut Rng) -
         let hit_point = ray.at(hit.t);
         // 原版的 Sphere::normal 是 (p - c) / r，不归一化；未归一化方向导致的「假命中」
         // 处 hit_point 根本不在球面上，normal 的长度也就不是 1。这里必须忠实保留。
-        let normal = if object.radius >= SMALLPAINT_PLANE_RADIUS {
-            (-object.center).normalize()
+        let normal = if scene.smallpaint_native {
+            if object.radius >= SMALLPAINT_PLANE_RADIUS {
+                (-object.center).normalize()
+            } else {
+                (hit_point - object.center) / object.radius
+            }
         } else {
-            (hit_point - object.center) / object.radius
+            // 兼容模式只保留「假命中」，但不让假命中点的非单位法线把权重推爆；
+            // 球面几何法线统一归一化，折射分支仍要靠它的符号区分进入/离开介质。
+            ((hit_point - object.center) / object.radius).normalized_or_zero()
         };
 
         // 原版在进入任何材质分支之前都执行：clr += Vec(emission) * 2。
@@ -718,9 +724,22 @@ fn radiance_smallpaint_painterly(scene: &Scene, start_ray: Ray, rng: &mut Rng) -
                 let u = radical_inverse_base2(halton_index);
                 let local = smallpaint_correlated_hemisphere(u);
                 // 关键 bug：不转正交基，也不归一化。
-                let new_direction = normal + local;
-                let cost = new_direction.dot(normal);
-                weight *= object.color * (cost * SMALLPAINT_DIFFUSE_SCALE);
+                // 原版 smallpaint 的平面法线朝房间里、球面法线从球心朝外，天然面向入射光；
+                // 普通 smallpt 场景的相机常在巨型房间球内部，原始法线背向房间，需要像
+                // smallpt 的 `nl` 那样翻向入射方向（只影响通用兼容模式）。
+                let diffuse_normal = if scene.smallpaint_native || normal.dot(ray.direction) < 0.0 {
+                    normal
+                } else {
+                    -normal
+                };
+                let new_direction = diffuse_normal + local;
+                let cost = new_direction.dot(diffuse_normal);
+                let diffuse_scale = if scene.smallpaint_native {
+                    SMALLPAINT_DIFFUSE_SCALE
+                } else {
+                    1.0
+                };
+                weight *= object.color * (cost * diffuse_scale);
                 ray = Ray::new(hit_point, new_direction);
             }
             Material::Specular => {
@@ -751,7 +770,13 @@ fn radiance_smallpaint_painterly(scene: &Scene, start_ray: Ray, rng: &mut Rng) -
         depth += 1;
     }
 
-    total * (1.0 / SMALLPAINT_DISPLAY_DIVISOR)
+    if scene.smallpaint_native {
+        total * (1.0 / SMALLPAINT_DISPLAY_DIVISOR)
+    } else {
+        // 通用绘画感：普通 smallpt 场景的显示线性值本来就是 0–1 量级，
+        // 不能再除以 255；用界面的低分辨率预采样估出的倍率适配各场景亮度。
+        total * scene.smallpaint_compat_scale
+    }
 }
 
 /// smallpaint 原版的 `Sphere::intersect` 逐句翻译。
@@ -809,7 +834,13 @@ fn smallpaint_intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
     let mut best_index = None;
     for (index, sphere) in scene.spheres.iter().enumerate() {
         let hit = if sphere.radius >= SMALLPAINT_PLANE_RADIUS {
-            smallpaint_intersect_plane(sphere, ray)
+            if scene.smallpaint_native {
+                smallpaint_intersect_plane(sphere, ray)
+            } else {
+                // 普通 smallpt 场景的巨型球是真实的曲面房间/天空/地形；兼容模式保留
+                // 通用球面求交（含 a=d·d），不再套用「切平面近似」。
+                intersect_sphere_precise(sphere, ray)
+            }
         } else {
             smallpaint_intersect_sphere(sphere, ray)
         };
@@ -1829,6 +1860,76 @@ mod tests {
             "smallpaint 场景不应全黑（假命中让点光源亮起来），均值 {mean}"
         );
         assert!(mean < 2.0, "smallpaint 均值高得离谱，可能权重发散: {mean}");
+    }
+
+    #[test]
+    fn smallpaint_compat_mode_on_cornell_is_lit_after_scale_fit() {
+        let mut scene = default_scene().load();
+        assert!(!scene.smallpaint_native, "cornell 是普通 smallpt 场景");
+        assert_eq!(scene.smallpaint_compat_scale, 1.0);
+        scene.tracing_mode = TracingMode::SmallpaintPainterly;
+        let (width, height, samples, seed) = (48_u32, 36_u32, 2_u32, 2026_u32);
+
+        // 普通 smallpt 的 0–1 数值进入 smallpaint 兼容语义后，未标定时通常亮一个量级
+        // 左右（不再除以 255）；界面会用同一种预采样求一个倍率，让均值落到目标亮度。
+        let raw = render_reference(&scene, width, height, samples, seed);
+        assert!(
+            raw.iter()
+                .all(|c| c.is_finite() && c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0),
+            "兼容模式不应产生 NaN/负权重"
+        );
+        let mean_raw = raw.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f32>() / raw.len() as f32;
+        let target = 0.45_f32.powf(2.2);
+        scene.smallpaint_compat_scale = target / mean_raw;
+
+        let fitted = render_reference(&scene, width, height, samples, seed);
+        assert!(fitted.iter().all(|c| c.is_finite()));
+        let mean_fitted =
+            fitted.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f32>() / fitted.len() as f32;
+        assert!(
+            (mean_fitted - target).abs() < 1.0e-4,
+            "兼容模式亮度倍率应把均值对齐到 {target}，实际 {mean_fitted}"
+        );
+        assert!(
+            mean_raw > 1.0,
+            "这个回归场景应能体现普通 smallpt 数值用原版 ÷255 会偏暗（raw mean={mean_raw}）"
+        );
+    }
+
+    #[test]
+    fn smallpaint_compat_all_other_builtin_scenes_are_lit_after_scale_fit() {
+        let (width, height, samples, seed) = (24_u32, 18_u32, 1_u32, 2026_u32);
+        let target = 0.45_f32.powf(2.2);
+        for entry in crate::scene::BUILTIN_SCENES {
+            if entry.id == "smallpaint" {
+                continue;
+            }
+            let mut scene = entry.load();
+            assert!(!scene.smallpaint_native, "{} 不是原生 smallpaint", entry.id);
+            scene.tracing_mode = TracingMode::SmallpaintPainterly;
+            let raw = render_reference(&scene, width, height, samples, seed);
+            let raw_mean =
+                raw.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f32>() / raw.len() as f32;
+            assert!(
+                raw_mean.is_finite() && raw_mean > 0.0,
+                "{} 在兼容模式下预采样全黑或非有限",
+                entry.id
+            );
+            scene.smallpaint_compat_scale = target / raw_mean;
+            let fitted = render_reference(&scene, width, height, samples, seed);
+            assert!(
+                fitted.iter().all(|c| c.is_finite()),
+                "{} 在兼容模式下出现非有限值",
+                entry.id
+            );
+            let fitted_mean =
+                fitted.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f32>() / fitted.len() as f32;
+            assert!(
+                (fitted_mean - target).abs() < 1.0e-4,
+                "{} 的兼容模式倍率没有把均值对齐到 {target}：{fitted_mean}",
+                entry.id
+            );
+        }
     }
 
     #[test]

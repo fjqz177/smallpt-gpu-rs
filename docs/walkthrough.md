@@ -207,8 +207,9 @@ caustic3 5/1、cornell_large 9/1、complex 783/1）。
 
 这一步文件最多、也最容易踩坑。按“数据先行”的顺序读：
 
-1. **`render/shader.wgsl` 顶部**：`GpuSphere`（48B）、`GpuCamera`（64B）、`Globals`（48B）与
-   binding 表。注意 `vec3<f32>` 的 16 字节对齐与后面的标量刚好互补；文档里把偏移写成了表。
+1. **`render/shader.wgsl` 顶部**：`GpuSphere`（48B）、`GpuCamera`（64B）、`Globals`（当时
+   48B；后来 smallpaint 的 native/亮度字段把它扩成 64B）与 binding 表。注意 `vec3<f32>`
+   的 16 字节对齐与后面的标量刚好互补；文档里把偏移写成了表。
 2. **`render/gpu.rs` 的数据结构**：`GpuSphere/GpuCamera/GpuGlobals` 都是 `#[repr(C)] + Pod`；
    `const _: () = { assert!(size_of::<…>() == …) }` 在编译期检查；测试又用 `offset_of!` 逐字段钉死。
 3. **WGSL 算法部分**：`pcg_hash`/`seed_for_pixel`/`rng_next_*`、`sample_*`、`intersect_*`、

@@ -426,8 +426,9 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 [smallpaint](https://github.com/twominutepapers/smallpaint) 放上了 GitHub。它的
 `smallpaint_painterly.cpp` 因为一个「美丽的 bug」得到油画般的笔触；README 点名前两条，
 但在原来的代码里，未归一化方向还会引发第三个重要后果。本版把这套行为完整地保留成
-第三种 [`TracingMode::SmallpaintPainterly`]，只在 `tracer smallpaint` 时启用，**不是**
-无偏的路径追踪，也不改动默认两种 smallpt 语义。
+第三种 [`TracingMode::SmallpaintPainterly`]：`tracer smallpaint` 的 `.scn` 走原版原生
+约定，普通 smallpt 场景从界面切入时走 §4.6.4 的通用兼容规则。它**不是**无偏的路径
+追踪，也不改动默认两种 smallpt 语义。
 
 #### 4.6.1 场景怎么迁进来
 
@@ -442,10 +443,11 @@ FOV 刻度 `fov 114.59156`（2 rad）在正方形下对应原版 `tan(π/4)=1` �
 
 smallpaint 原版的 `Plane::intersect` 与方向长度无关；但如果把墙做成球、又套用原版
 「方向是单位向量」的球面求交，非单位方向会让巨型球的行为完全偏离原平面。因此
-`smallpaint_intersect_scene` / WGSL 的 `smallpaint_intersect_scene` 对**半径 ≥ 1000**
-的球改用切平面：`n = -normalize(center)`、`n·p + (|center|-radius) = 0`，法线直接取
-`n`；其余球仍走原版球面求交。阈值规则只属于 smallpaint 模式（其它模式仍按原球面
-求交），是「球体格式承载原版平面场景」的桥；推荐只用内置 `smallpaint` 场景体验。
+`smallpaint_intersect_scene` / WGSL 的 `smallpaint_intersect_scene` 在**原生约定**
+（`Scene.smallpaint_native == true`）下对半径 ≥ 1000 的球改用切平面：
+`n = -normalize(center)`、`n·p + (|center|-radius) = 0`，法线直接取 `n`；其余球仍走
+原版球面求交。阈值规则只属于原生 smallpaint（其它模式及兼容模式都按球面求交），是
+「球体格式承载原版平面场景」的桥。
 
 #### 4.6.2 刻意保留的采样错误
 
@@ -486,12 +488,12 @@ relative L1 ≈ 7.48e-5、相关 0.999998；其它回归见 `smallpaint_*` 单�
 
 原版对浮点通道做 0–255 的截断后直接 `(int)` 写进 PPM，没有色调映射。本版的累积仍走
 同一条 `vec4(xyz 总和, w 计数)` 单槽路径（只有经典模式用 4 个子像素槽），但
-`radiance_smallpaint_painterly` / `radiance_smallpaint` 在返回前统一除以
-`SMALLPAINT_DISPLAY_DIVISOR = 255`。因此默认显示管线会把原作的 0–255 换成 0–1：
-右侧点「原作显示（Gamma 1.0）」会设为 Clamp / EV 0 / Gamma 1.0，此时显示几乎就是原作的
-直接截断观感（只差 8 位量化的舍入方式）；留着默认 Gamma 2.2 也能看，只是更亮更粉。渲染器只改当前
-`scene.tracing_mode`，因此仍由 `history.track` → `sync_after_ui` 统一清累积/重建布局，
-撤销也可恢复。
+**原生** smallpaint 在返回前除以 `SMALLPAINT_DISPLAY_DIVISOR = 255`，把原作的 0–255
+换成 0–1：右侧点「原作显示（Gamma 1.0）」会设为 Clamp / EV 0 / Gamma 1.0，此时显示
+几乎就是原作的直接截断观感（只差 8 位量化的舍入方式）；留着默认 Gamma 2.2 也能看，
+只是更亮更粉。兼容模式的输出与自动倍率见 §4.6.4。渲染器只改当前
+`scene.tracing_mode`（以及兼容倍率），因此仍由 `history.track` → `sync_after_ui` 统一
+清累积/重建布局，撤销也可恢复。
 
 同一轮还修正了 CPU `render_reference_display` 的一个既有显示口径问题：之前它对
 **所有**模式都先 `clamp` 每个槽的均值。非经典模式只有一个槽，这会把 >1 的均值提前
@@ -505,6 +507,38 @@ smallpaint 直接返回 raw mean；新增 `display_reference_does_not_preclamp_n
 的纯 MIT，详见 [`LICENSES/README.md`](../LICENSES/README.md)。由于原版把「bug」本身当作
 教学材料，这里的 fidelity 目标就是保留错误；报告「画面不符合真实光照」不是缺陷。
 
+#### 4.6.4 通用绘画感：让普通 smallpt 场景也能用
+
+原版 smallpaint 的亮度和观感依赖它的 0–255 量纲：材质颜色 6–12、发光 120、漫反射
+权重带 0.1。普通 smallpt 场景是 0–1 反照率、发光按显式光采样标定、相机常在巨型房间
+球内部。把原生内核直接套上去会同时出四种问题：漫反射每层暗 10 倍；房间内侧的球面
+法线朝外导致 `N+local` 指离房间；把巨型球当切平面会改坏真实曲面房间/天空；最后再
+÷255 又让本来就是 0–1 的量纲再暗 255 倍。所以从界面把普通场景切到 smallpaint 时，
+`Scene.smallpaint_native == false` 会进入**通用绘画感兼容**：
+
+- **几何**：半径 ≥ 1000 的巨型球改用真正的球面求交（CPU / WGSL 的
+  `intersect_sphere_precise`，带 `a=d·d`），不再用切平面；半径 < 1000 的小球保留原版
+  `a=1` 假命中公式；遍历仍是 `smallpaint_intersect_scene`。
+- **法线**：把 `(hit-center)/radius` 归一化（兼容模式必须归一化，否则假命中的非单位
+  法线会让 `cost×color` 权重涨到数百万；island 实测）；漫反射分支再把单位法线翻向
+  入射光（`normal·ray.d >= 0` 则取负），镜面/折射继续使用原几何法线的符号判断进出介质。
+- **权重与发光**：漫反射倍率从 0.1 改为 1.0，其余（`emission×2`、镜面不染色、IOR 1.9
+  的无菲涅耳玻璃、硬深度 20、不采样光源）沿用 smallpaint 内核。
+- **亮度标定**：输出不再 ÷255，而乘 `Scene.smallpaint_compat_scale`。该值由
+  `SmallptApp::fit_smallpaint_compat_scale` 在切模式 / 点「适配亮度」时用低分辨率 CPU
+  预采样估计：普通场景 48×36×2 spp，重球场景 24×18×1；算 raw 均值 `m` 后取
+  `scale = clamp(0.45^gamma / m, 1e-4, 1e4)`（按 Clamp 假设，目标为当前 Gamma 下平均
+  显示亮度约 0.45，和原版 smallpaint 截图的整体亮度对齐）。它作为普通 `Scene` 字段
+  进入撤销历史，GPU 通过 `GpuGlobals.smallpaint_compat_scale` 读取。只有切模式与
+  「适配亮度」会重算；改 Gamma/颜色/种子后可以再点一次。
+
+兼容 CPU/GPU 64×48×4 spp 的 `gpu_and_cpu_agree_for_smallpaint_compat_on_cornell` 实测
+relative L1 ≈ 2.2e-2、相关 0.985（均值 1.37118 对 1.37257）——阈值比原生 smallpaint 松，
+因为非单位方向与假命中把 f32 舍入差放大成少量路径分叉。CPU 的
+`smallpaint_compat_all_other_builtin_scenes_are_lit_after_scale_fit` 验证每个其它内置
+场景在自动倍率后都有限且均值对齐到目标。**这是实验性兼容**：玻璃/镜面配置（例如
+wada 镜厅）与 smallpaint 的折射规则并不匹配，观感和稳定性会因场景而异。
+
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
 `src/render/gpu.rs` 里的 `GpuRenderer` 拥有全部 GPU 资源和同步逻辑。
@@ -513,7 +547,7 @@ smallpaint 直接返回 raw mean；新增 `display_reference_does_not_preclamp_n
 
 | binding | WGSL 名字 | 资源 | 大小 / 格式 | usage |
 |---:|---|---|---|---|
-| 0 | `globals: Globals` | uniform buffer | 48 B | `UNIFORM \| COPY_DST` |
+| 0 | `globals: Globals` | uniform buffer | 64 B | `UNIFORM \| COPY_DST` |
 | 1 | `camera: GpuCamera` | uniform buffer | 64 B | `UNIFORM \| COPY_DST` |
 | 2 | `spheres: array<GpuSphere>` | storage buffer（只读） | 48 B × N（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
 | 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 显式与 smallpaint 16 B × W×H；经典 64 B × W×H（2×2 四槽） | `STORAGE \| COPY_SRC \| COPY_DST` |
@@ -547,7 +581,7 @@ smallpaint 直接返回 raw mean；新增 `display_reference_does_not_preclamp_n
 `origin.w` 是 `ray_start_offset`（默认 0.1，extraScenes 多为 140）；其余 `w` 不用。`right` / `up`
 已按 3 节的平面公式缩放好，向量本身不是单位长度。
 
-**`GpuGlobals` = 48 B**：
+**`GpuGlobals` = 64 B**：
 
 | 偏移 | 字段 | 含义 |
 |---:|---|---|
@@ -562,7 +596,11 @@ smallpaint 直接返回 raw mean；新增 `display_reference_does_not_preclamp_n
 | 32 | `gamma: f32` | Gamma（≥ 0.05） |
 | 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 / 2 smallpaint 绘画感 |
 | 40 | `light_count: u32` | `light_indices` 里的条目数（发光球个数） |
-| 44 | `_pad: u32` | 对齐留白到 48 B（恒写 0，只保持布局；不再是 `df_guard` 的零来源） |
+| 44 | `smallpaint_native: u32` | 1 = 原生 smallpaint（切平面墙、0.1 倍率、÷255）；0 = 通用绘画感兼容 |
+| 48 | `smallpaint_compat_scale: f32` | 兼容模式的亮度倍率（见 §4.6.4；原生模式忽略） |
+| 52 | `_pad3: u32` | 对齐留白，恒写 0 |
+| 56 | `_pad4: u32` | 对齐留白，恒写 0 |
+| 60 | `_pad5: u32` | 对齐留白，恒写 0；结构总共 64 B（WGSL vec4 对齐） |
 
 对应的 Rust/WGSL 结构在 `src/render/gpu.rs` 与 `src/render/shader.wgsl` 顶部，两侧字段顺序
 必须一致；`gpu_struct_layouts_match_the_wgsl_contract` 测试逐字段检查偏移。
@@ -713,10 +751,13 @@ sequenceDiagram
 **简单数值编辑不经过 Action**——egui 控件直接改 `scene` / `settings`，而 `sync_after_ui`
 用 `Scene ==` 自动发现变化，统一做「记历史 → 上传 GPU → 清累积」。
 这避免了「某控件忘了调用 notify」这类经典 bug。
-右侧「路径追踪器」的三个选项也直接改 `scene.tracing_mode`（不新增 Action）；
-`gpu.upload_scene` 发现 `tracing_mode` 从经典 4 槽变到 1 槽时会重建累积缓冲，
-从显式/绘画感切到经典时反之。界面里的「载入 smallpaint 原作场景」走 `LoadBuiltin`，
-「原作显示（Gamma 1.0）」只改 `settings.tone_map / exposure_ev / gamma`，不丢样本。
+右侧「路径追踪器」的三个选项调用 `SmallptApp::set_tracing_mode`（不新增 Action）：
+设置 `scene.tracing_mode`；若从普通场景进入 smallpaint 兼容模式，还会用 CPU 低分辨率
+预采样把亮度倍率写回 `scene.smallpaint_compat_scale`（§4.6.4），因此同一次 `history.track`
+会把它和模式切换一起记入撤销。`gpu.upload_scene` 发现 `tracing_mode` 从经典 4 槽变到
+1 槽时会重建累积缓冲，从显式/绘画感切到经典时反之；倍率/原生标志通过 `Globals` 上传。
+「载入 smallpaint 原作场景」走 `LoadBuiltin`；原生的「原作显示（Gamma 1.0）」只改
+`settings.tone_map / exposure_ev / gamma`，不丢样本；兼容模式的「适配亮度」只重算倍率。
 
 ### 6.4 撤销 / 重做
 
@@ -848,7 +889,10 @@ egui 临时数据里）。
   在显式 1 槽 ↔ 经典 4 槽之间切换并继续采样、三盏灯之间夹着不发光球的多光源对拍
   （relative L1 ≈ 9e-5、相关 0.999999），专门钉住 `light_indices` 的顺序；接缝与 tent 采样的
   单元回归测试见 §4.5.6。smallpaint 的 64×48×4 spp 对拍（relative L1 ≈ 7.48e-5、相关
-  0.999998）覆盖新分支的假命中、权重、法线长度与 Halton 起点顺序。
+  0.999998）覆盖原生分支的假命中、权重、法线长度与 Halton 起点顺序；cornell 的兼容
+  smallpaint 对拍（relative L1 ≈ 2.2e-2、相关 0.985）覆盖归一化法线、真实巨型球求交与
+  `smallpaint_compat_scale` 的 GPU 传递；CPU 还遍历所有其它内置场景验证自动倍率后有限
+  且均值对齐目标。
 
 ## 8. 与 C++ 原版的对应表
 
@@ -893,10 +937,10 @@ egui 临时数据里）。
 | 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
 | 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、17 个内置场景的球数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值 |
-| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays` |
-| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
+| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays`、`smallpaint_compat_mode_on_cornell_is_lit_after_scale_fit` |
+| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_and_cpu_agree_for_smallpaint_compat_on_cornell`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 17 个状态的注入事件 + 截图（见 README） |
+| 真实窗口验收 | `examples/gui_qa.rs` | 18 个状态的注入事件 + 截图（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 

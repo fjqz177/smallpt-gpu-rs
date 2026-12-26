@@ -50,7 +50,7 @@ struct GpuCamera {
     up: vec4<f32>,      // xyz = 已缩放上向量
 };
 
-// 与 Rust 的 GpuGlobals 对应，共 48 字节。
+// 与 Rust 的 GpuGlobals 对应，共 64 字节（vec4 对齐）。
 struct Globals {
     size: vec2<u32>,       // offset 0：width, height
     sphere_count: u32,     // offset 8
@@ -60,9 +60,13 @@ struct Globals {
     tone_map: u32,         // offset 24：0 Clamp / 1 Reinhard / 2 ACES
     exposure_ev: f32,      // offset 28：曝光，单位 EV
     gamma: f32,            // offset 32：伽马值
-    tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义
+    tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt / 2 smallpaint
     light_count: u32,      // offset 40：light_indices 里的条目数（发光球个数）
-    _pad2: u32,            // offset 44：对齐留白，主机写 0
+    smallpaint_native: u32, // offset 44：1 = 原版 smallpaint 原生规则，0 = 通用兼容
+    smallpaint_compat_scale: f32, // offset 48：通用模式的亮度倍率（原生模式不用）
+    _pad3: u32,            // offset 52：对齐留白，主机写 0
+    _pad4: u32,            // offset 56：对齐留白，主机写 0
+    _pad5: u32,            // offset 60：对齐留白，主机写 0
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -451,7 +455,15 @@ fn smallpaint_intersect_scene(
         }
         var t = 0.0;
         if (spheres[i].radius >= SMALLPAINT_PLANE_RADIUS) {
-            t = smallpaint_intersect_plane(spheres[i].center, spheres[i].radius, origin, direction);
+            if (globals.smallpaint_native == 1u) {
+                t = smallpaint_intersect_plane(spheres[i].center, spheres[i].radius, origin, direction);
+            } else {
+                // 通用绘画感：普通 smallpt 的巨型球是曲面房间/天空，不是原版平面；
+                // 用带 a=d·d 的高精度球面求交，避免非单位方向把它误切成平面。
+                t = intersect_sphere_precise(
+                    spheres[i].center, spheres[i].radius, origin, direction, CLASSIC_EPSILON
+                );
+            }
         } else {
             t = smallpaint_intersect_sphere(spheres[i].center, spheres[i].radius, origin, direction);
         }
@@ -745,6 +757,7 @@ fn radiance_smallpaint(
     start_direction: vec3<f32>,
     rng: ptr<function, Rng>,
 ) -> vec3<f32> {
+    df_zero = df_zero_source[0];
     var halton_index = rng_next_u32(rng);
     var ray_origin = start_origin;
     var ray_direction = start_direction;
@@ -764,11 +777,23 @@ fn radiance_smallpaint(
         let object = spheres[u32(id)];
         let hit_point = ray_origin + ray_direction * t;
         var normal = vec3<f32>(0.0);
-        if (object.radius >= SMALLPAINT_PLANE_RADIUS) {
-            normal = normalize(-object.center);
+        if (globals.smallpaint_native == 1u) {
+            if (object.radius >= SMALLPAINT_PLANE_RADIUS) {
+                normal = normalize(-object.center);
+            } else {
+                // 原版 Sphere::normal 是 (p - c) / r，不归一化；假命中点不在球面上。
+                normal = (hit_point - object.center) / object.radius;
+            }
         } else {
-            // 原版 Sphere::normal 是 (p - c) / r，不归一化；假命中点不在球面上。
-            normal = (hit_point - object.center) / object.radius;
+            // 通用绘画感：保留假命中，但把几何法线归一化，避免假命中点的非单位法线
+            // 把路径权重推爆；折射仍用该法线的符号区分进入/离开介质。
+            let raw = (hit_point - object.center) / object.radius;
+            let raw_len_sq = dot(raw, raw);
+            var unit = vec3<f32>(0.0);
+            if (raw_len_sq > 1.0e-20) {
+                unit = raw / sqrt(raw_len_sq);
+            }
+            normal = unit;
         }
 
         total = total + weight * object.emission * SMALLPAINT_EMISSION_SCALE;
@@ -777,9 +802,17 @@ fn radiance_smallpaint(
             halton_index = halton_index + 1u;
             let u = radical_inverse_base2(halton_index);
             let local = smallpaint_correlated_hemisphere(u);
-            let new_direction = normal + local;
-            let cost = dot(new_direction, normal);
-            weight = weight * object.color * (cost * SMALLPAINT_DIFFUSE_SCALE);
+            // 原生 smallpaint 的法线天然面向入射光；普通 smallpt 的房间内视角需要翻转。
+            var diffuse_normal = normal;
+            if (globals.smallpaint_native == 0u && dot(normal, ray_direction) >= 0.0) {
+                diffuse_normal = -normal;
+            }
+            let new_direction = diffuse_normal + local;
+            let cost = dot(new_direction, diffuse_normal);
+            let diffuse_scale = select(
+                1.0, SMALLPAINT_DIFFUSE_SCALE, globals.smallpaint_native == 1u
+            );
+            weight = weight * object.color * (cost * diffuse_scale);
             ray_origin = hit_point;
             ray_direction = new_direction;
         } else if (object.material == 1u) {
@@ -806,7 +839,12 @@ fn radiance_smallpaint(
         }
         depth = depth + 1u;
     }
-    return total * (1.0 / SMALLPAINT_DISPLAY_DIVISOR);
+    if (globals.smallpaint_native == 1u) {
+        return total * (1.0 / SMALLPAINT_DISPLAY_DIVISOR);
+    }
+    // 普通 smallpt 场景的数值已经是 0–1 显示线性量级：不要除以 255，由界面预采样
+    // 估算的倍率适配当前场景曝光。
+    return total * globals.smallpaint_compat_scale;
 }
 
 // 相机射线：与 camera.rs 的 CameraBasis::ray 完全对应（左上角为像素原点）。

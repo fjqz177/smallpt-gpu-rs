@@ -117,7 +117,7 @@ impl GpuCamera {
     }
 }
 
-/// 每帧写入的全局参数，与 WGSL 的 `Globals` 对应，共 48 字节。
+/// 每帧写入的全局参数，与 WGSL 的 `Globals` 对应，共 64 字节。
 ///
 /// 字段顺序**不能**随意改动：布局必须与 `shader.wgsl` 的 `Globals` 完全一致，
 /// 否则 GPU 会把宽度读成高度、把曝光读成样本编号。`gpu_struct_layouts_...`
@@ -147,16 +147,23 @@ pub struct GpuGlobals {
     pub tracing_mode: u32,
     /// `light_indices` 缓冲里的条目数（发光球个数）。
     pub light_count: u32,
-    /// 对齐留白到 48 字节。原先用于 `df_guard` 的编译期未知零已迁到独立只读存储槽，
-    /// 不再使用这个 uniform padding 字段（它仍写 0，保持布局与旧版一致）。
-    pub _pad: u32,
+    /// smallpaint 原生场景标志：1 = 原版 smallpaint 的切平面墙 + 0.1 系数 + ÷255；
+    /// 0 = 给普通 smallpt 场景用的通用绘画感兼容规则。
+    pub smallpaint_native: u32,
+    /// 通用绘画感模式的亮度倍率（原生模式不使用）。
+    pub smallpaint_compat_scale: f32,
+    /// 把 uniform 结构对齐到 64 字节（WGSL 的 vec4 对齐）。原先用于 `df_guard` 的
+    /// 编译期未知零已迁到独立只读存储槽，这三个字段恒写 0。
+    pub _pad3: u32,
+    pub _pad4: u32,
+    pub _pad5: u32,
 }
 
 // 编译期确认三个结构体的大小与 WGSL 约定一致。
 const _: () = {
     assert!(size_of::<GpuSphere>() == 48);
     assert!(size_of::<GpuCamera>() == 64);
-    assert!(size_of::<GpuGlobals>() == 48);
+    assert!(size_of::<GpuGlobals>() == 64);
 };
 
 // ============================================================================
@@ -191,7 +198,8 @@ pub struct GpuRenderer {
     light_index_capacity: usize,
     light_count: u32,
     /// `df_guard` 的零值来源：只读存储槽，始终为 0，但编译期不知道其内容。
-    /// 不能改回用 `GpuGlobals::_pad`：uniform 字段的守卫在部分驱动编译中会失效。
+    /// 不能改回用普通 uniform 字段（例如 smallpaint 的标志/倍率）当守卫：uniform 字段
+    /// 的守卫在部分驱动编译中会失效。
     df_zero_buffer: wgpu::Buffer,
     accumulation_buffer: wgpu::Buffer,
     display_texture: wgpu::Texture,
@@ -206,6 +214,8 @@ pub struct GpuRenderer {
     exposure_ev: f32,
     gamma: f32,
     tracing_mode: u32,
+    smallpaint_native: u32,
+    smallpaint_compat_scale: f32,
     /// 已经成功累积、写入累积缓冲的样本数。也是下一批的起始 `sample_index`。
     sample_count: u32,
 }
@@ -390,6 +400,8 @@ impl GpuRenderer {
             exposure_ev: DEFAULT_EXPOSURE_EV,
             gamma: DEFAULT_GAMMA,
             tracing_mode: 0,
+            smallpaint_native: 0,
+            smallpaint_compat_scale: 1.0,
             sample_count: 0,
         };
 
@@ -451,6 +463,12 @@ impl GpuRenderer {
     pub fn upload_scene(&mut self, scene: &Scene) {
         let gpu_spheres: Vec<GpuSphere> = scene.spheres.iter().map(GpuSphere::from).collect();
         let next_tracing_mode = scene.tracing_mode.code();
+        self.smallpaint_native = u32::from(scene.smallpaint_native);
+        self.smallpaint_compat_scale = if scene.smallpaint_compat_scale.is_finite() {
+            scene.smallpaint_compat_scale.max(1.0e-8)
+        } else {
+            1.0
+        };
 
         // 经典 smallpt 每像素有 4 个子像素累积槽（2×2），显式模式只有 1 个。
         // 切换语义时必须同步重建累积缓冲，因为 present 会按 tracing_mode 读取不同布局。
@@ -781,7 +799,11 @@ impl GpuRenderer {
             gamma: self.gamma,
             tracing_mode: self.tracing_mode,
             light_count: self.light_count,
-            _pad: 0,
+            smallpaint_native: self.smallpaint_native,
+            smallpaint_compat_scale: self.smallpaint_compat_scale,
+            _pad3: 0,
+            _pad4: 0,
+            _pad5: 0,
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1025,7 +1047,7 @@ mod tests {
         assert_eq!(offset_of!(GpuCamera, right), 32);
         assert_eq!(offset_of!(GpuCamera, up), 48);
 
-        assert_eq!(size_of::<GpuGlobals>(), 48);
+        assert_eq!(size_of::<GpuGlobals>(), 64);
         assert_eq!(offset_of!(GpuGlobals, width), 0);
         assert_eq!(offset_of!(GpuGlobals, height), 4);
         assert_eq!(offset_of!(GpuGlobals, sphere_count), 8);
@@ -1037,7 +1059,11 @@ mod tests {
         assert_eq!(offset_of!(GpuGlobals, gamma), 32);
         assert_eq!(offset_of!(GpuGlobals, tracing_mode), 36);
         assert_eq!(offset_of!(GpuGlobals, light_count), 40);
-        assert_eq!(offset_of!(GpuGlobals, _pad), 44);
+        assert_eq!(offset_of!(GpuGlobals, smallpaint_native), 44);
+        assert_eq!(offset_of!(GpuGlobals, smallpaint_compat_scale), 48);
+        assert_eq!(offset_of!(GpuGlobals, _pad3), 52);
+        assert_eq!(offset_of!(GpuGlobals, _pad4), 56);
+        assert_eq!(offset_of!(GpuGlobals, _pad5), 60);
     }
 
     #[test]
@@ -1203,6 +1229,78 @@ mod tests {
         assert!(
             correlation > 0.99,
             "smallpaint GPU/CPU 相关性过低：{correlation}"
+        );
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_smallpaint_compat_on_cornell() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU smallpaint 兼容对拍：没有可用的 wgpu 适配器");
+            return;
+        };
+        let mut scene = default_scene().load();
+        scene.tracing_mode = crate::scene::TracingMode::SmallpaintPainterly;
+        assert!(!scene.smallpaint_native, "cornell 是普通 smallpt 场景");
+        // 自动曝光预采样会给出约 0.06 的倍率（raw mean≈7.5 → 0.45）；测试用固定值即可。
+        scene.smallpaint_compat_scale = 0.06;
+
+        let (width, height, samples, seed) = (64_u32, 48_u32, 4_u32, 2026_u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        // 兼容模式的非单位方向 + 假命中会把 f32 舍入差异指数放大，个别像素的路径
+        // 选择会 CPU/GPU 分叉（与普通 smallpt 不同）。这里使用更宽的统计阈值：
+        // 平均亮度与整体画面必须一致，但允许少量重尾像素离群。
+        let inv = 1.0 / samples as f32;
+        let mut absolute_sum = 0.0_f64;
+        let mut reference_sum = 0.0_f64;
+        let mut gpu_luma = Vec::with_capacity(gpu.len());
+        let mut cpu_luma = Vec::with_capacity(cpu.len());
+        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "像素 {index} 的样本计数不对");
+            let g = Vec3::new(g[0] * inv, g[1] * inv, g[2] * inv);
+            assert!(g.is_finite() && c.is_finite(), "像素 {index} 出现非有限值");
+            assert!(
+                g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0,
+                "像素 {index} 的兼容模式颜色为负：{g:?}"
+            );
+            absolute_sum += (g - *c).length() as f64;
+            reference_sum += c.length().max(1.0e-4) as f64;
+            gpu_luma.push(g.x + g.y + g.z);
+            cpu_luma.push(c.x + c.y + c.z);
+        }
+        let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
+        let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
+        let mut covariance = 0.0_f64;
+        let mut var_gpu = 0.0_f64;
+        let mut var_cpu = 0.0_f64;
+        for (&g, &c) in gpu_luma.iter().zip(cpu_luma.iter()) {
+            let dg = f64::from(g - mean_gpu);
+            let dc = f64::from(c - mean_cpu);
+            covariance += dg * dc;
+            var_gpu += dg * dg;
+            var_cpu += dc * dc;
+        }
+        let correlation = covariance / (var_gpu * var_cpu).sqrt();
+        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+        eprintln!(
+            "[gpu smallpaint compat parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}"
+        );
+        assert!(
+            relative_l1 < 0.05,
+            "smallpaint 兼容模式 GPU/CPU 平均相对误差过大：{relative_l1}"
+        );
+        assert!(
+            correlation > 0.95,
+            "smallpaint 兼容模式 GPU/CPU 图像相关性过低：{correlation}"
         );
     }
 

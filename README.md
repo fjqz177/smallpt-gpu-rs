@@ -22,7 +22,8 @@
   smallpaint」之间切换。smallpaint 模式复刻 Károly Zsolnai-Fehér 的
   [smallpaint](https://github.com/twominutepapers/smallpaint) painterly bug：
   相关 Halton 维度、未旋转且未归一化的半球采样，以及由此触发的原版「单位方向假设」
-  球面求交假命中。内置第 17 个场景 `smallpaint` 是它的 10 球原作场景；详见
+  球面求交假命中。内置第 17 个场景 `smallpaint` 是它的 10 球原作场景；其它 smallpt
+  场景也可以切过去，会启用自动亮度标定的「通用绘画感」兼容规则。详见
   [architecture §4.6](docs/architecture.md)。这是有意的 bug 复刻，不是无偏渲染。
 - **内置场景来源清楚地分组**：10 个 Kevin Beason 的原文（`smallpt.cpp` 原版康奈尔盒 +
   `extraScenes.txt` 的 8 个场景及 vista 声明对照）与 6 个 David Bucciarelli 的
@@ -39,7 +40,7 @@
   并以外框中心对齐屏幕中心。
 - **为了学习而写**：中文模块文档与逐段注释；纯 Rust CPU 参考实现可以逐行对照
   WGSL；同一种子下两条路径使用**相同的随机数与采样顺序**，并有自动对拍测试。
-- **可复现、可验证**：156 个测试、17 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
+- **可复现、可验证**：159 个测试、18 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
   一个手动 GPU 性能探针；每个提交都是可编译、可测试的小里程碑。
 
 ## 界面预览
@@ -53,6 +54,10 @@
 ![专注模式（Ctrl+B）：隐藏左右侧栏，把画面留给渲染结果](docs/images/focus.png)
 
 ![smallpaint 绘画感模式：右侧切到 smallpaint 并点击「原作显示（Gamma 1.0）」](docs/images/smallpaint.png)
+
+普通场景同样能切：下面的康奈尔盒由「通用绘画感」兼容模式渲染（自动预采样得到 ×0.06 亮度倍率）：
+
+![普通康奈尔盒的 smallpaint 通用绘画感兼容模式](docs/images/smallpaint_compat.png)
 
 <details>
 <summary>一张 960×720、2048 spp 的康奈尔盒成图（点击展开）</summary>
@@ -103,6 +108,10 @@ cargo build --release
    （「原作显示」改的是全局显示设置；切回标准 smallpt 后若觉得偏暗，可把 Gamma 调回 2.2）。
 4. 原作图是 900×900 正方形；本项目默认 960×720 会保持垂直 90° 并横向多露出一点侧墙。
    想把构图调回原作画面，可把分辨率改成 720×720 或 900×900。
+5. **其他场景也能试**：切到任意普通 smallpt 场景，右侧「路径追踪器」点 `smallpaint`，
+   会进入「通用绘画感」并自动预采样一个亮度倍率；右侧「适配亮度」可再算一次。
+   它保留同样的采样 bug，但会按普通场景修正法线朝向、巨型球求交和漫反射倍率；
+   观感会因场景而异，玻璃/镜面复杂的场景可能比 `smallpaint` 原景更“野”。
 
 ### 启动行为与运行日志
 
@@ -265,7 +274,7 @@ smallpt-gpu-rs/
   顺序运行；显式模式是两次均匀抖动，经典 smallpt 恢复原版的 2×2 子像素 + tent 抖动，
   各自累积后先逐子像素 clamp 再平均（§4.5.6）。采样、材质、发光门控、直接光采样公式
   一一对应。WGSL 结构与 Rust 结构体的大小/偏移有编译期断言与测试钉死
-  （`GpuSphere` 48B、`GpuCamera` 64B、`GpuGlobals` 48B）。
+（`GpuSphere` 48B、`GpuCamera` 64B、`GpuGlobals` 64B）。
 - **累积用总和 + 计数**：GPU 的 `accumulation: array<vec4<f32>>` 中 xyz 存辐射亮度总和、
   w 存该像素已累积的样本数；经典 smallpt 每像素有 4 个子像素槽，`present` 先逐槽
   clamp 再平均，最后做曝光、色调映射与 Gamma 编码写进 RGBA8 显示纹理。切换显示设置
@@ -329,7 +338,7 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
 同一处还恢复了原版 2×2 子像素的 tent 采样与“先逐子像素 clamp、再平均”的显示口径，
 修掉 12 倍亮灯边缘的锯齿（根因、实测与回归测试见 architecture §4.5.6）。
 
-#### smallpaint 绘画感模式（`tracer smallpaint`）
+#### smallpaint 绘画感模式（原生小画家 + 通用兼容）
 
 [smallpaint](https://github.com/twominutepapers/smallpaint)（Károly Zsolnai-Fehér, 2010；
 2026-12-20 官方公开）不是 smallpt 的移植，而是另一条教学渲染器支线。它的绘画感不是
@@ -349,21 +358,36 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
 内置的 `smallpaint` 场景把原版的 3 个小球 + 6 个平面 + 点光源改写成 10 球场景：
 原版平面用半径 10000 的巨型球近似（坐标旋转为 +Y 朝上；原图是 900×900 正方形，
 FOV 114.59156° 的旧式刻度在正方形下等价于原版 90° 水平视场；默认 960×720 保持垂直
-90°、横向多看到约 1/3 房间）。为了任何方向长度下都保持原版平面语义，smallpaint 模式把
-半径 ≥ 1000 的「墙球」按切平面求交与取法线——所以建议搭配内置 smallpaint 场景体验。
+90°、横向多看到约 1/3 房间）。`tracer smallpaint` 的 `.scn` 走**原生约定**：半径 ≥ 1000
+的「墙球」按切平面求交与取法线、漫反射带原版 0.1 魔法系数、输出 ÷255。
+
+**普通 smallpt 场景也能切到 smallpaint 了。** 它们用 0–1 反照率、按显式光采样标定的
+发光量，和原版 smallpaint 的 0–255 数值完全不是同一量纲；直接把原来的原生内核套上去
+会既偏暗又让房间法线朝向反掉，所以右侧切到 `smallpaint` 时走**通用绘画感兼容**：
+
+- 巨型球仍用带 `a=d·d` 的高精度球面求交（只有原生 `.scn` 才用切平面近似）；
+- 保留小球的 ``a=1`` 假命中；法线归一化，并在漫反射时翻向入射光；
+- 漫反射倍率用 1.0 代替原版的 0.1，输出改用自动亮度倍率而不是 ÷255；
+- 切模式时用 48×36×2（复杂场景 24×18×1）的 CPU 预采样估算
+  `scene.smallpaint_compat_scale`，让「Clamp + 当前 Gamma」下的平均显示亮度约为 0.45；
+  改过 Gamma / 颜色 / 种子后可点右侧 **「适配亮度」** 重新估。倍率会进撤销历史，CPU 与
+  GPU 共用同一个值（`Globals.smallpaint_compat_scale`）。
+
+兼容模式是实验性的：它仍是那套有 bug 的采样，只是按普通 smallpt 的量纲补上朝向法线和
+亮度标定；不同场景的观感和稳定性会有差异（玻璃/镜面特别多的场景可能更怪）。
 
 原版每个 OpenMP 线程的 Halton 状态会跨像素持久保留，输出还会随线程调度漂移；本版改为
 由 `(seed, pixel, sample)` 的 PCG 选出 Halton 起始下标，之后每次漫反射 +1，输出可复现、
 CPU/GPU 可以逐样本对拍。因此这是**可复现的近似改编**而不是逐像素复制：原版是 double、
 本版是 f32，跨样本的 Halton 相位也不同，笔触的具体形态会与原图有差异（机制与风格同源）。
 64×48×4 spp 对拍实测 relative L1 ≈ 7.48e-5、相关 0.999998。原作把 0–255 的浮点直接截断写 PPM，
-本版统一把该模式的 radiance 除以 255 接入现有显示管线：点击右侧「原作显示（Gamma 1.0）」
+原生 smallpaint 把 radiance 除以 255 接入现有显示管线：点击右侧「原作显示（Gamma 1.0）」
 （Clamp / EV 0 / Gamma 1.0）即可得到原作的直出观感；保留默认 Gamma 2.2 也能看，
-只是会更亮、更粉。
+只是会更亮、更粉。兼容模式则用上面说的自动倍率，仍是 `Clamp` 下最稳。
 
 smallpaint 的许可不是纯 MIT，而是 **MITNC-1.0**（MIT + NO CLAUDE）；衍生部分与完整
-文本见 [`LICENSES/`](LICENSES/README.md)。这个模式只在 `tracer smallpaint` 被选中时
-生效，默认的两种 smallpt 语义完全不受影响。
+文本见 [`LICENSES/`](LICENSES/README.md)。绘画感只在 `scene.tracing_mode ==
+SmallpaintPainterly` 时生效，默认的两种 smallpt 语义完全不受影响。
 
 #### 与官方画面的两处差异（已查明）
 
@@ -388,16 +412,16 @@ smallpaint 的许可不是纯 MIT，而是 **MITNC-1.0**（MIT + NO CLAUDE）；
 ## 测试、验收与性能
 
 ```powershell
-cargo test                                              # 156 个测试通过（+1 个 ignored 性能探针）
+cargo test                                              # 159 个测试通过（+1 个 ignored 性能探针）
 cargo clippy --all-targets -- -D warnings               # 0 警告
 cargo fmt --check
 cargo doc --no-deps                                     # API 文档
-cargo run --release --example gui_qa                    # 真实窗口 17 张截图 → target/qa/
+cargo run --release --example gui_qa                    # 真实窗口 18 张截图 → target/qa/
 cargo run --release --example noise_probe -- 128 96 32768 # overlap 双种子噪声验收
 cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性能探针
 ```
 
-### 自动化测试覆盖面（156 个）
+### 自动化测试覆盖面（159 个）
 
 - 数学/相机/随机数/采样：向量代数与布局、原版视场缩放、俯仰夹紧、轨道与平移、
   `zoom(factor, view_distance)` 保持方向、倍率夹紧、固定锚点缩放可逆且拒绝无效锚点；
@@ -420,7 +444,9 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
   原版接缝阈值（1e-4 普通球 + 上一颗球 0.01 自交保护）、2×2 子像素槽与“先逐子像素
   clamp 再平均”的显示语义也各有回归测试；smallpaint 的 base-2 位反转 Halton、非单位
   方向的球面假命中、巨型墙球的切平面语义、只消耗一个随机字的起始下标和场景有限性；
-  非经典模式的显示口径不再提前 clamp 整像素均值（否则 Reinhard / ACES 会与 GPU 不一致）。
+  非经典模式的显示口径不再提前 clamp 整像素均值（否则 Reinhard / ACES 会与 GPU 不一致）；
+  通用兼容模式在 cornell 上按预采样自动倍率后均值对齐目标，并遍历所有其它内置场景验证
+  有限且亮起来。
 - GPU：与 CPU 的康奈尔盒 64×48×4 spp 对拍（实测 relative L1 ≈ 3.11e-4、相关 0.999999、
   每样本平均亮度 1.79100 vs 1.79078）、同种子逐位复现、换种子变化、累积/清空、显示纹理
   （含 17×13 的非 256 对齐行去填充）、色调映射只影响显示、空场景、17 个场景全部冒烟渲染；
@@ -432,6 +458,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
   三盏灯之间夹着不发光球的多光源对拍专门钉住光源索引缓冲的顺序；
   `smallpaint` 的 64×48×4 spp 对拍（relative L1 ≈ 7.48e-5、相关 0.999998）与
   Clamp / Reinhard 两种色调映射的显示对拍（平均差约 0.03/255，最大 1/255）；
+  cornell 的兼容模式对拍（relative L1 ≈ 2.2e-2、相关 0.985，兼容规则比原生更混沌所以阈值更宽）；
   从累积缓冲导出的 16 位 PNG 与显示纹理逐像素在同一条显示曲线上，HDR 解码回到线性值。
 - 导出/历史：真正写出并读回 PNG 的像素核对、16 位 PNG 无损往返、Radiance HDR 头部与
   按像素最大通道 1/128 的往返精度、原子写覆盖旧文件且不留 `.tmp`、写失败不留残片、
@@ -446,7 +473,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 
 `gui_qa` 用真正的 eframe 窗口 + `raw_input_hook` 注入键盘/指针事件，再用
 `ctx.request_screenshot` 保存 2220×1380 PNG。脚本固定 1480×920 逻辑窗口
-（`clamp_size_to_monitor_size(false)`，避免显示器尺寸影响坐标），当前覆盖 17 个状态：
+（`clamp_size_to_monitor_size(false)`，避免显示器尺寸影响坐标），当前覆盖 18 个状态：
 
 | 截图 | 触发路径 |
 |---|---|
@@ -467,6 +494,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 | `11_wheel_outside.png` | 重载康奈尔盒，向下滚三格缩出外壳：中心射线改命中外侧前墙，暂时黑屏 |
 | `12_wheel_recovered.png` | 向上滚三格：固定锚点带相机穿过前墙，恢复缩远前位置与康奈尔盒画面 |
 | `13_smallpaint.png` | 点右侧「smallpaint」→「载入 smallpaint 原作场景」→「原作显示（Gamma 1.0）」：10 球绘画感场景与 3 个验证状态 |
+| `14_smallpaint_compat.png` | 点康奈尔盒 → 右侧切 `smallpaint`：普通场景自动启用通用绘画感、预采样亮度倍率约 0.06；验证不是原生 smallpaint 且仍为小画家语义 |
 
 截图人工检查通过；README 里的图片就是它们的缩小版（缩到 1480×920）。
 脚本**不硬编码坐标**：点击位置从上一帧的布局矩形推导（视口图片矩形、页签按钮、场景卡片，
@@ -510,18 +538,19 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
   去除 `overlap` 萤火虫（期望不变，见 architecture §4.5.4）。想升级算法时请把它当作
   新的实验分支并更新对拍阈值。
 - **smallpaint 模式是有意保留 bug 的实验**：它复刻原版 smallpaint 的画家笔触，
-  不是无偏、可收敛到真实辐射亮度的估计。原版平面在本项目里用巨型球近似；smallpaint
-  模式把半径 ≥ 1000 的球按切平面求交，以保持原版平面语义。原版用 double、这里是 f32，
-  且原版的跨线程持久 Halton 状态改成了可复现的 PCG 起点，所以观感同源但不是逐像素复制。
-  在其它场景上手动选择 `tracer smallpaint` 也会把所有大球按平面处理，建议搭配内置
-  `smallpaint` 场景。
+  不是无偏、可收敛到真实辐射亮度的估计。内置 `smallpaint`（由 `tracer smallpaint` 选中）
+  用巨型球近似原版平面，并把半径 ≥ 1000 的球按切平面求交、漫反射乘 0.1。从界面把
+  普通 smallpt 场景切到 smallpaint 则进入「通用绘画感」：保留采样 bug，但巨型球改用
+  真实球面求交、法线归一化并翻向入射光、漫反射倍率改成 1.0，并自动预采样一个亮度倍率；
+  它仍是实验性效果，不同场景的稳定性/观感会有差异。原版用 double、这里是 f32，且
+  跨线程持久 Halton 状态改成了可复现的 PCG 起点，所以观感同源但不是逐像素复制。
 - **随机数实现升级**：用无状态的 PCG 哈希 + 每样本局部流替换了原版的持久化 MWC 种子缓冲
   （这是选项里允许的“随机数实现可以升级”）。同一种子/场景/分辨率可逐位复现，
   但不承诺与 Python 版逐像素一致。
 - **视场的故事**：原版把 `45° → 0.785 rad` 直接作为成像平面缩放；本版在 `fov_degrees`
   上沿用同一公式，所以标称 45° 对应实际垂直视场约 42.9°。调整 FOV 只是换缩放系数。
-  内置 `smallpaint` 的 114.59156° 是同一旧式刻度，实际对应原版的 90° 水平视场；
-  右侧 FOV 滑块上限因此扩到 130°。
+  内置 `smallpaint` 的 114.59156° 是同一旧式刻度，在**正方形**画面下对应原版的
+  90° 水平视场（默认 4:3 保持垂直 90°、横向更宽）；右侧 FOV 滑块上限因此扩到 130°。
 - **平台**：Windows 实测通过；Linux/macOS 依赖 wgpu/eframe 的跨平台实现，未在本机验证。
 - **无独立 headless CLI**：按需求没有做；截图/批量出图目前走 GUI 的保存按钮
   （8 位 / 16 位 PNG、线性 HDR），渲染与验收代码可由测试和示例直接调用

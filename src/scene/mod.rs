@@ -187,6 +187,20 @@ pub struct Scene {
     pub spheres: Vec<Sphere>,
     /// 这个场景应该用哪一套路径追踪语义（见 [`TracingMode`]）。
     pub tracing_mode: TracingMode,
+    /// 该场景是否使用原版 smallpaint 的「原生」约定：把巨型墙球当切平面、漫反射
+    /// 权重带原版魔法系数 0.1，并且不翻转原始法线。`tracer smallpaint` 的 `.scn`
+    /// 由解析器设为 `true`；从界面把普通 smallpt 场景切到 smallpaint 模式时此位
+    /// 保持 `false`，内核会走「通用绘画感」兼容规则（面向普通 smallpt 的 0–1 反照率、
+    /// 房间内视角的朝向法线、巨型球仍按真正的球面求交）。
+    pub smallpaint_native: bool,
+    /// 通用绘画感模式的亮度倍率（只在 `smallpaint_native == false` 时使用）。
+    ///
+    /// 原版 smallpaint 的亮度由「0–255 的材料颜色、发光 ×2、除以 255」共同标定；
+    /// 普通 smallpt 场景的数值范围完全不同，切到绘画感时必须重新标定。界面在
+    /// 切换模式时会用 CPU 低分辨率预采样估计一个倍率写入这里，CPU 与 GPU 用同一个
+    /// 值（GPU 通过 `Globals.smallpaint_compat_scale` 收到）。它也会随场景一起进入
+    /// 撤销历史。原生 smallpaint 场景不需要它（固定走原版的 ÷255）。
+    pub smallpaint_compat_scale: f32,
 }
 
 impl Scene {
@@ -196,6 +210,8 @@ impl Scene {
             camera,
             spheres,
             tracing_mode: TracingMode::default(),
+            smallpaint_native: false,
+            smallpaint_compat_scale: 1.0,
         }
     }
 

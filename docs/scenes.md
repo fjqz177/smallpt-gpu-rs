@@ -104,14 +104,18 @@ implementations based on smallpt.”——它属于开源社区衍生项目，�
 - 颜色、半径、相机与材质照抄 `smallpaint_painterly.cpp`；
 - 原版平面换成切平面相同的半径 10000 巨型球（中心在房间外、法线朝房间里）；
 - 原版把 x 轴当竖直方向，本场景旋转成项目的 +Y 朝上（X=原 y、Y=原 −x、Z=原 z）；
-- 用旧式 FOV 刻度 `114.59156°`（2 rad）还原原版 90° 水平视场；`offset 0`。
+- 用旧式 FOV 刻度 `114.59156°`（2 rad）在正方形画面下还原原版 90° 水平视场；`offset 0`
+  （默认 960×720 保持垂直 90°、横向更宽）。
 
 `tracer smallpaint` 会让 smallpaint 内核把半径 ≥ 1000 的「墙球」按切平面求交和取法线，
 其它球仍用原版假设单位方向的球面公式。**这是有意保留的 bug 模式**，不是无偏路径追踪：
 两个 Halton 维度完全相关、半球样本不旋转也不归一化，非单位方向还会让球面求交产生
 几何上不存在的假命中——半径 0.0001 的点光源能贡献大片亮斑，就是这些错误共同造成的。
-原理、对拍与观感设置（建议点界面里的「原作显示（Gamma 1.0）」）见
-[architecture.md](architecture.md) §4.6 与 [README](../README.md)。
+从界面把任意普通 smallpt 场景切到 smallpaint 时，会走
+[architecture.md](architecture.md) §4.6.4 的「通用绘画感」兼容：巨型球还原成真正球面、
+法线翻向入射光、漫反射倍率改 1.0，并自动预采样一个亮度倍率（右侧「适配亮度」可重算）；
+它保留同一个采样 bug，但不同场景的观感会不同。原景的亮度设置与点击方式（「原作显示
+（Gamma 1.0）」）见 §4.6 与 [README](../README.md)。
 
 许可是 **MITNC-1.0（MIT + NO CLAUDE）**，不是纯 MIT；全文与覆盖文件见
 [`LICENSES/README.md`](../LICENSES/README.md)。
