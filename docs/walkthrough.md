@@ -535,6 +535,15 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 **验收**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、
 `cargo doc --no-deps`、`cargo run --release --example gui_qa` 全绿。
 
+> **画面补记（2026-12-26）**：复现 `smallpt_cornell` 时发现两处经典模式没有完全对齐原版
+> `smallpt.cpp` 的细节。① 天花板与墙的接缝：半径 1e5 的巨型墙球相交处，命中点距相邻墙
+> 只有约 0.0046，旧版沿用显式模式的 `EPSILON = 0.01`，把真实命中当成自交丢掉，射线
+> 穿出房间命中室外灯球形成白线。现在经典模式普通球用原版 `eps = 1e-4`，只对上一颗球
+> 保留 0.01 自交保护；② 亮灯边缘：原版用 2×2 子像素 + tent 抖动，每个子像素先 clamp
+> 到 [0,1] 再平均；旧版整像素平均后才截白，12 倍亮灯边缘只剩硬阶梯。现在经典模式
+> 每像素 4 个累积槽，`present` / `read_display_linear` / CPU 快照统一走子像素 clamp。
+> 根因、回归测试与 18,285 spp 验收见 architecture §4.5.6。
+
 ---
 
 ## 读完之后可以试试的练习

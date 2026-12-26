@@ -34,6 +34,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::camera::CameraBasis;
 use crate::math::Vec3;
+use crate::render::cpu::CLASSIC_SUBPIXEL_COUNT;
 use crate::render::tonemap::{DEFAULT_EXPOSURE_EV, DEFAULT_GAMMA, ToneMap};
 use crate::scene::{Scene, Sphere};
 
@@ -334,7 +335,7 @@ impl GpuRenderer {
         });
         // 存储缓冲不能是 0 字节：没有灯的场景也占 1 个 u32。
         let light_index_buffer = create_light_index_buffer(&device, 1);
-        let accumulation_buffer = create_accumulation_buffer(&device, width, height);
+        let accumulation_buffer = create_accumulation_buffer(&device, width, height, 0);
         let (display_texture, display_view) = create_display_texture(&device, width, height);
 
         let bind_group = create_bind_group(
@@ -430,6 +431,20 @@ impl GpuRenderer {
     /// [`Self::set_scene`]（或先 `upload_scene`）让 GPU 拿到新基向量。
     pub fn upload_scene(&mut self, scene: &Scene) {
         let gpu_spheres: Vec<GpuSphere> = scene.spheres.iter().map(GpuSphere::from).collect();
+        let next_tracing_mode = scene.tracing_mode.code();
+
+        // 经典 smallpt 每像素有 4 个子像素累积槽（2×2），显式模式只有 1 个。
+        // 切换语义时必须同步重建累积缓冲，因为 present 会按 tracing_mode 读取不同布局。
+        if next_tracing_mode != self.tracing_mode {
+            self.tracing_mode = next_tracing_mode;
+            self.accumulation_buffer = create_accumulation_buffer(
+                &self.device,
+                self.width,
+                self.height,
+                self.tracing_mode,
+            );
+            self.rebuild_bind_group();
+        }
 
         // 容量不够时才重新分配球体缓冲。小球场景（比如 9 个球）上传新相机时
         // 只需写几十字节，不需要反复分配显存。
@@ -456,7 +471,6 @@ impl GpuRenderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&gpu_camera));
         self.sphere_count = gpu_spheres.len() as u32;
-        self.tracing_mode = scene.tracing_mode.code();
 
         self.clear_accumulation();
     }
@@ -544,9 +558,64 @@ impl GpuRenderer {
 
     /// 读回累积缓冲：每个像素一个 `[x, y, z, w]`（xyz 是辐射亮度总和，w 是样本数）。
     ///
-    /// 主要给测试与教学观察用；正常显示不需要它。
+    /// 经典 smallpt 的 4 个子像素槽会在这里合并成逐像素总和（w 仍等于 `sample_count()`），
+    /// 因此与 CPU 的 [`crate::render::cpu::render_reference`] 原始平均对拍时口径一致。
+    /// 这个结果是未做子像素 clamp 的原始平均；界面显示与 16 位 PNG/HDR 导出请用
+    /// [`Self::read_display_linear`]。主要给测试与教学观察用；正常显示不需要它。
     pub fn read_accumulation(&self) -> Vec<[f32; 4]> {
-        let byte_count = (self.width as u64) * (self.height as u64) * 16;
+        let slots = self.read_accumulation_slots();
+        let slots_per_pixel = self.accumulation_slots() as usize;
+        if slots_per_pixel == 1 {
+            return slots;
+        }
+        let mut pixels = Vec::with_capacity(slots.len() / slots_per_pixel);
+        for chunk in slots.chunks_exact(slots_per_pixel) {
+            let mut pixel = [0.0_f32; 4];
+            for slot in chunk {
+                for (channel, value) in pixel.iter_mut().zip(slot) {
+                    *channel += *value;
+                }
+            }
+            pixels.push(pixel);
+        }
+        pixels
+    }
+
+    /// 读回与显示纹理同一口径的逐像素线性颜色（未做 EV、色调映射和伽马）。
+    ///
+    /// 显式模式就是原始平均；经典 smallpt 模式则按原版语义，把每个 2×2 子像素先
+    /// clamp 到 `[0, 1]` 再按路径数加权平均。16 位 PNG / HDR 导出与这条曲线一致；
+    /// 原始未截断的总和请用 [`Self::read_accumulation`]。
+    pub fn read_display_linear(&self) -> Vec<Vec3> {
+        let slots = self.read_accumulation_slots();
+        let slots_per_pixel = self.accumulation_slots() as usize;
+        let mut pixels = Vec::with_capacity(slots.len() / slots_per_pixel);
+        if slots_per_pixel == 1 {
+            for slot in slots {
+                pixels.push(Vec3::new(slot[0], slot[1], slot[2]) / slot[3].max(1.0));
+            }
+            return pixels;
+        }
+
+        for chunk in slots.chunks_exact(slots_per_pixel) {
+            let mut weighted = Vec3::ZERO;
+            let mut weight = 0.0_f32;
+            for slot in chunk {
+                if slot[3] > 0.0 {
+                    let mean = Vec3::new(slot[0], slot[1], slot[2]) / slot[3];
+                    weighted += mean.clamp(0.0, 1.0) * slot[3];
+                    weight += slot[3];
+                }
+            }
+            pixels.push(weighted / weight.max(1.0));
+        }
+        pixels
+    }
+
+    /// 累积缓冲的原始槽数据（不合并子像素）。经典模式每像素 4 个槽，显式模式 1 个。
+    fn read_accumulation_slots(&self) -> Vec<[f32; 4]> {
+        let byte_count =
+            (self.width as u64) * (self.height as u64) * u64::from(self.accumulation_slots()) * 16;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smallpt accumulation readback"),
             size: byte_count,
@@ -562,6 +631,11 @@ impl GpuRenderer {
         self.queue.submit(Some(encoder.finish()));
         let bytes = self.read_staging(&staging, byte_count as usize);
         bytemuck::cast_slice(&bytes).to_vec()
+    }
+
+    /// 当前累积缓冲每像素的槽数：显式模式 1，经典 smallpt 4（2×2 子像素）。
+    fn accumulation_slots(&self) -> u32 {
+        accumulation_slots_for(self.tracing_mode)
     }
 
     /// 读回显示纹理为紧致的 RGBA8 行优先字节（左上角原点、alpha=255）。
@@ -628,7 +702,8 @@ impl GpuRenderer {
     fn resize(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
-        self.accumulation_buffer = create_accumulation_buffer(&self.device, width, height);
+        self.accumulation_buffer =
+            create_accumulation_buffer(&self.device, width, height, self.tracing_mode);
         let (texture, view) = create_display_texture(&self.device, width, height);
         self.display_texture = texture;
         self.display_view = view;
@@ -749,8 +824,23 @@ fn assert_valid_dimensions(width: u32, height: u32) {
     );
 }
 
-fn create_accumulation_buffer(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
-    let size = (width as u64) * (height as u64) * 16;
+/// 当前追踪语义下每像素需要的累积槽数。
+fn accumulation_slots_for(tracing_mode: u32) -> u32 {
+    if tracing_mode == crate::scene::TracingMode::ClassicSmallpt.code() {
+        CLASSIC_SUBPIXEL_COUNT as u32
+    } else {
+        1
+    }
+}
+
+fn create_accumulation_buffer(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    tracing_mode: u32,
+) -> wgpu::Buffer {
+    let slots = u64::from(accumulation_slots_for(tracing_mode));
+    let size = (width as u64) * (height as u64) * slots * 16;
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("smallpt accumulation"),
         size,
@@ -841,7 +931,9 @@ fn create_bind_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::cpu::{intersect_scene_precise, render_reference, sample_pixel_radiance};
+    use crate::render::cpu::{
+        intersect_scene_precise, render_reference, render_reference_display, sample_pixel_radiance,
+    };
     use crate::render::tonemap::encode_rgb8;
     use crate::scene::library::default_scene;
     use std::time::Instant;
@@ -1000,6 +1092,146 @@ mod tests {
         let gpu = renderer.read_accumulation();
         let cpu = render_reference(&scene, width, height, samples, seed);
         assert_parity("gpu classic parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_classic_display_clamps_subpixels_and_matches_cpu_display_reference() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 经典显示对拍测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = crate::scene::library::find_builtin("smallpt_cornell")
+            .expect("smallpt_cornell 应存在")
+            .load();
+        let (width, height) = (32u32, 24u32);
+        let samples = 8u32;
+        let seed = 2026u32;
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+
+        // read_accumulation 把 4 个子像素槽合并成逐像素总和，w 仍等于总样本数。
+        let raw = renderer.read_accumulation();
+        assert_eq!(raw.len(), (width * height) as usize);
+        assert!(
+            raw.iter().all(|pixel| pixel[3] == samples as f32),
+            "经典模式的 4 个子像素槽应合并为同一个逐像素计数"
+        );
+
+        let gpu_linear = renderer.read_display_linear();
+        let cpu_linear = render_reference_display(&scene, width, height, samples, seed);
+        assert_eq!(gpu_linear.len(), cpu_linear.len());
+        let mut changed_by_clamp = 0usize;
+        let mut difference_sum = 0.0_f64;
+        let mut outlier_pixels = 0usize;
+        let mut maximum_difference = 0.0_f32;
+        for (index, (gpu, cpu)) in gpu_linear.iter().zip(cpu_linear.iter()).enumerate() {
+            let gpu_rgb = encode_rgb8(*gpu, ToneMap::Clamp, 0.0, 2.2);
+            let cpu_rgb = encode_rgb8(*cpu, ToneMap::Clamp, 0.0, 2.2);
+            let mut outlier = false;
+            for channel in 0..3 {
+                let difference = f32::from(gpu_rgb[channel].abs_diff(cpu_rgb[channel]));
+                difference_sum += f64::from(difference);
+                maximum_difference = maximum_difference.max(difference);
+                outlier |= difference > 8.0;
+            }
+            outlier_pixels += usize::from(outlier);
+            let raw_mean =
+                Vec3::new(raw[index][0], raw[index][1], raw[index][2]) / raw[index][3].max(1.0);
+            if (raw_mean.clamp(0.0, 1.0) - *gpu).length() > 0.05 {
+                changed_by_clamp += 1;
+            }
+        }
+        let mean_difference = difference_sum / (gpu_linear.len() * 3) as f64;
+        eprintln!(
+            "[classic display parity] mean={mean_difference:.4}/255 max={maximum_difference:.2}/255 outliers={outlier_pixels}/{} clamp_changed={changed_by_clamp}",
+            gpu_linear.len()
+        );
+        assert!(
+            changed_by_clamp > 0,
+            "这个测试场景应包含亮灯边缘，否则检验不到子像素 clamp"
+        );
+        assert!(
+            mean_difference < 0.5,
+            "GPU 与 CPU 的经典显示口径平均差过大：{mean_difference:.4}/255"
+        );
+        assert!(
+            outlier_pixels * 50 <= gpu_linear.len(),
+            "GPU 与 CPU 的经典显示口径离群像素过多：{outlier_pixels}/{}，最大 {maximum_difference:.2}/255",
+            gpu_linear.len()
+        );
+
+        // 显示纹理也必须来自同一条「子像素均值 → clamp → 加权平均 → tone map」曲线。
+        let display = renderer.read_display_rgba8();
+        for (index, expected) in gpu_linear.iter().enumerate() {
+            let expected = encode_rgb8(*expected, ToneMap::Clamp, 0.0, 2.2);
+            for channel in 0..3 {
+                let actual = display[index * 4 + channel];
+                assert!(
+                    actual.abs_diff(expected[channel]) <= 1,
+                    "像素 {index} 通道 {channel}: 显示纹理 {actual} 与线性回读 {} 不一致",
+                    expected[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_rebuilds_accumulation_layout_when_tracing_mode_changes() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 累积布局切换测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let explicit = default_scene().load();
+        let classic = crate::scene::library::find_builtin("smallpt_cornell")
+            .expect("smallpt_cornell 应存在")
+            .load();
+        let (width, height) = (16u32, 12u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(77);
+        renderer.set_scene(&explicit, width, height);
+        renderer.render_samples(2);
+        assert!(
+            renderer
+                .read_accumulation()
+                .iter()
+                .all(|pixel| pixel[3] == 2.0)
+        );
+
+        renderer.set_scene(&classic, width, height);
+        assert_eq!(renderer.sample_count(), 0, "切换追踪语义必须清空积累");
+        renderer.render_samples(4);
+        let classic_accumulation = renderer.read_accumulation();
+        assert_eq!(classic_accumulation.len(), (width * height) as usize);
+        assert!(
+            classic_accumulation.iter().all(|pixel| pixel[3] == 4.0),
+            "经典模式的 4 个子像素槽应合并成一个总计数"
+        );
+        assert_eq!(
+            renderer.read_display_linear().len(),
+            (width * height) as usize
+        );
+
+        renderer.set_scene(&explicit, width, height);
+        renderer.render_samples(1);
+        assert!(
+            renderer
+                .read_accumulation()
+                .iter()
+                .all(|pixel| pixel[3] == 1.0),
+            "从 4 槽切回单槽后继续渲染，单槽缓冲应被正确重建"
+        );
     }
 
     #[test]
@@ -1436,9 +1668,10 @@ mod tests {
     }
 
     #[test]
-    fn linear_export_from_accumulation_matches_the_display_texture() {
-        // 「导出 16 位 PNG / HDR」从累积缓冲读线性值再编码；16 位版本必须和 8 位显示纹理
-        // 是同一条显示曲线，HDR 则应原样保留线性亮度。
+    fn linear_display_readback_matches_the_display_texture() {
+        // 「导出 16 位 PNG / HDR」使用 read_display_linear 的显示口径线性值；16 位版本必须
+        // 和 8 位显示纹理是同一条显示曲线，HDR 则应原样保留这份线性亮度。显式场景此处
+        // 正好等于原始平均；经典模式的子像素 clamp 口径另有专门对拍测试。
         let Some(test_gpu) = create_test_gpu() else {
             eprintln!("跳过 GPU 导出测试：没有可用的 wgpu 适配器");
             return;
@@ -1456,14 +1689,7 @@ mod tests {
         renderer.render_samples(2);
 
         let display = renderer.read_display_rgba8();
-        let linear: Vec<Vec3> = renderer
-            .read_accumulation()
-            .into_iter()
-            .map(|pixel| {
-                let inverse = 1.0 / pixel[3].max(1.0);
-                Vec3::new(pixel[0] * inverse, pixel[1] * inverse, pixel[2] * inverse)
-            })
-            .collect();
+        let linear = renderer.read_display_linear();
         let rgb16 = crate::export::linear_to_rgb16(&linear, ToneMap::Clamp, 0.0, 2.2);
         assert_eq!(rgb16.len(), (width * height * 3) as usize);
         for (index, (sixteen, eight)) in rgb16

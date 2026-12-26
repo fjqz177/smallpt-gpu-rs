@@ -15,6 +15,7 @@
 
 const PI: f32 = 3.14159265358979323846;
 const EPSILON: f32 = 0.01; // 与原版相同的最近交点下限
+const CLASSIC_EPSILON: f32 = 0.0001; // 原版 smallpt.cpp 的 eps：接缝处不能用 0.01
 const MAX_DEPTH: u32 = 6u; // depth = 0..=6，共 7 次表面命中
 const GLASS_IOR: f32 = 1.5;
 
@@ -247,6 +248,7 @@ fn intersect_sphere_precise(
     radius: f32,
     origin: vec3<f32>,
     direction: vec3<f32>,
+    epsilon: f32,
 ) -> f32 {
     let opx = df_sub(Df(center.x, 0.0), Df(origin.x, 0.0));
     let opy = df_sub(Df(center.y, 0.0), Df(origin.y, 0.0));
@@ -284,18 +286,18 @@ fn intersect_sphere_precise(
         if (b_value < 0.0) {
             t_out = refined_div(c_value, b_value - root);
         }
-        if (t_out > EPSILON) {
+        if (t_out > epsilon) {
             return t_out;
         }
         return 0.0;
     }
     if (b_value > 0.0) {
         let t_near = refined_div(c_value, b_value + root);
-        if (t_near > EPSILON) {
+        if (t_near > epsilon) {
             return t_near;
         }
         let t_far = (b_value + root) / a_value;
-        if (t_far > EPSILON) {
+        if (t_far > epsilon) {
             return t_far;
         }
     }
@@ -323,9 +325,12 @@ fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function
 }
 
 // 经典 smallpt 专用的 intersect_scene：遍历、tie-break 都不变，只换求交函数。
+// previous_hit 是当前射线刚离开的球；只对它使用 0.01 自交保护，其它球（例如接缝
+// 另一侧只隔 0.008 的相邻墙）用原版 1e-4。与 cpu.rs 的 guarded 版本逐句对应。
 fn intersect_scene_precise(
     origin: vec3<f32>,
     direction: vec3<f32>,
+    previous_hit: i32,
     best_t: ptr<function, f32>,
 ) -> i32 {
     var best = 1.0e20;
@@ -336,8 +341,12 @@ fn intersect_scene_precise(
             break;
         }
         i = i - 1u;
+        var epsilon = CLASSIC_EPSILON;
+        if (i32(i) == previous_hit) {
+            epsilon = EPSILON;
+        }
         let t = intersect_sphere_precise(
-            spheres[i].center, spheres[i].radius, origin, direction
+            spheres[i].center, spheres[i].radius, origin, direction, epsilon
         );
         if (t != 0.0 && t < best) {
             best = t;
@@ -528,13 +537,15 @@ fn radiance_classic(
     var total = vec3<f32>(0.0);
     var throughput = vec3<f32>(1.0);
     var depth: u32 = 0u;
+    var previous_hit: i32 = -1;
 
     loop {
         var t = 0.0;
-        let id = intersect_scene_precise(ray_origin, ray_direction, &t);
+        let id = intersect_scene_precise(ray_origin, ray_direction, previous_hit, &t);
         if (id < 0) {
             return total;
         }
+        previous_hit = id;
 
         let object = spheres[u32(id)];
         let hit_point = ray_origin + ray_direction * t;
@@ -626,6 +637,36 @@ fn camera_ray(x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
     return Ray(origin, direction);
 }
 
+// 经典 smallpt 的 tent 滤波器抖动：与 cpu.rs 的 tent_jitter 逐句对应。
+fn tent_jitter(rng: ptr<function, Rng>) -> f32 {
+    let r = 2.0 * rng_next_f32(rng);
+    if (r < 1.0) {
+        return sqrt(r) - 1.0;
+    }
+    return 1.0 - sqrt(2.0 - r);
+}
+
+// 经典 smallpt 的相机射线：2×2 子像素中心的 tent 采样。
+//
+// 原版 smallpt.cpp 对每个像素用 2×2 个互相重叠的 tent 采样层；第 sample_index 个
+// 路径固定进入 sample_index % 4 对应的子像素。下面的浮点操作顺序必须和 cpu.rs 的
+// classic_pixel_jitter 完全一致，否则同种子 CPU/GPU 对拍会在阈值附近分叉。
+fn classic_camera_ray(
+    x: u32,
+    y: u32,
+    sample_index: u32,
+    rng: ptr<function, Rng>,
+) -> Ray {
+    let subpixel = sample_index & 3u;
+    let sx = f32(subpixel & 1u);
+    let sy = f32((subpixel >> 1u) & 1u);
+    let dx = tent_jitter(rng);
+    let dy = tent_jitter(rng);
+    let jitter_x = (sx + 0.5 + dx) * 0.5 - 0.5;
+    let jitter_y = (sy + 0.5 + dy) * 0.5 - 0.5;
+    return camera_ray(x, y, jitter_x, jitter_y);
+}
+
 // ============================================================================
 // 入口 1：每个线程处理一个像素，累积 samples_to_add 个新样本
 // ============================================================================
@@ -639,28 +680,35 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let pixel_index = gid.y * width + gid.x;
-    // accumulation.w 记住这个像素已经累积了几个样本；xyz 是辐射亮度总和。
-    var accum = accumulation[pixel_index];
-
-    for (var k: u32 = 0u; k < globals.samples_to_add; k = k + 1u) {
-        let sample_index = globals.sample_index + k;
-        var rng = Rng(seed_for_pixel(globals.seed, pixel_index, sample_index));
-
-        // 先取两次抖动，和 cpu.rs 的 sample_pixel_radiance 严格同序。
-        let jitter_x = rng_next_signed(&rng);
-        let jitter_y = rng_next_signed(&rng);
-        let ray = camera_ray(gid.x, gid.y, jitter_x, jitter_y);
-
-        var color = vec3<f32>(0.0);
-        if (globals.tracing_mode == 1u) {
-            color = radiance_classic(ray.origin, ray.direction, &rng);
-        } else {
-            color = radiance(ray.origin, ray.direction, &rng);
+    if (globals.tracing_mode == 1u) {
+        // 经典 smallpt：每像素 4 个独立累积槽（2×2 子像素），每个样本只写入自己的槽。
+        // 槽的下标顺序与 cpu.rs 的 classic_subpixel / sample_slot 一致。
+        for (var k: u32 = 0u; k < globals.samples_to_add; k = k + 1u) {
+            let sample_index = globals.sample_index + k;
+            var rng = Rng(seed_for_pixel(globals.seed, pixel_index, sample_index));
+            let ray = classic_camera_ray(gid.x, gid.y, sample_index, &rng);
+            let color = radiance_classic(ray.origin, ray.direction, &rng);
+            let slot = pixel_index * 4u + (sample_index & 3u);
+            let accum = accumulation[slot];
+            accumulation[slot] = vec4<f32>(accum.xyz + color, accum.w + 1.0);
         }
-        accum = vec4<f32>(accum.xyz + color, accum.w + 1.0);
-    }
+    } else {
+        // 显式 SmallptGPU 语义：每像素一个累积槽，先均匀抖动再进入路径追踪。
+        var accum = accumulation[pixel_index];
+        for (var k: u32 = 0u; k < globals.samples_to_add; k = k + 1u) {
+            let sample_index = globals.sample_index + k;
+            var rng = Rng(seed_for_pixel(globals.seed, pixel_index, sample_index));
 
-    accumulation[pixel_index] = accum;
+            // 先取两次抖动，和 cpu.rs 的 sample_pixel_radiance 严格同序。
+            let jitter_x = rng_next_signed(&rng);
+            let jitter_y = rng_next_signed(&rng);
+            let ray = camera_ray(gid.x, gid.y, jitter_x, jitter_y);
+
+            let color = radiance(ray.origin, ray.direction, &rng);
+            accum = vec4<f32>(accum.xyz + color, accum.w + 1.0);
+        }
+        accumulation[pixel_index] = accum;
+    }
 }
 
 // ============================================================================
@@ -686,8 +734,26 @@ fn present(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let pixel_index = gid.y * globals.size.x + gid.x;
-    let accum = accumulation[pixel_index];
-    let color = accum.xyz / max(accum.w, 1.0);
+    var color = vec3<f32>(0.0);
+    if (globals.tracing_mode == 1u) {
+        // 原版 smallpt：先对每个 2×2 子像素的平均辐射亮度 clamp 到 [0,1]，再平均。
+        // 若直接平均后再截白，12 倍亮灯只要覆盖 1/12 像素就整格变白，边界必然呈锯齿。
+        var weighted = vec3<f32>(0.0);
+        var weight = 0.0;
+        let base = pixel_index * 4u;
+        for (var slot: u32 = 0u; slot < 4u; slot = slot + 1u) {
+            let accum = accumulation[base + slot];
+            if (accum.w > 0.0) {
+                let mean = accum.xyz / accum.w;
+                weighted = weighted + clamp(mean, vec3<f32>(0.0), vec3<f32>(1.0)) * accum.w;
+                weight = weight + accum.w;
+            }
+        }
+        color = weighted / max(weight, 1.0);
+    } else {
+        let accum = accumulation[pixel_index];
+        color = accum.xyz / max(accum.w, 1.0);
+    }
     let encoded = vec3<f32>(
         tone_map_channel(color.x),
         tone_map_channel(color.y),

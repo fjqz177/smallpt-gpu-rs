@@ -8,7 +8,7 @@
 | 目标 | 在代码里的体现 |
 |---|---|
 | 先能看懂，再谈性能 | 手写 `Vec3` 而不是引入重型数学库；CPU 参考实现与原版 `Radiance` 逐句对应；WGSL 与 `cpu.rs` 同构并带中文注释 |
-| 算法忠实 | 保留 `EPSILON = 0.01`、7 次表面交互、漫反射无俄罗斯轮盘赌、玻璃菲涅耳概率、直接光采样公式、发光门控 |
+| 算法忠实 | 显式模式保留 `EPSILON = 0.01`，经典模式恢复原版 `1e-4`（逐球自交保护）与 2×2 子像素 clamp；7 次表面交互、漫反射无俄罗斯轮盘赌、玻璃菲涅耳概率、直接光采样公式、发光门控也保留 |
 | 现代、少依赖 SDK | `wgpu` 计算着色器（WGSL）取代 OpenCL C；`eframe / egui` 取代 GLUT |
 | 可验证 | CPU/GPU 同种子对拍；逐项布局断言；真实窗口的自动截图验收；手动性能探针 |
 | 结构清晰 | `math → camera/rng/sampling → scene → render → app → ui` 单向依赖；界面不直接管理 GPU 资源 |
@@ -154,7 +154,8 @@ radiance(ray, rng):
 
 | 名称 | 值 | 来源 / 说明 |
 |---|---|---|
-| `EPSILON` | `0.01` | 原版；求交正根下限、阴影射线 `len - EPSILON` |
+| `EPSILON` | `0.01` | SmallptGPU 显式模式的最近根下限、阴影射线 `len - EPSILON` |
+| `CLASSIC_EPSILON` | `1e-4` | 原版 `smallpt.cpp` 的 `Sphere::intersect` 阈值；普通球的经典求交用，见 §4.5.6 |
 | `MAX_DEPTH` | `6` | 原版 `if depth > 6 return`；`depth=0..=6` → 最多 7 次命中 |
 | 玻璃折射率 | 1.5（外部 1.0） | 原版写死 |
 | Gamma | 2.2 | 默认值；界面上可调 |
@@ -194,7 +195,7 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 **要使 CPU 与 GPU 对拍通过，两边必须按完全相同的顺序消耗随机数**（下面默认语义；
 `tracer smallpt` 的顺序见 §4.5）：
 
-1. 每个样本先 `next_signed()` 两次 → `(jitter_x, jitter_y)`；
+1. 显式模式：每个样本先 `next_signed()` 两次 → `(jitter_x, jitter_y)`；
 2. 进入 `radiance`；
 3. `sample_lights` 对每个球只检查是否发光（不消耗），发光球各消耗 2 次（`sample_uniform_sphere`）；
 4. DIFF 的余弦半球采样消耗 2 次；
@@ -213,7 +214,7 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 | `viszero` | 检查 `v.x == 0` 两次（应查 x/y/z），z-only 发光被当黑 | `Sphere::is_emissive` 检查任一分量 > 0，并有回归测试 |
 | `dp == 0` 法线 | `sign(0)=0` → `nl` 为零向量 | `if cos_in < 0 { n } else { -n }` |
 | 随机数状态 | 每像素持久化 MWC 种子缓冲，结果受调度顺序影响 | 纯函数 `seed_for_pixel` + 局部 PCG 流；同种子完全可复现 |
-| 累积缓冲 | 每像素 `Vec3` 均值的运行平均 | `vec4<f32>`：xyz 总和、w 计数；`present` 负责平均（数学等价、切换显示设置不丢样本） |
+| 累积缓冲 | 每像素 `Vec3` 均值的运行平均 | `vec4<f32>`：xyz 总和、w 计数；`present` 负责平均（数学等价、切换显示设置不丢样本）。经典模式每像素 4 个 `vec4` 子像素槽，见 §4.5.6 |
 | 像素坐标 | 左下角原点（GLUT） | 左上角原点，与 PNG / egui 贴图一致 |
 | 采样调度 | 前 20 帧每帧一个样本，之后时间预算递增；多设备分块 | 单 GPU，`render_samples(k)` 自适应帧预算；暂停中编辑 1 样本预览 |
 | 显示 | 写死 Gamma 2.2，`toInt` | 默认 Clamp + 2.2 与原版等价；另可选 Reinhard / ACES、EV 曝光 |
@@ -241,10 +242,12 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
   在 `overlap` 中反复乘以透射权重造成的萤火虫（原因与实测见 §4.5.4）。显式 SmallptGPU
   语义的 `radiance` 仍保留原来的 `P` 公式与除法权重。
 
-随机数顺序在 CPU 与 WGSL 之间仍逐项一致：两次抖动之后，`depth > 5` 先抽一次轮盘，
-DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分支，SPEC 不抽。
-`overlap` 的 64×48×4 spp CPU/GPU 对拍在本机逐像素一致（relative L1 = 0、相关
-1.000000）；wada2 那种全镜面万花筒对浮点舍入极敏感，对拍刻意选了稳定的 overlap（见 §7）。
+随机数顺序在 CPU 与 WGSL 之间仍逐项一致：经典模式先用两次随机数做 §4.5.6 的 tent
+抖动（`r = 2u; dx = r<1 ? √r−1 : 1−√(2−r)`；y 同理），再进入 `radiance_classic`；
+`depth > 5` 先抽一次轮盘，DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次
+选择分支，SPEC 不抽。`overlap` 的 64×48×4 spp CPU/GPU 对拍在本机
+relative L1 ≈ 3.9e-4、相关 0.999979；wada2 那种全镜面万花筒对浮点舍入极敏感，
+对拍刻意选了稳定的 overlap（见 §7）。
 
 `.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
 （缺省 0.1），均可按任意顺序写在 `camera` 与 `size` 之间；不写这些行的文件语义完全不变。
@@ -267,7 +270,7 @@ double 就完全消失。
 这种 TwoSum 补偿项代简成 0；所以 WGSL 的 `df_guard` 把中间值异或
 `globals._pad2`（主机永远写 0，但编译期不可知），阻止优化器化简。与官方 double 基准的
 均值差 ≤0.3/255；64×48×4 spp 的 `gpu_and_cpu_agree_for_classic_sky_with_huge_spheres`
-在稳定根修复后实测 `relative_l1 ≈ 1.1e-3`、相关 0.999999。
+在稳定根与 tent 采样修复后实测 `relative_l1 ≈ 4.00e-4`、相关 0.999999。
 
 判别式只是第一步：如果随后仍在 f32 里算 `(b−√D)/a`，在半径 1e5 的巨型球上会把两个 ~1e5
 的数相减到只剩 ~0.01 的误差，恰好骗过 `EPSILON`，使漫反射后的下一次弹射再次命中同一颗
@@ -280,12 +283,15 @@ double 就完全消失。
 `smallpt_cornell` 墙球像素钉住该精度——旧 f32 相消公式的 t 会偏约 0.008。
 两次稳定根里的除法都会经过 `refined_div`：WGSL 的 f32 除法允许约 2.5 ULP 误差，
 NVIDIA 上实测与 CPU 的 IEEE 除法差 1 ULP，用一次 FMA 残差修正把它拉回正确舍入值。
-修复后的 CPU/GPU 对拍仍用原阈值：64×48×4 的 overlap `relative_l1 ≈ 1.9e-4`、
-sky ≈ 1.1e-3（相关 0.999999），96 spp 的 vista 云层平均约 0.052/255。
+当前 CPU/GPU 对拍（64×48×4）：overlap `relative_l1 ≈ 3.88e-4`、相关 0.999979；
+sky `relative_l1 ≈ 4.00e-4`、相关 0.999999；96 spp 的 vista 云层平均约 0.050/255。
 
 **只有经典 smallpt 语义用 float-float**：显式 SmallptGPU 模式（默认 6 个场景）仍是原版
-OpenCL 的 f32 语义，便于教学对照。`EPSILON = 0.01` 两种模式都没改（把 C++ double 版的
-eps 从 1e-4 改成 0.01 对 sky 的结果没有影响，已实测）。
+OpenCL 的 f32 语义，便于教学对照，并保留 `EPSILON = 0.01`。经典模式恢复原版
+`smallpt.cpp` 的 `CLASSIC_EPSILON = 1e-4`，但只对普通球使用；从上一命中点出发时，
+对上一颗球单独保留 0.01 自交保护（见 §4.5.6）。直接全局改成 1e-4 会让巨型球的
+f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不同会使 sky / vista 对拍
+从亚 0.1% 误差恶化到 30% 量级——回归测试同时钉住“接缝另一侧的球命中”和“上一颗球被保护”。
 
 #### 4.5.2 官方 vista 图与 extraScenes.txt 声明互相矛盾
 
@@ -359,11 +365,49 @@ SmallptGPU 模式的 `radiance` 仍保留原版 `P` 公式，`overlap` 使用的
 
 CPU 与 WGSL 的 `intersect_sphere` / `intersect_sphere_precise` 因此都改用保留二次项系数的
 完整公式：`a = d·d, b = op·d, c = op·op - r²`，`t = (b ± √(b² - a·c)) / a`。
-`EPSILON = 0.01`、球体几何和路径追踪语义都不变；单位方向场景下与原公式数学等价。
+显式模式的 `EPSILON = 0.01`、球体几何和路径追踪语义都不变；单位方向场景下与原公式数学等价。
 `sphere_intersection_keeps_hit_points_on_the_surface_when_direction_is_not_exactly_unit`
 钉住径向误差；`gpu_and_cpu_agree_for_classic_vista_cloud_without_self_hit_band` 在这台机器的
 RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素的平均通道差
 0.054/255、最大 1.33/255（修复前 768 spp 云层平均差 7.7/255，集中成暗带）。
+
+#### 4.5.6 原版康奈尔盒：天花板接缝白线与亮灯边缘锯齿
+
+`smallpt_cornell` 的 960×720×1024 spp GPU 探针同时复现了两处偏差；它们都不是场景数据
+需要“美化”，而是经典模式没有完整复刻原版 `smallpt.cpp`：
+
+- **墙缝白线**：房间是 6 颗互相重叠的巨型球，背墙与天花板在接缝附近只隔约 0.005。
+  像素 `(500,159)` 的样本 27 在背墙上的命中点 `(54.28588, 81.563354, 0.008392334)`
+  离天花板球面只约 0.0046；下一颗球是天花板（index 5），不是背墙自己。旧实现让
+  经典模式沿用 `EPSILON = 0.01`，于是这次真实命中被当成自交丢掉，射线穿出房间后
+  撞到半径 600、伸到室外的灯球（index 8）。CPU 逐样本追迹里该像素 5.63% 的高亮样本
+  由 `[背墙 2 → 灯 8 → 天花板 5 → 灯 8 …]` 贡献，均值比上下相邻行亮约 1.6 倍。
+  原版 `Sphere::intersect` 的 `eps` 是 **1e-4**，所以现在用 `CLASSIC_EPSILON = 1e-4`
+  求交；同时因为本项目的命中点坐标仍存成 f32（巨型球坐标 1e5 处 1 ulp ≈ 0.0078），
+  从命中点出发时只对**上一颗球**保留 0.01 自交保护，其余球（包括接缝另一侧的相邻墙）
+  按 1e-4 正常命中。`intersect_scene_precise_guarded` / `intersect_scene_precise`
+  （WGSL）逐句对应；若把全部球都改成 1e-4，巨型球的量化自交环会回来，并让 sky /
+  vista 的 CPU/GPU 对拍从 0.1% 量级恶化到 30%。
+- **亮灯边缘锯齿**：白椭圆是半径 600、发光 12 的球从天花板（y=81.6）下方露出的一小块，
+  其轮廓是灯与天花板的交线。旧 `present` 先对整像素平均再按 1 截白，12 倍亮度使
+  覆盖率只要超过 1/12 的像素就全白，边缘只剩不到 1 像素的灰度过渡。原版
+  `smallpt.cpp` 用 **2×2 子像素 + tent 抖动**：每个像素分 4 个互相重叠的 tent 采样层，
+  各自累积后**先 clamp 到 [0,1]，再四个子像素平均**。本版经典模式现在完全照此处理：
+  `sample_index % 4` 固定选 `(sx,sy)`，先消耗两次 RNG 得到 `tent_jitter` 偏移
+  `(sx+0.5+dx)/2−0.5`（y 同理），每像素 4 个 `vec4` 累积槽；`present` 对每个子像素均值
+  clamp 到 [0,1]，再按路径数加权平均。路径数相同时这就是原版的四等分平均；
+  渐进渲染未凑满 4 的倍数时按计数加权，避免前几步忽明忽暗。`read_display_linear()`
+  与 CPU 的 `render_reference_display` / `render_reference_parallel_display` 共用这条曲线，
+  `present` 在子像素平均之后才做 EV、色调映射与 Gamma。
+
+修复后同一探针的接缝行回到与相邻行一致的亮度（18,285 spp 下不再有白线），灯的
+上边缘从“直接 255”变成 210→255 的两级灰度过渡；960×720×18,285 spp 的成图与
+`references/kevin-beason/result_25k.png` 的轮廓和抗锯齿一致。回归测试：
+`classic_epsilon_keeps_the_ceiling_seam_closed_without_self_hits`、
+`classic_subpixels_clamp_their_means_before_averaging`、
+`classic_sampling_cycles_four_subpixel_slots_and_keeps_explicit_jitter_unchanged`、
+`gpu_classic_display_clamps_subpixels_and_matches_cpu_display_reference`、
+`gpu_rebuilds_accumulation_layout_when_tracing_mode_changes`。
 
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
@@ -376,7 +420,7 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 | 0 | `globals: Globals` | uniform buffer | 48 B | `UNIFORM \| COPY_DST` |
 | 1 | `camera: GpuCamera` | uniform buffer | 64 B | `UNIFORM \| COPY_DST` |
 | 2 | `spheres: array<GpuSphere>` | storage buffer（只读） | 48 B × N（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
-| 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 16 B × W×H | `STORAGE \| COPY_SRC \| COPY_DST` |
+| 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 显式 16 B × W×H；经典 64 B × W×H（2×2 四槽） | `STORAGE \| COPY_SRC \| COPY_DST` |
 | 4 | `display_texture` | storage texture | `rgba8unorm`，W×H，`write` | `STORAGE_BINDING \| TEXTURE_BINDING \| COPY_SRC` |
 | 5 | `light_indices: array<u32>` | storage buffer（只读） | 4 B × L（发光球下标，升序；至少 1 个占位） | `STORAGE \| COPY_DST` |
 
@@ -386,6 +430,8 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 `light_indices` 由 `Scene::emissive_indices()` 在上传场景时算好：直接光采样只遍历这些
 下标，不必每条漫反射弹射都扫一遍全部球找灯（complex.scn 是 783 个球、1 盏灯）。
 下标升序与 CPU「遍历全部球、跳过不发光的」消耗随机数的顺序一致，所以对拍不受影响。
+`upload_scene` 发现 `tracing_mode` 变化时会重建 `accumulation_buffer`（单槽 ↔ 四槽）；
+分辨率变化时 `resize` 也按当前模式分配，切场景不会把旧布局的计数当成新布局来读。
 
 ### 5.2 结构体布局（测试用 `offset_of!` 与编译期断言钉死）
 
@@ -430,20 +476,36 @@ RTX 4060 / Vulkan 上，以截图相机跑 960×720×96 spp：云层 2675 像素
 @compute @workgroup_size(8,8,1) accumulate(gid):
     if gid 越界: return
     idx = gid.y * width + gid.x
-    acc = accumulation[idx]                    // vec4: xyz 总和, w 已采样次数
-    for k in 0..globals.samples_to_add:
-        s = globals.sample_index + k
-        rng = Rng(seed_for_pixel(globals.seed, idx, s))
-        jx = rng_next_signed(&rng); jy = rng_next_signed(&rng)
-        ray = camera_ray(gid.x, gid.y, jx, jy)
-        color = if globals.tracing_mode == 1
-                    then radiance_classic(...) else radiance(...)
-        acc = vec4(acc.xyz + color, acc.w + 1.0)
-    accumulation[idx] = acc
+    if globals.tracing_mode == 1:              // 经典：每像素 4 个 vec4 槽
+        for k in 0..globals.samples_to_add:
+            s = globals.sample_index + k
+            rng = Rng(seed_for_pixel(globals.seed, idx, s))
+            ray = classic_camera_ray(gid.x, gid.y, s, &rng)  // 2×2 子像素 + tent 抖动
+            color = radiance_classic(ray.origin, ray.direction, &rng)
+            slot = idx * 4 + (s & 3)
+            accumulation[slot] += vec4(color, 1.0)          // xyz 总和, w 计数
+    else:                                      // 显式：单槽
+        acc = accumulation[idx]
+        for k in 0..globals.samples_to_add:
+            s = globals.sample_index + k
+            rng = Rng(seed_for_pixel(globals.seed, idx, s))
+            jx = rng_next_signed(&rng); jy = rng_next_signed(&rng)
+            ray = camera_ray(gid.x, gid.y, jx, jy)
+            color = radiance(ray.origin, ray.direction, &rng)
+            acc = vec4(acc.xyz + color, acc.w + 1.0)
+        accumulation[idx] = acc
 
 @compute @workgroup_size(8,8,1) present(gid):
     if gid 越界: return
-    acc = accumulation[idx]; color = acc.xyz / max(acc.w, 1.0)
+    if globals.tracing_mode == 1:
+        weighted = 0; weight = 0
+        for slot in idx*4 .. idx*4+4:
+            mean = accumulation[slot].xyz / accumulation[slot].w
+            weighted += clamp(mean, 0, 1) * accumulation[slot].w
+            weight += accumulation[slot].w
+        color = weighted / max(weight, 1.0)    // 先逐子像素 clamp，再平均
+    else:
+        color = accumulation[idx].xyz / max(accumulation[idx].w, 1.0)
     per channel: exposed = max(value, 0) * exp2(exposure_ev)
                  tone map → clamp(0,1) → pow(·, 1/gamma)
     textureStore(display_texture, (x,y), vec4(encoded, 1.0))
@@ -487,8 +549,11 @@ next_batch  = round(next_batch * scale).clamp(1, 512)
   egui `TextureId`。旧的 `TextureId` 不立即释放——当前帧的绘制命令可能还引用它——而是放入
   `deferred_texture_frees`，到下一帧开头再 `free_texture`。同理，`registered_size` 与
   `gpu.size()` 比较决定是否重新注册。
-- `read_accumulation()` 把累积缓冲拷到 `MAP_READ` 暂存缓冲并返回 `Vec<[f32;4]>`
-  （测试与教学观察）。
+- `read_accumulation()` 把所有子像素槽合并后返回逐像素 `Vec<[f32;4]>`（xyz 总和、
+  w 仍等于总 `sample_count()`），是**未做 2×2 子像素 clamp** 的原始总和，用于对拍与
+  教学观察。`read_display_linear()` 返回和 `present` 同一口径的逐像素线性颜色：
+  显式模式直接平均，经典模式先逐子像素均值 clamp 到 [0,1] 再按计数加权平均；
+  16 位 PNG / HDR 导出使用后者，所以与 8 位显示纹理在同一条显示曲线上。
 - `read_display_rgba8()` 从显示纹理拷贝到缓冲。`copy_texture_to_buffer` 要求
   `bytes_per_row` 是 256 的倍数，所以先按 256 对齐读回带填充的行，再剥掉行尾填充得到紧致的
   RGBA8 字节，交给 `export::save_rgba_png` 写 PNG。17×13 的测试专门覆盖了行填充。
@@ -656,25 +721,30 @@ egui 临时数据里）。
 
 - `render::cpu` 暴露：`intersect_sphere` / `intersect_scene` / `intersect_sphere_precise` /
   `intersect_scene_precise`（`Hit { t, index }`）/ `is_occluded` / `sample_lights` /
-  `radiance` / `sample_pixel_radiance` / `render_reference` / `render_reference_parallel`。
+  `radiance` / `sample_pixel_radiance` / `render_reference` / `render_reference_parallel` /
+  `render_reference_display` / `render_reference_parallel_display`。前两个 `render_reference*`
+  返回未做子像素 clamp 的原始平均；后两个是显示口径（经典模式先逐子像素 clamp 再平均）。
 - 界面用它做**画面拾取**：把点击位置换成像素中心射线，调用 `intersect_scene` 找最近球。
   这是选中球体的唯一依据，与 GPU 渲染解耦。
 - `render_reference(scene, w, h, samples, seed)` 返回逐像素**平均线性辐射亮度**；
   先样本后像素的循环顺序与 GPU 每次 dispatch 的样本编号一致。
 - 对拍测试 `gpu_and_cpu_agree_for_cornell_statistically`：64×48、4 spp、seed 2026，
   CPU 逐像素求和，GPU 读回累积缓冲的 xyz 总和，统计：
-  - `relative_l1 = Σ|gpu − cpu| / Σ|cpu| ≈ 7.40×10⁻⁴`
-  - 亮度 Pearson 相关 `≈ 0.999996`
-  - 每样本平均亮度 `1.79085`（GPU）对 `1.79058`（CPU）；约 1.2% 像素落在 2% 相对误差之外
+  - `relative_l1 = Σ|gpu − cpu| / Σ|cpu| ≈ 3.11×10⁻⁴`
+  - 亮度 Pearson 相关 `≈ 0.999999`
+  - 每样本平均亮度 `1.79100`（GPU）对 `1.79078`（CPU）；约 0.55% 像素落在 2% 相对误差之外
     （典型是阈值附近的路径分叉与极小数值，属浮点差异）。
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
-  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十六个内置场景逐个冒烟渲染、overlap 的经典语义
-  CPU/GPU 对拍（本机 relative L1 = 0、相关 1.000000，逐像素一致）、sky 的巨型球经典模式对拍
-  （64×48×4 spp，relative L1 ≈ 9.4e-3、相关 0.99964，同时验证 WGSL 的 `Df` 与
-  `df_guard`）；三盏灯之间夹着不发光球的多光源对拍（relative L1 ≈ 9e-5、相关 0.999999），
-  专门钉住 `light_indices` 的顺序。
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十六个内置场景逐个冒烟渲染；overlap 的经典语义
+  CPU/GPU 对拍（本机 64×48×4：relative L1 ≈ 3.88e-4、相关 0.999979）；sky 的巨型球经典对拍
+  （relative L1 ≈ 4.00e-4、相关 0.999999，同时验证 WGSL 的 `Df`、`df_guard` 与逐球自交保护）；
+  `smallpt_cornell` 的经典显示口径对拍（32×24×8：GPU `read_display_linear`、CPU
+  `render_reference_display` 与显示纹理平均差 0.002/255，且约 1/3 像素被子像素 clamp 改变）；
+  在显式 1 槽 ↔ 经典 4 槽之间切换并继续采样、三盏灯之间夹着不发光球的多光源对拍
+  （relative L1 ≈ 9e-5、相关 0.999999），专门钉住 `light_indices` 的顺序；接缝与 tent 采样的
+  单元回归测试见 §4.5.6。
 
 ## 8. 与 C++ 原版的对应表
 

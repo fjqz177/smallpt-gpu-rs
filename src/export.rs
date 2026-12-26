@@ -11,8 +11,9 @@
 //! - [`encode_png`]：8 位 RGBA，就是屏幕上看到的显示画面（原版 `toInt` 的等价物）；
 //! - [`encode_png16`]：16 位 RGB，同样的显示编码但保留 16 位精度，给后期调色留余地；
 //! - [`encode_hdr`]：Radiance `.hdr`，**线性**辐射亮度不做任何色调映射，给合成/调光用。
-//!   后两种从累积缓冲读回线性值（[`crate::render::gpu::GpuRenderer::read_accumulation`]），
-//!   再用 [`linear_to_rgb16`] 做显示编码或直接交给 `image` 的 RGBE 编码器。
+//!   后两种通过 [`crate::render::gpu::GpuRenderer::read_display_linear`] 读回与显示同口径的
+//!   线性值（经典 smallpt 已含逐子像素 clamp 后平均），再用 [`linear_to_rgb16`] 做显示编码
+//!   或直接交给 `image` 的 RGBE 编码器。
 //!
 //! # 原子写
 //!

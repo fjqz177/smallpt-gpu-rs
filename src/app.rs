@@ -729,18 +729,12 @@ impl SmallptApp {
         )
     }
 
-    /// 从累积缓冲读回逐像素的**线性平均**亮度（xyz 总和 ÷ w 计数）。
+    /// 从累积缓冲读回与显示口径一致的逐像素**线性平均**亮度。
     ///
-    /// 16 位 PNG 与 HDR 导出用；8 位 PNG 走显示纹理，不经过这里。
+    /// 经典 smallpt 模式已包含 2×2 子像素先 clamp 再平均的原版语义；尚未做 EV、
+    /// 色调映射和伽马。16 位 PNG 与 HDR 导出用；8 位 PNG 走显示纹理，不经过这里。
     fn read_linear_image(&self) -> Vec<Vec3> {
-        self.gpu
-            .read_accumulation()
-            .into_iter()
-            .map(|pixel| {
-                let inverse = 1.0 / pixel[3].max(1.0);
-                Vec3::new(pixel[0] * inverse, pixel[1] * inverse, pixel[2] * inverse)
-            })
-            .collect()
+        self.gpu.read_display_linear()
     }
 
     /// 「保存 / 导出」的统一入口：选路径 → 主线程读回 → 工作线程编码并原子落盘。
@@ -1001,7 +995,8 @@ impl SmallptApp {
 
         let started = Instant::now();
         // 并行版与单线程版逐位相同，只是按行分片到各线程；复杂场景的快照不再卡界面。
-        let linear = crate::render::cpu::render_reference_parallel(
+        // 用 display 版让经典 smallpt 的 2×2 子像素 clamp 与 GPU 显示一致。
+        let linear = crate::render::cpu::render_reference_parallel_display(
             &self.scene,
             width,
             height,

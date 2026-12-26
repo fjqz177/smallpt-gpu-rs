@@ -62,6 +62,16 @@ use crate::scene::{Material, Scene, Sphere, TracingMode};
 /// 比它更近的交点会被忽略，用来避免「光线刚离开表面就撞到自己」造成的自相交噪点。
 pub const EPSILON: f32 = 0.01;
 
+/// Kevin Beason 原版 `smallpt.cpp` 在 `Sphere::intersect` 里写的自交阈值 `eps = 1e-4`。
+///
+/// 经典模式必须用这个更小的阈值：巨型墙球相交处，贴着接缝的漫反射命中点离相邻墙只有
+/// 0.01 以下（实测约 0.008），用显式模式的 `EPSILON = 0.01` 会把真正的下一面墙当成
+/// 自交丢掉，射线随后穿出房间命中室外灯球，在天花板与墙的交线上留下一条白缝。
+pub const CLASSIC_EPSILON: f32 = 1.0e-4;
+
+/// 经典 smallpt 的每像素子像素数：原版是 2×2，共 4 个各自独立累积的 tent 采样层。
+pub const CLASSIC_SUBPIXEL_COUNT: usize = 4;
+
 /// 原版的内层循环条件是 `if (depth > 6) return`：
 /// `depth` 从 0 开始，所以最多处理 `depth = 0..=6` 共 7 次表面命中。
 pub const MAX_DEPTH: u32 = 6;
@@ -183,21 +193,23 @@ impl Df {
     }
 }
 
-/// 与 [`intersect_sphere`] 相同的几何，但判别式用 float-float 计算。
-///
-/// 这是经典 smallpt 语义专用：原版用 double，我们补回巨型球体上损失的精度。
+/// WGSL 的 f32 除法只保证约 2.5 ULP 误差（NVIDIA 上实测会与 CPU 的 IEEE
+/// 除法差 1 ULP，足以让同种子 CPU/GPU 对拍走上不同路径）。用一次 FMA
+/// 残差修正把商拉回正确舍入值；CPU 与 WGSL 必须使用完全相同的写法。
 #[inline]
 fn refined_div(numerator: f32, denominator: f32) -> f32 {
-    // WGSL 的 f32 除法只保证约 2.5 ULP 误差（NVIDIA 上实测会与 CPU 的 IEEE
-    // 除法差 1 ULP，足以让同种子 CPU/GPU 对拍走上不同路径）。用一次 FMA
-    // 残差修正把商拉回正确舍入值；CPU 与 WGSL 必须使用完全相同的写法。
     let quotient = numerator / denominator;
     let residual = (-quotient).mul_add(denominator, numerator);
     quotient + residual / denominator
 }
 
+/// 与 [`intersect_sphere`] 相同的几何，但判别式用 float-float 计算；`epsilon` 是最近根下限。
+///
+/// 这是经典 smallpt 语义专用：原版用 double，我们补回巨型球体上损失的精度。
+/// 普通求交用原版的 `eps = 1e-4`；从上一命中点出发时，上一颗球单独用 0.01 挡住
+/// f32 命中点量化造成的自交（见 [`CLASSIC_EPSILON`] 与 `intersect_scene_precise_guarded`）。
 #[inline]
-pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
+fn intersect_sphere_precise_with_epsilon(sphere: &Sphere, ray: &Ray, epsilon: f32) -> Option<f32> {
     let opx = Df::from_f32(sphere.center.x).sub(Df::from_f32(ray.origin.x));
     let opy = Df::from_f32(sphere.center.y).sub(Df::from_f32(ray.origin.y));
     let opz = Df::from_f32(sphere.center.z).sub(Df::from_f32(ray.origin.z));
@@ -236,29 +248,54 @@ pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
         } else {
             (b + root) / a
         };
-        return (t_out > EPSILON).then_some(t_out);
+        return (t_out > epsilon).then_some(t_out);
     }
     if b > 0.0 {
         let t_near = refined_div(c, b + root);
-        if t_near > EPSILON {
+        if t_near > epsilon {
             return Some(t_near);
         }
         let t_far = (b + root) / a;
-        if t_far > EPSILON {
+        if t_far > epsilon {
             return Some(t_far);
         }
     }
     None
 }
 
+/// 经典 smallpt 的精确球面求交，最近根下限为原版的 [`CLASSIC_EPSILON`]。
+#[inline]
+pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
+    intersect_sphere_precise_with_epsilon(sphere, ray, CLASSIC_EPSILON)
+}
+
 /// [`intersect_scene`] 的经典 smallpt 版本：遍历顺序与 tie-break 相同，
 /// 只把每颗球的求交换成 [`intersect_sphere_precise`]。
 pub fn intersect_scene_precise(scene: &Scene, ray: &Ray) -> Option<Hit> {
+    intersect_scene_precise_guarded(scene, ray, None)
+}
+
+/// 经典 smallpt 的最近命中；`previous_hit` 是当前射线出发时刚离开的那颗球。
+///
+/// 巨型墙球以 f32 坐标表示时，命中点 `ray.at(t)` 的坐标量化误差可达 0.004；若对所有球
+/// 都用原版的 1e-4，下一跳可能因这一点误差再次“命中”同一颗球（CPU 与 GPU 的舍入
+/// 方向还不同，会破坏对拍）。这里只对 `previous_hit` 保留显式模式的 0.01 自交保护，
+/// 其他球（例如接缝另一侧只隔着 0.008 的相邻墙）仍按原版 1e-4 正常命中。
+fn intersect_scene_precise_guarded(
+    scene: &Scene,
+    ray: &Ray,
+    previous_hit: Option<usize>,
+) -> Option<Hit> {
     let mut best_t = 1.0e20_f32;
     let mut best_index = None;
 
     for (index, sphere) in scene.spheres.iter().enumerate().rev() {
-        if let Some(t) = intersect_sphere_precise(sphere, ray)
+        let epsilon = if previous_hit == Some(index) {
+            EPSILON
+        } else {
+            CLASSIC_EPSILON
+        };
+        if let Some(t) = intersect_sphere_precise_with_epsilon(sphere, ray, epsilon)
             && t < best_t
         {
             best_t = t;
@@ -526,11 +563,13 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
     let mut total = Vec3::ZERO;
     let mut throughput = Vec3::ONE;
     let mut depth: u32 = 0;
+    let mut previous_hit: Option<usize> = None;
 
     loop {
-        let Some(hit) = intersect_scene_precise(scene, &ray) else {
+        let Some(hit) = intersect_scene_precise_guarded(scene, &ray, previous_hit) else {
             return total;
         };
+        previous_hit = Some(hit.index);
         let object = &scene.spheres[hit.index];
         let hit_point = ray.at(hit.t);
         let normal = (hit_point - object.center).normalize();
@@ -596,13 +635,60 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
     }
 }
 
+/// 经典 smallpt 的 tent 滤波器抖动：输入两次随机数之一，返回 [-1, 1] 内的偏移。
+///
+/// 原版 `smallpt.cpp` 用 `r = 2·u`，前半段取 `√r−1`、后半段取 `1−√(2−r)`。
+/// 概率密度是三角形（中间高、两端低），比均匀抖动更平滑地压住硬边。
+fn tent_jitter(rng: &mut Rng) -> f32 {
+    let r = 2.0 * rng.next_f32();
+    if r < 1.0 {
+        r.sqrt() - 1.0
+    } else {
+        1.0 - (2.0 - r).sqrt()
+    }
+}
+
+/// 经典 smallpt 中，`sample_index` 落在 2×2 子像素的哪一格。
+///
+/// 下标安排：`0=(sx0,sy0)`、`1=(sx1,sy0)`、`2=(sx0,sy1)`、`3=(sx1,sy1)`。
+/// 子像素只影响采样位置；每个样本完整追踪后只记入自己的那一格。CPU 与 WGSL
+/// 必须使用同一个映射，否则同一 `sample_index` 的相机射线会不同。
+fn classic_subpixel(sample_index: u32) -> u32 {
+    sample_index & 3
+}
+
+/// 经典 smallpt 的相机抖动：2×2 子像素中心 + 原版的 tent 抖动。
+///
+/// 原版对每个像素的两个轴各分 2 个子区间（`sx` / `sy ∈ {0,1}`），
+/// 在子区间内用 tent 抖动，再把这 4 个互相重叠的 tent 采样层各自累计、截断、平均。
+/// 偏移先换算成相对像素中心的单元，再交给 [`CameraBasis::ray`]。
+fn classic_pixel_jitter(sample_index: u32, rng: &mut Rng) -> (f32, f32) {
+    let subpixel = classic_subpixel(sample_index);
+    let sx = (subpixel & 1) as f32;
+    let sy = ((subpixel >> 1) & 1) as f32;
+    let dx = tent_jitter(rng);
+    let dy = tent_jitter(rng);
+    ((sx + 0.5 + dx) * 0.5 - 0.5, (sy + 0.5 + dy) * 0.5 - 0.5)
+}
+
+/// 一个样本属于哪个累积槽：显式模式只有一个槽；经典模式按 `sample_index % 4`
+/// 轮流进入 2×2 子像素槽。和 [`classic_subpixel`] 必须一致。
+fn sample_slot(tracing_mode: TracingMode, sample_index: u32) -> usize {
+    if tracing_mode == TracingMode::ClassicSmallpt {
+        classic_subpixel(sample_index) as usize
+    } else {
+        0
+    }
+}
+
 /// 对一个像素、一个样本做完整估计：先抖动像素生成相机射线，再追踪它。
 ///
 /// # 随机数顺序（与 WGSL 对齐的契约）
 ///
 /// 1. `pixel_index = y * width + x`；
 /// 2. 用 `seed_for_pixel(seed, pixel_index, sample_index)` 初始化本样本的 `Rng`；
-/// 3. 先取两个 `next_signed()` 作为像素内抖动 `(jitter_x, jitter_y)`；
+/// 3. 显式模式先取两次 `next_signed()` 作为均匀抖动；经典模式改用两次随机数做
+///    `tent_jitter()`，再按 `sample_index % 4` 放进 2×2 子像素的对应中心；
 /// 4. 之后的随机数全部交给 [`radiance`] 的弹射/采样流程。
 ///
 /// 这个顺序是 CPU 与 GPU 能逐样本对照的基础，改任何一步都要同步改 `shader.wgsl`。
@@ -617,14 +703,77 @@ pub fn sample_pixel_radiance(
     debug_assert!(x < basis.width && y < basis.height);
     let pixel_index = y * basis.width + x;
     let mut rng = Rng::new(seed_for_pixel(seed, pixel_index, sample_index));
-    let ray = basis.ray(x, y, rng.next_signed(), rng.next_signed());
+    let (jitter_x, jitter_y) = if scene.tracing_mode == TracingMode::ClassicSmallpt {
+        classic_pixel_jitter(sample_index, &mut rng)
+    } else {
+        let jitter_x = rng.next_signed();
+        let jitter_y = rng.next_signed();
+        (jitter_x, jitter_y)
+    };
+    let ray = basis.ray(x, y, jitter_x, jitter_y);
     radiance(scene, ray, &mut rng)
+}
+
+/// 每个像素的累积数据：四个子像素槽各自保存辐射亮度总和与路径数。
+///
+/// 显式模式只使用槽 0；经典 smallpt 模式四个槽都用。把槽分开，才能在显示时
+/// 还原原版「每个子像素先 clamp 到 `[0, 1]`、再平均」的抗锯齿语义。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PixelSlots {
+    sums: [Vec3; CLASSIC_SUBPIXEL_COUNT],
+    counts: [u32; CLASSIC_SUBPIXEL_COUNT],
+}
+
+impl Default for PixelSlots {
+    fn default() -> Self {
+        Self {
+            sums: [Vec3::ZERO; CLASSIC_SUBPIXEL_COUNT],
+            counts: [0; CLASSIC_SUBPIXEL_COUNT],
+        }
+    }
+}
+
+impl PixelSlots {
+    fn add_sample(&mut self, slot: usize, color: Vec3) {
+        self.sums[slot] += color;
+        self.counts[slot] += 1;
+    }
+
+    /// 不做子像素 clamp 的普通线性平均，供 CPU/GPU 原始样本对拍使用。
+    fn raw_mean(&self, samples: u32) -> Vec3 {
+        let mut sum = Vec3::ZERO;
+        for channel_sum in self.sums {
+            sum += channel_sum;
+        }
+        sum / samples as f32
+    }
+
+    /// 显示用线性平均：每个非空子像素先取均值并 clamp 到 `[0, 1]`，再按路径数加权平均。
+    ///
+    /// 这正是原版 smallpt 的 `c[i] += clamp(r, 0, 1) / 4` 在四个子像素样本数相同时
+    /// 的等式；这里按路径数加权是为了在渐进渲染尚未凑满 4 的倍数时也不忽明忽暗。
+    fn display_linear_mean(&self) -> Vec3 {
+        let mut weighted = Vec3::ZERO;
+        let mut weight = 0.0_f32;
+        for slot in 0..CLASSIC_SUBPIXEL_COUNT {
+            let count = self.counts[slot];
+            if count == 0 {
+                continue;
+            }
+            let mean = self.sums[slot] / count as f32;
+            weighted += mean.clamp(0.0, 1.0) * count as f32;
+            weight += count as f32;
+        }
+        weighted / weight.max(1.0)
+    }
 }
 
 /// 用 CPU 参考实现完整渲染一张图，返回**逐像素的平均线性辐射亮度**（行优先、左上角原点）。
 ///
-/// 这是「把每个样本估计加起来再除以样本数」的最朴素累积方式；
-/// GPU 版的累积缓冲会保存总和与样本计数，显示时再相除，数学上完全等价。
+/// 这是「把每个样本估计加起来再除以样本数」的最朴素累积方式，**不做**经典模式的
+/// 子像素 clamp；GPU 版 `read_accumulation()` 返回同样口径的原始平均，供对拍与教学用。
+/// 需要和屏幕显示一致的线性结果（含 2×2 子像素 clamp）时用
+/// [`render_reference_display`] 或 [`render_reference_parallel_display`]。
 ///
 /// 这个函数是单线程的，只适合小图 / 教学 / 测试；交互式渲染由 GPU 负责。
 /// 需要在界面上快速出一张 CPU 快照时用 [`render_reference_parallel`]，两者逐位相同。
@@ -635,13 +784,10 @@ pub fn render_reference(
     samples: u32,
     seed: u32,
 ) -> Vec<Vec3> {
-    let basis = reference_basis(scene, width, height, samples);
-    let pixel_count = (width as usize) * (height as usize);
-    let mut accumulation = vec![Vec3::ZERO; pixel_count];
-
-    // 先样本、后像素的循环顺序与 GPU「每次 dispatch 处理一个样本索引」一致。
-    render_rows(scene, &basis, seed, samples, width, 0, &mut accumulation);
-    normalize(accumulation, samples)
+    render_slots(scene, width, height, samples, seed, false)
+        .into_iter()
+        .map(|pixel| pixel.raw_mean(samples))
+        .collect()
 }
 
 /// [`render_reference`] 的多线程版：按行分片交给可用线程，结果与单线程版**逐位相同**。
@@ -662,16 +808,68 @@ pub fn render_reference_parallel(
     samples: u32,
     seed: u32,
 ) -> Vec<Vec3> {
+    render_slots(scene, width, height, samples, seed, true)
+        .into_iter()
+        .map(|pixel| pixel.raw_mean(samples))
+        .collect()
+}
+
+/// 与屏幕显示口径一致的 CPU 参考图（线性空间、尚未做 EV / 色调映射 / 伽马）。
+///
+/// 经典 smallpt 场景会先对每个 2×2 子像素的均值 clamp 到 `[0, 1]`，再按路径数加权平均；
+/// 显式模式没有子像素槽，结果与 [`render_reference`] 相同。CPU 参考快照与
+/// 16 位 PNG / HDR 导出都应该使用这个口径，才能和 GPU 显示纹理走同一条曲线。
+pub fn render_reference_display(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    samples: u32,
+    seed: u32,
+) -> Vec<Vec3> {
+    render_slots(scene, width, height, samples, seed, false)
+        .into_iter()
+        .map(|pixel| pixel.display_linear_mean())
+        .collect()
+}
+
+/// [`render_reference_display`] 的多线程版；与单线程版逐位相同。
+pub fn render_reference_parallel_display(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    samples: u32,
+    seed: u32,
+) -> Vec<Vec3> {
+    render_slots(scene, width, height, samples, seed, true)
+        .into_iter()
+        .map(|pixel| pixel.display_linear_mean())
+        .collect()
+}
+
+/// 单线程 / 按行并行共用的子像素槽累积核心。
+fn render_slots(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    samples: u32,
+    seed: u32,
+    parallel: bool,
+) -> Vec<PixelSlots> {
     let basis = reference_basis(scene, width, height, samples);
     let pixel_count = (width as usize) * (height as usize);
-    let mut accumulation = vec![Vec3::ZERO; pixel_count];
+    let mut accumulation = vec![PixelSlots::default(); pixel_count];
 
-    let workers = thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(height as usize);
+    let workers = if parallel {
+        thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(height as usize)
+    } else {
+        1
+    };
     if workers <= 1 {
+        // 先样本、后像素的循环顺序与 GPU「每次 dispatch 处理一个样本索引」一致。
         render_rows(scene, &basis, seed, samples, width, 0, &mut accumulation);
-        return normalize(accumulation, samples);
+        return accumulation;
     }
 
     // 按行切块：每块 rows_per_chunk 行；最后一块可能更少，chunks_mut 会处理。
@@ -685,7 +883,7 @@ pub fn render_reference_parallel(
             });
         }
     });
-    normalize(accumulation, samples)
+    accumulation
 }
 
 /// 公共的参数校验与相机基向量。
@@ -705,24 +903,18 @@ fn render_rows(
     samples: u32,
     width: u32,
     y_start: usize,
-    out: &mut [Vec3],
+    out: &mut [PixelSlots],
 ) {
     for sample_index in 0..samples {
+        let slot = sample_slot(scene.tracing_mode, sample_index);
         for (row_offset, row) in out.chunks_mut(width as usize).enumerate() {
             let y = (y_start + row_offset) as u32;
             for (x, pixel) in row.iter_mut().enumerate() {
-                *pixel += sample_pixel_radiance(scene, basis, seed, sample_index, x as u32, y);
+                let color = sample_pixel_radiance(scene, basis, seed, sample_index, x as u32, y);
+                pixel.add_sample(slot, color);
             }
         }
     }
-}
-
-fn normalize(mut accumulation: Vec<Vec3>, samples: u32) -> Vec<Vec3> {
-    let inv_samples = 1.0 / samples as f32;
-    for color in &mut accumulation {
-        *color *= inv_samples;
-    }
-    accumulation
 }
 
 #[cfg(test)]
@@ -920,6 +1112,85 @@ mod tests {
                 "像素 ({x},{y}) 的巨型墙球交点 t 仍偏差 {delta}（实际 {}，参考 {expected}）",
                 hit.t
             );
+        }
+    }
+
+    #[test]
+    fn classic_epsilon_keeps_the_ceiling_seam_closed_without_self_hits() {
+        // 显式模式保留 0.01；经典 smallpt 原版的 1e-4 允许命中 0.005 外的真实表面。
+        let sphere = unit_sphere(Vec3::ZERO);
+        let near_inside = Ray::new(Vec3::new(0.0, 0.0, 0.995), Vec3::Z);
+        assert_eq!(intersect_sphere(&sphere, &near_inside), None);
+        let t = intersect_sphere_precise(&sphere, &near_inside).unwrap();
+        assert_near(t, 0.005, 1.0e-5);
+
+        // 同一条“上一颗球”的射线在带保护的经典求交里仍按 0.01 当自交拒绝。
+        let guarded_scene = Scene::new(default_scene().load().camera, vec![sphere]);
+        assert!(intersect_scene_precise(&guarded_scene, &near_inside).is_some());
+        assert!(
+            intersect_scene_precise_guarded(&guarded_scene, &near_inside, Some(0)).is_none(),
+            "上一颗球必须继续用 0.01 挡自交，否则巨型球在 f32 命中点附近会出现环纹"
+        );
+
+        // 960×720 的 (500,159) 接缝像素中，样本 27 的背墙命中点距天花板约 0.0046。
+        // 它比 0.01 近，但下一颗球是天花板而不是背墙自己：经典阈值必须让它正常命中，
+        // 否则漫反射射线会穿出房间、撞到室外灯球，重演天花板接缝的白线。
+        let scene = crate::scene::library::find_builtin("smallpt_cornell")
+            .expect("smallpt_cornell 应存在")
+            .load();
+        let wall_point = Vec3::new(54.28588, 81.563354, 0.008392334);
+        let light_point = Vec3::new(54.172703, 86.296005, 4.677196);
+        let seam_ray = Ray::new(wall_point, (light_point - wall_point).normalize());
+        let hit = intersect_scene_precise_guarded(&scene, &seam_ray, Some(2))
+            .expect("接缝射线应命中天花板");
+        assert_eq!(hit.index, 5, "接缝射线应从背墙命中天花板，而不是穿透到灯球");
+        assert!(
+            hit.t > CLASSIC_EPSILON && hit.t < EPSILON,
+            "这个回归样本应落在 1e-4 与 0.01 之间，实际 t={}",
+            hit.t
+        );
+    }
+
+    #[test]
+    fn classic_subpixels_clamp_their_means_before_averaging() {
+        // 槽 0 有两个 9.0 的样本（均值 9 → clamp 到 1），槽 2 有一个 0.25 的样本。
+        // 原版语义：按路径数加权平均 clamp 后的子像素均值 = (2×1 + 0.25) / 3。
+        // 若把整像素线性平均 (18.25/3≈6.08) 后只 clamp 一次，结果会直接变成 1。
+        let mut pixel = PixelSlots::default();
+        pixel.add_sample(0, Vec3::splat(9.0));
+        pixel.add_sample(0, Vec3::splat(9.0));
+        pixel.add_sample(2, Vec3::splat(0.25));
+        let display = pixel.display_linear_mean();
+        assert_near(display.x, 0.75, 1.0e-6);
+        assert_near(display.y, 0.75, 1.0e-6);
+        assert_near(display.z, 0.75, 1.0e-6);
+        let raw = pixel.raw_mean(3);
+        assert_near(raw.x, 18.25 / 3.0, 1.0e-5);
+        assert_near(raw.clamp(0.0, 1.0).x, 1.0, 1.0e-6);
+    }
+
+    #[test]
+    fn classic_sampling_cycles_four_subpixel_slots_and_keeps_explicit_jitter_unchanged() {
+        for sample_index in 0..12_u32 {
+            assert_eq!(
+                sample_slot(TracingMode::ClassicSmallpt, sample_index),
+                sample_index as usize % CLASSIC_SUBPIXEL_COUNT
+            );
+            assert_eq!(classic_subpixel(sample_index), sample_index & 3);
+            assert_eq!(sample_slot(TracingMode::ExplicitLights, sample_index), 0);
+        }
+
+        // 经典模式的第 0 个样本固定落在左上子像素；tent 抖动可越过像素中心一点，
+        // 整体范围是 [-0.75, 0.25]，而显式模式仍是原来的 [-0.5, 0.5] 均匀抖动。
+        let mut rng = Rng::new(123);
+        for sample_index in 0..4_u32 {
+            let (jx, jy) = classic_pixel_jitter(sample_index, &mut rng);
+            let sx = sample_index & 1;
+            let sy = (sample_index >> 1) & 1;
+            let x_range = if sx == 0 { -0.75..=0.25 } else { -0.25..=0.75 };
+            let y_range = if sy == 0 { -0.75..=0.25 } else { -0.25..=0.75 };
+            assert!(x_range.contains(&jx), "jx={jx}");
+            assert!(y_range.contains(&jy), "jy={jy}");
         }
     }
 
