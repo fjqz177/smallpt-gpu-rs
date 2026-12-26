@@ -99,7 +99,7 @@ cargo test                           # 每一步都应通过（数字见每节�
   `right = normalize(forward × Y) × (width·fov_rad/height)`、`up = right × forward` 再乘 `fov_rad`；
   `fov_rad` 直接作为平面缩放（不是 `tan`）——模块文档写明了这一点；
 - `CameraBasis::ray(x, y, jitter_x, jitter_y)`：左上角原点，`kcy = 0.5 − (y+…)/h`，
-  方向 = `forward + right·kcx + up·kcy`，起点沿未归一化方向前移 `0.1` 后再归一化；
+  方向 = `forward + right·kcx + up·kcy`，先归一化方向，再沿该方向前移 `0.1`；
 - 新操作：`look`（原地环顾）、`orbit`（绕注视点）、`pan`、`fly`（前向/右向/世界 Y）、`dolly`；
   俯仰限制 ±89°，正对天顶时用备用参考轴避免叉积为零导致 NaN。
 
@@ -466,7 +466,7 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 
 - 原文是 C++ 表达式加球体定义，按 double 求值后写成 `.scn`（f32）；
   `.scn` 头部新增三条**可选**扩展行：`fov <度>`（还原 smallpt 的 `0.5135 rad` 视口缩放）、
-  `tracer gpu|smallpt`（选择语义）、`offset <距离>`（射线起点沿**未归一化**视线前移，
+  `tracer gpu|smallpt`（选择语义）、`offset <距离>`（射线**先归一化视线**再前移，
   extraScenes 多为 140，让 wada 的相机落进前端玻璃球内部）。不写这三行的旧文件语义完全不变；
 - `scene/mod.rs` 加 `TracingMode { ExplicitLights, ClassicSmallpt }`，`Camera` 加 `ray_start_offset`；
   `parser.rs` 的三个可选头各 ~25 行“peek→查重→分词→校验”，重复字段会被拒绝；

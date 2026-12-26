@@ -260,7 +260,11 @@ impl CameraBasis {
     /// - `(x, y)` 是**左上角为原点**的像素坐标，`x ∈ [0, width)`、`y ∈ [0, height)`；
     /// - `jitter_x` / `jitter_y` 是像素内的偏移，取值范围 `[-0.5, 0.5]`。
     ///   渲染时传入随机抖动实现抗锯齿；鼠标拾取时传 `0.0` 取像素中心；
-    /// - 先按原版公式把起点沿未归一化方向前移 0.1，再归一化方向。
+    /// - 先归一化方向，再沿这条射线前移偏移量（默认 0.1）。
+    ///
+    /// 不能像早期实现那样用未归一化的 `direction * offset`：顶部像素的
+    /// `direction` 更长，会多前移几百像素，把起点推到天花板外，直接看到灯。
+    /// 原版 C++ 的 `Ray(cam.o+d*140, d.norm())` 在 GCC 下也先执行 `d.norm()`。
     pub fn ray(&self, x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
         let inv_width = 1.0 / self.width as f32;
         let inv_height = 1.0 / self.height as f32;
@@ -270,9 +274,9 @@ impl CameraBasis {
         let kcx = (x as f32 + 0.5 + jitter_x) * inv_width - 0.5;
         let kcy = 0.5 - (y as f32 + 0.5 + jitter_y) * inv_height;
 
-        let direction = self.forward + self.right * kcx + self.up * kcy;
+        let direction = (self.forward + self.right * kcx + self.up * kcy).normalize();
         let origin = self.origin + direction * self.ray_start_offset;
-        Ray::new(origin, direction.normalize())
+        Ray::new(origin, direction)
     }
 
     /// [`Self::ray`] 的逆运算：把世界空间的一点投影成**像素坐标**（左上角原点，可为小数）。
@@ -554,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn ray_start_offset_advances_along_the_unnormalized_plane_direction() {
+    fn ray_start_offset_advances_along_the_normalized_ray_direction() {
         let mut camera = test_camera();
         camera.ray_start_offset = 140.0;
         let basis = camera.basis(800, 600);
@@ -563,11 +567,30 @@ mod tests {
         let kcx = (123.0 + 0.5) / 800.0 - 0.5;
         let kcy = 0.5 - (45.0 + 0.5) / 600.0;
         let direction = basis.forward + basis.right * kcx + basis.up * kcy;
-        // 原版写的是 cam.o + d*140，d 未归一化；这里必须乘未归一化的 direction。
-        let expected_origin = camera.origin + direction * 140.0;
+        // 起点必须沿单位方向前移；未归一化的 direction 在画面顶部会把起点推过天花板。
+        let expected_origin = camera.origin + direction.normalize() * 140.0;
         assert_vec_near(ray.origin, expected_origin);
         assert_vec_near(ray.direction, direction.normalize());
         assert_eq!(basis.ray_start_offset, 140.0);
+    }
+
+    #[test]
+    fn smallpt_cornell_top_camera_rays_start_below_the_ceiling() {
+        let scene = crate::scene::library::find_builtin("smallpt_cornell")
+            .expect("smallpt_cornell 应存在")
+            .load();
+        let basis = scene.camera.basis(960, 720);
+        // 顶部像素的未归一化 direction 会把起点推到 y≈81.95，越过 y≈81.6 的天花板。
+        for x in [0, 480, 959] {
+            for jitter_y in [-0.5, 0.0, 0.5] {
+                let ray = basis.ray(x, 0, 0.0, jitter_y);
+                assert!(
+                    ray.origin.y < 81.6,
+                    "({x}, 0) 的起点 y={} 不应越过天花板",
+                    ray.origin.y
+                );
+            }
+        }
     }
 
     #[test]

@@ -233,6 +233,15 @@ fn df_sq(a: Df) -> Df {
 }
 
 // 与 intersect_sphere 同样的几何与 EPSILON 约定，只把判别式换成 float-float。
+fn refined_div(numerator: f32, denominator: f32) -> f32 {
+    // WGSL 的 f32 除法只保证约 2.5 ULP 误差（NVIDIA 上实测会与 CPU 的 IEEE
+    // 除法差 1 ULP，足以让同种子 CPU/GPU 对拍走上不同路径）。用一次 FMA
+    // 残差修正把商拉回正确舍入值；CPU 与 WGSL 必须使用完全相同的写法。
+    let quotient = numerator / denominator;
+    let residual = fma(-quotient, denominator, numerator);
+    return quotient + residual / denominator;
+}
+
 fn intersect_sphere_precise(
     center: vec3<f32>,
     radius: f32,
@@ -262,13 +271,33 @@ fn intersect_sphere_precise(
     if (a_value <= 0.0) {
         return 0.0;
     }
-    let t_near = (b_value - root) / a_value;
-    if (t_near > EPSILON) {
-        return t_near;
+
+    // 判别式有 Df 精度，但 b - sqrt(discriminant) 仍会把两个 ~1e5 的数压回 f32
+    // 相减：误差可达 0.01，恰好骗过 EPSILON，让下一次弹射再次命中同一颗巨型墙球，
+    // 在画面上形成同心环。用 (b+√D)(b-√D)=a·c 把它改写成不会大幅相消的形式：
+    // 球内且 b<0 时取 c/(b-√D)；球内且 b≥0 时 (b+√D)/a 本来就是同号相加；
+    // 球外的近根取 c/(b+√D)。不能对球内一律用 c/(b-√D)：玻璃球内 c≈0 时
+    // 分母 b-√D 也会相消，会把玻璃折射算坏。
+    let c_value = c.hi + c.lo;
+    if (c_value < 0.0) {
+        var t_out = (b_value + root) / a_value;
+        if (b_value < 0.0) {
+            t_out = refined_div(c_value, b_value - root);
+        }
+        if (t_out > EPSILON) {
+            return t_out;
+        }
+        return 0.0;
     }
-    let t_far = (b_value + root) / a_value;
-    if (t_far > EPSILON) {
-        return t_far;
+    if (b_value > 0.0) {
+        let t_near = refined_div(c_value, b_value + root);
+        if (t_near > EPSILON) {
+            return t_near;
+        }
+        let t_far = (b_value + root) / a_value;
+        if (t_far > EPSILON) {
+            return t_far;
+        }
     }
     return 0.0;
 }
@@ -591,9 +620,10 @@ fn camera_ray(x: u32, y: u32, jitter_x: f32, jitter_y: f32) -> Ray {
     let kcx = (f32(x) + 0.5 + jitter_x) * inv_width - 0.5;
     let kcy = 0.5 - (f32(y) + 0.5 + jitter_y) * inv_height;
 
-    let direction = camera.forward.xyz + camera.right.xyz * kcx + camera.up.xyz * kcy;
+    // 先归一化再乘 offset：未归一化的方向在画面顶部更长，会把起点推到天花板外。
+    let direction = normalize(camera.forward.xyz + camera.right.xyz * kcx + camera.up.xyz * kcy);
     let origin = camera.origin.xyz + direction * camera.origin.w;
-    return Ray(origin, normalize(direction));
+    return Ray(origin, direction);
 }
 
 // ============================================================================

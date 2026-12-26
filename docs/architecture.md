@@ -85,8 +85,8 @@ fov_rad = radians(fov_degrees)
 kcx = (x + 0.5 + jx) / width  - 0.5
 kcy = 0.5 - (y + 0.5 + jy) / height
 dir = forward + right_plane * kcx + up_plane * kcy
-ray.origin = camera.origin + dir * camera.ray_start_offset   // 默认 0.1；extraScenes 多为 140
 ray.direction = normalize(dir)
+ray.origin = camera.origin + ray.direction * camera.ray_start_offset   // 默认 0.1；extraScenes 多为 140
 ```
 
 **原版视场公式的提醒**：`fov_rad` 被直接当作成像平面半宽缩放，而不是先取
@@ -94,11 +94,15 @@ ray.direction = normalize(dir)
 垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。`fov_degrees` 滑块本质上在调这个旧式平面缩放。
 
 **extraScenes 的相机**：Kevin Beason 原版 smallpt 的相机在 `(50,52,295.6)`、视口缩放
-`0.5135 rad`，并把每条相机射线写成 `cam.o + d*140`（`d` 是**未归一化**的成像平面方向）。
+`0.5135 rad`，并把每条相机射线写成 `Ray(cam.o + d*140, d.norm())`。这行 C++ 的实参
+求值顺序没有写死；GCC 会先执行 `d.norm()`，所以官方构建实际沿**归一化方向**前移 140。
 `extraScenes` 的 `.scn` 用可选行 `fov 29.421383` 还原 `0.5135 rad`（f32 的 `to_radians`
 会精确回到 0.5135），用 `offset 140` 设置 `ray_start_offset`，原点仍是 `(50,52,295.6)`
 （`overlap` 例外：作者主页的参考图对应默认 0.1；`offset 140` 会让射线从另一颗玻璃球内部出发）。
-`CameraBasis::ray` 与 WGSL `camera_ray` 都乘未归一化的 `dir`；该偏移打包进 `GpuCamera.origin.w`。
+`CameraBasis::ray` 与 WGSL `camera_ray` 都先归一化 `dir`，再乘 offset：如果先乘未归一化的
+`dir`，画面顶部像素的起点会被推到 y≈81.95，越过 y≈81.6 的天花板，形成最上方约四行的
+白带（`smallpt_cornell_top_camera_rays_start_below_the_ceiling` 钉住这个回归）。
+该偏移打包进 `GpuCamera.origin.w`。
 其中 wada 依赖这个偏移把射线起点放进前端玻璃球内部；缺省的 0.1 保留给原六个场景。
 
 ## 4. 共享的路径追踪算法
@@ -262,7 +266,21 @@ double 就完全消失。
 这种 TwoSum 补偿项代简成 0；所以 WGSL 的 `df_guard` 把中间值异或
 `globals._pad2`（主机永远写 0，但编译期不可知），阻止优化器化简。与官方 double 基准的
 均值差 ≤0.3/255；64×48×4 spp 的 `gpu_and_cpu_agree_for_classic_sky_with_huge_spheres`
-实测 `relative_l1 ≈ 9.4e-3`、相关 0.99964。
+在稳定根修复后实测 `relative_l1 ≈ 1.1e-3`、相关 0.999999。
+
+判别式只是第一步：如果随后仍在 f32 里算 `(b−√D)/a`，在半径 1e5 的巨型球上会把两个 ~1e5
+的数相减到只剩 ~0.01 的误差，恰好骗过 `EPSILON`，使漫反射后的下一次弹射再次命中同一颗
+墙球，并在 `smallpt_cornell` 上形成同心环（不是物理“牛顿环”）。CPU 与 WGSL 现在都用
+`(b+√D)(b−√D)=a·c` 的稳定根：起点在球内（`c<0`）且 `b<0` 时取 `c/(b−√D)`；
+球内 `b≥0` 时 `(b+√D)/a` 本来就是同号相加；球外（`b>0`）的近根取 `c/(b+√D)`，
+小于阈值时再试远根。**不能对球内一律用 `c/(b−√D)`**：玻璃球内 `c≈0` 时
+`b−√D` 自己也会相消，会把玻璃折射算坏。回归测试
+`precise_classic_intersection_keeps_smallpt_walls_on_the_surface` 用 960×720 的
+`smallpt_cornell` 墙球像素钉住该精度——旧 f32 相消公式的 t 会偏约 0.008。
+两次稳定根里的除法都会经过 `refined_div`：WGSL 的 f32 除法允许约 2.5 ULP 误差，
+NVIDIA 上实测与 CPU 的 IEEE 除法差 1 ULP，用一次 FMA 残差修正把它拉回正确舍入值。
+修复后的 CPU/GPU 对拍仍用原阈值：64×48×4 的 overlap `relative_l1 ≈ 1.9e-4`、
+sky ≈ 1.1e-3（相关 0.999999），96 spp 的 vista 云层平均约 0.052/255。
 
 **只有经典 smallpt 语义用 float-float**：显式 SmallptGPU 模式（默认 6 个场景）仍是原版
 OpenCL 的 f32 语义，便于教学对照。`EPSILON = 0.01` 两种模式都没改（把 C++ double 版的

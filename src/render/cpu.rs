@@ -187,6 +187,16 @@ impl Df {
 ///
 /// 这是经典 smallpt 语义专用：原版用 double，我们补回巨型球体上损失的精度。
 #[inline]
+fn refined_div(numerator: f32, denominator: f32) -> f32 {
+    // WGSL 的 f32 除法只保证约 2.5 ULP 误差（NVIDIA 上实测会与 CPU 的 IEEE
+    // 除法差 1 ULP，足以让同种子 CPU/GPU 对拍走上不同路径）。用一次 FMA
+    // 残差修正把商拉回正确舍入值；CPU 与 WGSL 必须使用完全相同的写法。
+    let quotient = numerator / denominator;
+    let residual = (-quotient).mul_add(denominator, numerator);
+    quotient + residual / denominator
+}
+
+#[inline]
 pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
     let opx = Df::from_f32(sphere.center.x).sub(Df::from_f32(ray.origin.x));
     let opy = Df::from_f32(sphere.center.y).sub(Df::from_f32(ray.origin.y));
@@ -212,12 +222,33 @@ pub fn intersect_sphere_precise(sphere: &Sphere, ray: &Ray) -> Option<f32> {
     if a <= 0.0 {
         return None;
     }
-    let t_near = (b - root) / a;
-    if t_near > EPSILON {
-        return Some(t_near);
+
+    // 判别式有 Df 精度，但 b - √D 仍在 f32 里相减：在半径 1e5 的墙球上，
+    // 两个约 1e5 的数抵消后误差可达 0.01，正好骗过 EPSILON，使下一次弹射再次
+    // 命中同一颗球（GPU 上的同心环）。用 (b+√D)(b-√D)=a·c 改写成稳定根：
+    // 球内且 b<0 时用 c/(b-√D)；球内且 b≥0 时 (b+√D)/a 本来就是同号相加；
+    // 球外的近根用 c/(b+√D)。不能对球内一律用 c/(b-√D)：玻璃球内 c≈0 时
+    // 分母 b-√D 也会相消，会把玻璃折射算坏。
+    let c = c.hi + c.lo;
+    if c < 0.0 {
+        let t_out = if b < 0.0 {
+            refined_div(c, b - root)
+        } else {
+            (b + root) / a
+        };
+        return (t_out > EPSILON).then_some(t_out);
     }
-    let t_far = (b + root) / a;
-    if t_far > EPSILON { Some(t_far) } else { None }
+    if b > 0.0 {
+        let t_near = refined_div(c, b + root);
+        if t_near > EPSILON {
+            return Some(t_near);
+        }
+        let t_far = (b + root) / a;
+        if t_far > EPSILON {
+            return Some(t_far);
+        }
+    }
+    None
 }
 
 /// [`intersect_scene`] 的经典 smallpt 版本：遍历顺序与 tie-break 相同，
@@ -866,6 +897,30 @@ mod tests {
             intersect_scene(&scene, &ray).unwrap().index,
             "精度修复不能改变最近命中球的选择"
         );
+    }
+
+    #[test]
+    fn precise_classic_intersection_keeps_smallpt_walls_on_the_surface() {
+        // 这些 960×720 像素在 smallpt_cornell 里命中半径 1e5 的墙球。旧公式在
+        // Df 判别式之后又用 f32 算 (b-√D)/a：两个 ~1e5 的数相消，t 会偏 0.008，
+        // 让后续漫反射弹射再次命中同一球，形成“牛顿环”。稳定根应贴近 f64。
+        let scene = crate::scene::library::find_builtin("smallpt_cornell")
+            .expect("smallpt_cornell 应存在")
+            .load();
+        let basis = scene.camera.basis(960, 720);
+        for (x, y) in [(342_u32, 162_u32), (615, 165), (666, 219)] {
+            let ray = basis.ray(x, y, 0.0, 0.0);
+            let hit = intersect_scene_precise(&scene, &ray).unwrap();
+            let sphere = &scene.spheres[hit.index];
+            assert_eq!(sphere.radius, 100_000.0, "样本应命中 smallpt 的巨型墙球");
+            let expected = intersect_in_f64(sphere, &ray);
+            let delta = (f64::from(hit.t) - expected).abs();
+            assert!(
+                delta < 1.0e-4,
+                "像素 ({x},{y}) 的巨型墙球交点 t 仍偏差 {delta}（实际 {}，参考 {expected}）",
+                hit.t
+            );
+        }
     }
 
     #[test]

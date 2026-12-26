@@ -275,7 +275,7 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
 |---|---|---|
 | `fov <度>` | 45 | 相机平面缩放；extraScenes 用 `29.421383` 还原 smallpt 的 `0.5135 rad` |
 | `tracer gpu` / `tracer smallpt` | gpu | `gpu` = 默认 SmallptGPU 显式光采样；`smallpt` = Kevin Beason 原版 smallpt 语义 |
-| `offset <距离>` | 0.1 | 射线起点沿**未归一化**视线方向前移；extraScenes 大多用 `140` 还原原版 `cam.o + d * 140`（overlap 按作者参考图用默认 0.1） |
+| `offset <距离>` | 0.1 | 射线先归一化视线，再沿该方向前移这个距离；extraScenes 大多用 `140` 还原原版 `Ray(cam.o + d * 140, d.norm())`（overlap 按作者参考图用默认 0.1） |
 
 这 8 个场景是为原版 smallpt 写的，默认 SmallptGPU 语义会“失真”：内向发光的天空球不会被
 `sample_lights` 采到，而 wada2 的万花筒依赖远超 7 次表面命中的近完美镜面反射。`tracer smallpt`
