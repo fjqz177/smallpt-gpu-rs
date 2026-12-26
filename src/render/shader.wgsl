@@ -471,8 +471,9 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
 // Kevin Beason 原版 smallpt 的路径追踪语义（与 cpu.rs 的 radiance_classic_smallpt 对应）。
 // 和上面的 `radiance` 不同：不做直接光采样；发光不按上一次弹射类型门控、且不乘余弦；
 // 漫反射只做余弦半球弹射；超过 5 次弹射后用俄罗斯轮盘决定是否继续。
-// 原版在浅层玻璃处同时求反射+透射两条分支，这里与显式模式一样用菲涅耳概率随机选一条
-// （期望值相同，且 WGSL 不需要递归）；随机数消耗顺序与 CPU 的经典模式严格一致。
+// 原版在浅层玻璃处同时求反射+透射两条分支；这里与显式模式一样随机选一条，但经典模式
+// 用真实菲涅耳反射率 F 作概率、两分支权重都为 1（原版 P=0.25+0.5F 会在反复透射时
+// 放大样本权重，造成 overlap 这类场景的长尾萤火虫）。随机数消耗顺序与 CPU 严格一致。
 fn radiance_classic(
     start_origin: vec3<f32>,
     start_direction: vec3<f32>,
@@ -546,16 +547,19 @@ fn radiance_classic(
                 let c4 = c2 * c2;
                 let fresnel = r0 + (1.0 - r0) * (c4 * c);
 
-                let p_reflect = 0.25 + 0.5 * fresnel;
-                let reflect_weight = fresnel / p_reflect;
-                let transmit_weight = (1.0 - fresnel) / (1.0 - p_reflect);
+                // 经典 smallpt 场景会在玻璃与镜面球之间弹射很多次。反射概率若仍取
+                // 原版的 0.25 + 0.5·F，透射权重在近法线入射时是 1.315 > 1；反复透射
+                // 会使极少数样本的权重指数增长（与俄罗斯轮盘叠加后形成萤火虫）。
+                // 直接用真实的菲涅耳反射率 F 选分支、并给两分支权重 1，期望值不变，
+                // 且能把这种高方差权重压掉。显式 SmallptGPU 语义仍保留原版 P 公式。
+                let p_reflect = clamp(fresnel, 0.0, 1.0);
 
                 if (rng_next_f32(rng) < p_reflect) {
-                    throughput = throughput * f * reflect_weight;
+                    throughput = throughput * f;
                     ray_origin = hit_point;
                     ray_direction = reflected;
                 } else {
-                    throughput = throughput * f * transmit_weight;
+                    throughput = throughput * f;
                     ray_origin = hit_point;
                     ray_direction = transmitted;
                 }

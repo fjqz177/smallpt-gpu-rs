@@ -475,14 +475,16 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
   不做直接光采样；命中发光体**不**按 `last_bounce_was_specular` 门控、不乘余弦，
   `total += throughput * emission` 后继续弹射；没有 `MAX_DEPTH = 6` 硬上限，
   第 6 次命中起用 `p = max(color)` 做俄罗斯轮盘；
-- 原版在浅层玻璃处会同时求反射 + 透射两条分支；这里改用与显式模式相同的
-  `P = 0.25 + 0.5·Re` 概率选一条并除以概率（期望相同、方差略大），WGSL 就不用递归；
+- 原版在浅层玻璃处会同时求反射 + 透射两条分支；这里抽一次随机数只选一条，WGSL 不用递归。
+  此后为修掉 `overlap` 在数万 spp 后的长尾萤火虫，经典模式的选分支概率改为真实菲涅耳
+  反射率 `Re`、两分支权重都是 1（期望不变；原来的 `P = 0.25 + 0.5·Re` 与除法权重仍留在
+  显式 SmallptGPU 语义中，见 architecture §4.5.4）；
 - `GpuGlobals` 的 `tracing_mode` 字段与 WGSL `Globals` 同步，`accumulate` 入口按它分发；
   CPU/WGSL 的随机数顺序仍逐项一致：两次抖动 → `depth > 5` 先抽一次轮盘 → DIFF 抽两次 →
   REFR 在 `cos2t ≥ 0` 时抽一次；
 - 新增测试：三行可选头的解析与报错、8 个场景的 `tracing_mode`、经典模式“漫反射命中后
   仍累加发光”与显式模式的对照、`overlap` 的 64×48×4 spp CPU/GPU 统计对拍
-  （relative L1 ≈ 5e-6、相关 1.000000）。
+  （降方差的玻璃概率修复后本机逐像素一致）。
 
 **踩坑记录**
 

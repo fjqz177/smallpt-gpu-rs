@@ -142,6 +142,9 @@ radiance(ray, rng):
         depth += 1
 ```
 
+上面是默认的 SmallptGPU 显式光采样语义（以及 `radiance` 的写法）。`tracer smallpt`
+的经典语义见 §4.5，其中经典模式的玻璃分支概率与权重有一处只为降低方差、期望不变的改动。
+
 ### 4.1 关键常量与规则
 
 | 名称 | 值 | 来源 / 说明 |
@@ -152,7 +155,7 @@ radiance(ray, rng):
 | Gamma | 2.2 | 默认值；界面上可调 |
 | 曝光 EV | 0.0 | 新增的显示参数 |
 | DIFF 的俄罗斯轮盘赌 | **无** | 原版为 SIMT 效率删除；我们保留此行为 |
-| 玻璃的随机选择 | 有 | `P_reflect = 0.25 + 0.5·Re`，两个分支分别除以概率 |
+| 玻璃的随机选择（显式模式） | 有 | `P_reflect = 0.25 + 0.5·Re`，两个分支分别除以概率；经典模式见 §4.5 |
 | 发光计入条件 | 仅当 `last_bounce_was_specular` | 相机直看光源、镜面/折射之后看到光源才计入；漫反射命中发光体不加（它的贡献由直接光采样负责） |
 
 ### 4.2 直接光采样（`sample_lights`）
@@ -228,13 +231,15 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
 - 没有 `MAX_DEPTH = 6` 硬上限：每次命中先 `depth += 1`，超过 5 后以 `p = max(color)` 做
   俄罗斯轮盘——存活时 `throughput *= color / p` 继续，失败时返回 `throughput * emission`；
 - 玻璃仍用 `GLASS_IOR = 1.5` 与同一套 Snell / 菲涅耳公式。原版在 `depth ≤ 2` 时同时求反射、
-  透射两条分支并加权；这里改用与显式模式相同的 `P = 0.25 + 0.5·Re` 概率选一条并除以概率，
-  期望相同且不用在 WGSL 里做递归或分支栈。
+  透射两条分支并加权；这里不用递归或分支栈，仍抽一次随机数选一条，但用真实菲涅耳反射率
+  `Re` 作为反射概率、两分支权重均为 1。期望不变，同时消除原版 `P = 0.25 + 0.5·Re`
+  在 `overlap` 中反复乘以透射权重造成的萤火虫（原因与实测见 §4.5.4）。显式 SmallptGPU
+  语义的 `radiance` 仍保留原来的 `P` 公式与除法权重。
 
 随机数顺序在 CPU 与 WGSL 之间仍逐项一致：两次抖动之后，`depth > 5` 先抽一次轮盘，
 DIFF 抽两次（余弦半球），REFR 在 `cos2t >= 0` 时抽一次选择分支，SPEC 不抽。
-`overlap` 的 64×48×4 spp CPU/GPU 对拍实测 relative L1 ≈ 6.7e-5、相关 1.000000；wada2 那种
-全镜面万花筒对浮点舍入极敏感，统计对拍刻意选了稳定的 overlap（见 §7）。
+`overlap` 的 64×48×4 spp CPU/GPU 对拍在本机逐像素一致（relative L1 = 0、相关
+1.000000）；wada2 那种全镜面万花筒对浮点舍入极敏感，对拍刻意选了稳定的 overlap（见 §7）。
 
 `.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
 （缺省 0.1），均可按任意顺序写在 `camera` 与 `size` 之间；不写这些行的文件语义完全不变。
@@ -254,9 +259,9 @@ double 就完全消失。
 `mul_add` / `fma` 保存积误差，并刻意保持 (s, e) 的未规范化（lazy）表示。**WGSL 的
 重结合许可**（规范允许实现重新结合浮点运算）会让 NVIDIA 驱动把 `a - (s - (s - a))`
 这种 TwoSum 补偿项代简成 0；所以 WGSL 的 `df_guard` 把中间值异或
-`globals._pad2`（主机永远写 0，但编译期不可知），阻止优化器化简。修复后 sky 与 double
-基准的均值差 ≤0.3/255，和重新编译的官方源码基准 `relative_l1 ≈ 1.1e-2`（64×48×4 spp
-的 `gpu_and_cpu_agree_for_classic_sky_with_huge_spheres`，相关 0.9993）。
+`globals._pad2`（主机永远写 0，但编译期不可知），阻止优化器化简。与官方 double 基准的
+均值差 ≤0.3/255；64×48×4 spp 的 `gpu_and_cpu_agree_for_classic_sky_with_huge_spheres`
+实测 `relative_l1 ≈ 9.4e-3`、相关 0.99964。
 
 **只有经典 smallpt 语义用 float-float**：显式 SmallptGPU 模式（默认 6 个场景）仍是原版
 OpenCL 的 f32 语义，便于教学对照。`EPSILON = 0.01` 两种模式都没改（把 C++ double 版的
@@ -297,6 +302,23 @@ smallpt 的社区 OpenCL 移植，Kevin 的 smallpt 主页在 Ports 栏链接它
 `smallptGPU-Py`（旧文档写 smallpt-gpu-py）是本仓库作者 fjqz177 的 Python/OpenCL 移植版，
 用于行为参照，既不是 Kevin 的原文也不属于 Ports 栏；作者页上的 tokaspt、BSGP、
 JavaScript/Haskell/Swift 移植、smallpaint 等其余社区项目没有内置场景进入本软件。
+
+#### 4.5.4 overlap 的持久噪点：玻璃分支权重与萤火虫
+
+`overlap` 的相机在半径 300 的镜面球内，半径 150 的玻璃球里又包着一颗半径 28 的发光球。
+经典语义不做直接光采样，光只能靠随机路径反复穿过玻璃、经镜面球反弹后撞到灯。若玻璃分支
+沿原版用 `P_reflect = 0.25 + 0.5·Re` 并除以概率，近法线入射（`Re ≈ 0.04`）的两条分支
+权重是反射 `0.148`、透射 `1.315`。一条路径在镜面球与玻璃球之间来回反弹时会反复取到
+透射分支，使 throughput 乘上多个 `1.315`；超过 5 次命中后俄罗斯轮盘又用
+`p = max(color) = 0.93`，存活时 `color / p ≈ 1`，不再用 `0.93` 的反照率衰减来压住权重。
+结果是大片像素几乎全为 0、极少数样本值达到 10~50 的重尾：修复前 128×96×32768 spp 的
+两个独立种子渲染，显示像素 RMSE 仍有 13.74/255，8.78% 的像素最大通道差大于 32。
+
+经典 smallpt 语义因此改用标准重要性采样：以 `clamp(Re, 0, 1)` 为反射概率，反射/透射
+分支权重都为 1。期望值与原来完全相同（仍是无偏蒙特卡洛估计），但玻璃分支不再贡献
+额外权重方差；同样的 32768 spp 测试降到 RMSE 1.70/255，最大通道差大于 32 的像素为 0。
+修复后多用 8 倍样本时 RMSE 从 4.77 降到 1.70（约 2.8×，符合 `1/√N`）。显式
+SmallptGPU 模式的 `radiance` 仍保留原版 `P` 公式，`overlap` 使用的只是 `radiance_classic`。
 
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
@@ -590,8 +612,8 @@ egui 临时数据里）。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
   读回与 CPU `encode_rgb8` 差 ≤2、空场景、十六个内置场景逐个冒烟渲染、overlap 的经典语义
-  CPU/GPU 对拍（relative L1 ≈ 6.7e-5、相关 1.000000）、sky 的巨型球经典模式对拍
-  （64×48×4 spp，relative L1 ≈ 1.1e-2、相关 0.9993，同时验证 WGSL 的 `Df` 与
+  CPU/GPU 对拍（本机 relative L1 = 0、相关 1.000000，逐像素一致）、sky 的巨型球经典模式对拍
+  （64×48×4 spp，relative L1 ≈ 9.4e-3、相关 0.99964，同时验证 WGSL 的 `Df` 与
   `df_guard`）；三盏灯之间夹着不发光球的多光源对拍（relative L1 ≈ 9e-5、相关 0.999999），
   专门钉住 `light_indices` 的顺序。
 

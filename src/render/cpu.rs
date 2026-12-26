@@ -463,10 +463,16 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
 ///   的概率继续并令 `f /= p`，否则返回当前表面的 `throughput * emission`；
 /// - 因此没有 [`MAX_DEPTH`] 的硬截断，路径可以继续很多次（只要轮盘让它活下来）。
 ///
-/// 原版在玻璃且 `depth ≤ 2` 时会把反射、透射两条分支都求出来加权相加；这里改用与
-/// 显式模式相同的「按 `P = 0.25 + 0.5·Re` 概率选一条并除以该概率」的随机选择。
-/// 两者的期望相同（都是无偏估计），只是不用在 WGSL 里做递归或分支栈；随机数消耗顺序
-/// 与 WGSL 版本严格一致。`extraScenes` 的八个场景用 `tracer smallpt` 选中这条语义。
+/// 原版在玻璃且 `depth ≤ 2` 时会把反射、透射两条分支都求出来加权相加；这里不用递归或
+/// 分支栈，仍对每次玻璃命中抽一次随机数选一条分支。原版的「按 `P = 0.25 + 0.5·Re`
+/// 选分支、除以 P」虽然期望相同，但在 `overlap` 这种镜面球与玻璃反复相交的场景里，
+/// 近法线透射的权重是 1.315，反复透射后少数样本的权重指数增长，形成长期不消退的
+/// 萤火虫。经典 smallpt 语义改用真实的菲涅耳反射率 `Re` 作为反射概率，两分支权重
+/// 都等于 1：期望不变，玻璃分支不再贡献额外权重方差。显式光采样模式仍保留原版 P 公式。
+///
+/// 随机数消耗顺序与 WGSL 版本严格一致：`depth > 5` 先抽一次轮盘，DIFF 抽两次，
+/// 玻璃在 `cos2t >= 0` 时抽一次选分支，SPEC 不抽。`extraScenes` 的八个场景用
+/// `tracer smallpt` 选中这条语义。
 fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
     let mut ray = start_ray;
     let mut total = Vec3::ZERO;
@@ -527,15 +533,13 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
                     let r0 = (a * a) / (b * b);
                     let c = 1.0 - (if into { -ddn } else { transmitted.dot(normal) });
                     let fresnel = r0 + (1.0 - r0) * c.powi(5);
-                    let p_reflect = 0.25 + 0.5 * fresnel;
-                    let reflect_weight = fresnel / p_reflect;
-                    let transmit_weight = (1.0 - fresnel) / (1.0 - p_reflect);
+                    let p_reflect = fresnel.clamp(0.0, 1.0);
 
                     if rng.next_f32() < p_reflect {
-                        throughput *= f * reflect_weight;
+                        throughput *= f;
                         ray = Ray::new(hit_point, reflected);
                     } else {
-                        throughput *= f * transmit_weight;
+                        throughput *= f;
                         ray = Ray::new(hit_point, transmitted);
                     }
                 }
@@ -1089,5 +1093,50 @@ mod tests {
         let classic = radiance(&scene, ray, &mut Rng::new(7));
         assert_eq!(explicit, Vec3::ZERO, "显式模式不应给内向天空球直接光");
         assert_eq!(classic, Vec3::new(0.125, 0.125, 0.125));
+    }
+
+    #[test]
+    fn classic_glass_sampling_does_not_reintroduce_fireflies() {
+        // overlap 的镜面球 + 玻璃球 + 内部灯会让同一路径穿过玻璃几十次。若经典模式仍用
+        // P = 0.25 + 0.5·Re，近法线透射权重 1.315 会反复相乘；这个采样点在旧实现下
+        // （seed 2026、20_000 样本）的标准差约 1.2495、最大 luma 41.84。
+        // 改成真实菲涅耳率 F 选分支、权重 1 后应降到约 0.6522 / 5.36。
+        let scene = crate::scene::library::find_builtin("overlap")
+            .expect("overlap 应存在")
+            .load();
+        let (width, height) = (128_u32, 96_u32);
+        let basis = scene.camera.basis(width, height);
+        let (x, y) = (width / 4, height / 4);
+        let sample_count = 20_000_u32;
+        let mut sum = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        let mut maximum = 0.0_f64;
+        for sample_index in 0..sample_count {
+            let color = sample_pixel_radiance(&scene, &basis, 2026, sample_index, x, y);
+            let luma = 0.2126 * f64::from(color.x)
+                + 0.7152 * f64::from(color.y)
+                + 0.0722 * f64::from(color.z);
+            sum += luma;
+            sum_sq += luma * luma;
+            maximum = maximum.max(luma);
+        }
+        let count = f64::from(sample_count);
+        let mean = sum / count;
+        let standard_deviation = (sum_sq / count - mean * mean).max(0.0).sqrt();
+        eprintln!(
+            "[overlap firefly regression] mean={mean:.4} sd={standard_deviation:.4} max={maximum:.3}"
+        );
+        assert!(
+            mean > 0.1,
+            "该采样点应确实看到经玻璃到达的灯光，实际均值 {mean}"
+        );
+        assert!(
+            standard_deviation < 0.9,
+            "玻璃分支采样方差过高，可能又用了会放大透射权重的概率公式：sd={standard_deviation}"
+        );
+        assert!(
+            maximum < 8.0,
+            "玻璃/镜面往返路径再次产生巨大样本（萤火虫）：max={maximum}"
+        );
     }
 }
