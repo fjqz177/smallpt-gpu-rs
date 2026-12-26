@@ -98,7 +98,8 @@ ray.origin = camera.origin + ray.direction * camera.ray_start_offset   // 默认
 求值顺序没有写死；GCC 会先执行 `d.norm()`，所以官方构建实际沿**归一化方向**前移 140。
 `extraScenes` 的 `.scn` 用可选行 `fov 29.421383` 还原 `0.5135 rad`（f32 的 `to_radians`
 会精确回到 0.5135），用 `offset 140` 设置 `ray_start_offset`，原点仍是 `(50,52,295.6)`
-（`overlap` 例外：作者主页的参考图对应默认 0.1；`offset 140` 会让射线从另一颗玻璃球内部出发）。
+（`overlap` 例外：[作者主页的参考图](../references/kevin-beason/overlap.png) 对应默认 0.1；
+`offset 140` 会让射线从另一颗玻璃球内部出发）。
 `CameraBasis::ray` 与 WGSL `camera_ray` 都先归一化 `dir`，再乘 offset：如果先乘未归一化的
 `dir`，画面顶部像素的起点会被推到 y≈81.95，越过 y≈81.6 的天花板，形成最上方约四行的
 白带（`smallpt_cornell_top_camera_rays_start_below_the_ceiling` 钉住这个回归）。
@@ -288,12 +289,15 @@ eps 从 1e-4 改成 0.01 对 sky 的结果没有影响，已实测）。
 
 #### 4.5.2 官方 vista 图与 extraScenes.txt 声明互相矛盾
 
-[vista.png](http://www.kevinbeason.com/smallpt/vista.png) 是暮色粉天空、没有玻璃球和灌木；
+[Kevin 主页的 vista.png](http://www.kevinbeason.com/smallpt/vista.png)
+（[本地副本](../references/kevin-beason/vista.png)）是暮色粉天空、没有玻璃球和灌木；
 而 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt) 里的 vista 声明
 （蓝灰天空、含一颗半径 30 的透明球）渲染出来是另一个画面。逐项试算可复现官网图：
 太阳发光 ×2、天空发光 ×1/3、草地颜色 ×3，并去掉玻璃球与灌木（256 spp 下与官方图平均
 绝对误差约 1.9/255，只剩采样噪声；相同声明的 Rust 结果与独立 C++ double 基准一致）。
-这说明站点图来自更早的一版场景，两份官方材料本身有冲突。
+这说明站点图来自更早的一版场景，两份官方材料本身有冲突。本节与 §4.5.4 用到的原作者成图
+统一保存在 [`references/kevin-beason/`](../references/README.md)，来源、SHA-256 与使用边界
+见 [references/README.md](../references/README.md)。
 
 内置场景的处理：`scenes/vista.scn` 按站点参考图重建（22 球，暮色）；另一个内置
 `scenes/vista_declaration.scn` 逐字保留 extraScenes.txt 的声明原版（24 球）。`overlap`

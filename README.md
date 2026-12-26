@@ -229,6 +229,9 @@ smallpt-gpu-rs/
 │  ├─ architecture.md         架构与数据流图解
 │  ├─ walkthrough.md          按 commit 的分阶段源码导读
 │  └─ images/                 README/文档截图与成图
+├─ references/                原作者参考成图（仅对照，不参与构建）
+│  ├─ README.md               来源、SHA-256 与使用边界
+│  └─ kevin-beason/*.png      Kevin Beason 主页的 9 张原图（1024×768）
 ├─ Cargo.toml / Cargo.lock / LICENSE / README.md
 ```
 
@@ -266,7 +269,8 @@ smallpt-gpu-rs/
 Ports 栏链接的社区 OpenCL 移植项目；六个 `.scn` 与分发包逐字节一致。**默认打开的
 `cornell` 是 SmallptGPU 改版（相机 205.6、灯半径 7、镜面 .9），不是 `smallpt.cpp`
 原版**；原版在列表末尾的 `smallpt_cornell`。核对过程、原始包哈希与逐项对比见
-[docs/scenes.md](docs/scenes.md)。
+[docs/scenes.md](docs/scenes.md)。对照用的 9 张 Kevin 原图保存在
+[`references/kevin-beason/`](references/README.md)，来源、SHA-256 与使用边界见该目录的说明。
 
 extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double 求值后写成 `.scn`（f32），
 并把原版相机、视口缩放与射线起点前移一并记录为 `.scn` 的可选扩展行：
@@ -301,13 +305,14 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
   的 float-float（约 48 位尾数）求交；WGSL 还必须在 TwoSum 的中间值上异或
   `globals._pad2`（恒 0 但编译期未知），否则驱动会把补偿项代数化简成 0。
   显式 SmallptGPU 语义仍保留原版的 f32 求交。
-- **vista 的官方图与声明互相矛盾**：站点 [vista.png](http://www.kevinbeason.com/smallpt/vista.png)
-  是暮色粉天空、没有玻璃球和灌木；而 `extraScenes.txt` 的 vista 声明（蓝灰天空，含透明球）
+- **vista 的官方图与声明互相矛盾**：[主页的 vista.png](http://www.kevinbeason.com/smallpt/vista.png)
+  （[本地副本](references/kevin-beason/vista.png)）是暮色粉天空、没有玻璃球和灌木；
+  而 `extraScenes.txt` 的 vista 声明（蓝灰天空，含透明球）
   渲染后是另一种画面。逐项试算表明站点图来自更早的版本：太阳发光 ×2、天空发光 ×1/3、
   草地颜色 ×3，并还没有加入半径 30 的玻璃球与半径 8 的灌木。现在内置 **vista** 按
   站点参考图重建（22 球，与官方图平均绝对误差约 1.9/255，只剩采样噪声），
   同时新增 **vista_declaration** 保存 extraScenes.txt 的声明原版（24 球）作对照。
-  `overlap` 仍按站点图使用 `offset 0.1`。
+  `overlap` 仍按站点图 [overlap.png](references/kevin-beason/overlap.png) 使用 `offset 0.1`。
 
 ## 测试、验收与性能
 
@@ -457,6 +462,9 @@ MIT License，见 [LICENSE](LICENSE)。
   的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt)（2008-12-04）：
   新增的 8 个场景 `sky` / `nightsky` / `island` / `vista` / `overlap` / `wada` / `wada2` /
   `forest` 来自它，以及 wada2 图样的 smallpt 原版语义。
+- **原作者参考成图** — [`references/kevin-beason/`](references/README.md) 原样保留了 Kevin
+  主页上的 9 张成图（首页主图 `result_25k.png` 与 8 张 More Scenes），仅用于还原对照，
+  不是本项目产物，也不参与构建或测试；来源核对与版权边界见目录说明。
 - **smallptGPU-Py**（旧称 smallpt-gpu-py）— 本仓库作者 fjqz177 的 Python/OpenCL 移植版，
   是本次移植的行为参照；不是 Kevin 或 David 的官方项目，也没有向内置场景提供文件。
 - 使用的开源库：`eframe` / `egui`、`wgpu`、`bytemuck`、`image`、`rfd`、`anyhow`、

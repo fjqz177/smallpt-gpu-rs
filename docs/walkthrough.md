@@ -503,10 +503,15 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 > **后续补记（2026-12-26）**：对照作者站点参考图与 extraScenes.txt 后做了两处保真修复。
 > ① `tracer smallpt` 的求交改用 float-float（`Df` / `intersect_sphere_precise`），
 > 并在 WGSL 用 `df_guard`（异或恒 0 的 `globals._pad2`）阻止驱动重结合掉 TwoSum 补偿——
-> 修复 sky 在巨型球上的 f32 抵消色偏；② 查明站点 `vista.png` 与 extraScenes.txt 的 vista
-> 声明矛盾（站点图来自太阳 ×2、天空发光 ×1/3、草地 ×3、无玻璃球与灌木的较早版本），
+> 修复 sky 在巨型球上的 f32 抵消色偏；② 查明站点
+> [vista.png](../references/kevin-beason/vista.png) 与 extraScenes.txt 的 vista 声明矛盾
+> （站点图来自太阳 ×2、天空发光 ×1/3、草地 ×3、无玻璃球与灌木的较早版本），
 > 内置 `vista` 按站点图重建（22 球），新增 15 号内置 `vista_declaration` 保留声明原版（24 球）。
 > 细节见 architecture §4.5.1、§4.5.2。
+>
+> 这些站点参考图现原样保存在
+> [`references/kevin-beason/`](../references/README.md)：首页主图 `result_25k.png` 加 8 张
+> More Scenes 原图；来源、SHA-256 与使用边界见 [references/README.md](../references/README.md)。
 
 > **来源整理（2026-12-26）**：重新核对了 `smallpt.cpp`、`extraScenes.txt` 和
 > SmallptGPU v1.6 / SmallptGPU2 v2.0 原始压缩包：6 个旧场景是 David Bucciarelli 的

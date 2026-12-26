@@ -35,12 +35,13 @@ Kevin 的主页 <http://www.kevinbeason.com/smallpt/> 提供两份「作者原�
 
 ### vista 的两个内置条目
 
-`extraScenes.txt` 里的 **vista 声明** 和 Kevin 站点上的 **vista.png 参考图** 不是同一版
+`extraScenes.txt` 里的 **vista 声明** 和 Kevin 站点上的
+**[vista.png 参考图](../references/kevin-beason/vista.png)** 不是同一版
 （详见 [architecture.md](architecture.md) §4.5.2）：
 
 | id | 是什么 | 值/来源 |
 |---|---|---|
-| `vista` | 站点参考图的暮色版（22 球，无玻璃球） | 按 `vista.png` 反推的较早版本重建：太阳发光 ×2、天空发光 ×1/3、草地 ×3、去掉玻璃球与灌木 |
+| `vista` | 站点参考图的暮色版（22 球，无玻璃球） | 按 [vista.png](../references/kevin-beason/vista.png) 反推的较早版本重建：太阳发光 ×2、天空发光 ×1/3、草地 ×3、去掉玻璃球与灌木 |
 | `vista_declaration` | 当前 `extraScenes.txt` 的声明原版（24 球，蓝灰天空） | 逐字按声明求值 |
 
 两张卡都属于 `BeasonExtraScenes` 分组；这是两份 Kevin 官方材料互相矛盾留下的版本对照。
@@ -107,3 +108,11 @@ implementations based on smallpt.”——它属于开源社区衍生项目，�
 旧文档把 `SmallptGPU2 的 6 个场景` 写成 “原版 SmallptGPU 场景” 容易被读成 Kevin 的场景；
 本次已改成「David Bucciarelli · SmallptGPU（社区移植）」，并在界面、README、
 [architecture.md](architecture.md) 同步。
+
+## 对照用的原作者成图
+
+[`references/kevin-beason/`](../references/README.md) 保存了 2026-12-26 从 Kevin Beason 主页
+原样下载的 9 张成图：首页主图 `result_25k.png`（原版 `smallpt.cpp` 康奈尔盒）和 More Scenes
+的 `sky` / `nightsky` / `wada` / `island` / `wada2` / `vista` / `overlap` / `forest`。
+它们只用于还原对照，不是本项目的产物，也不参与构建或测试。逐文件来源、SHA-256 与
+使用边界见 [references/README.md](../references/README.md)。
