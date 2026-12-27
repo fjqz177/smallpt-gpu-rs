@@ -263,7 +263,7 @@ smallpt-gpu-rs/
 │  │  └─ tonemap.rs           Clamp / Reinhard / ACES、EV 曝光、Gamma 编码
 │  ├─ app.rs                  SmallptApp：状态机、动作、渐进调度、快捷键
 │  ├─ history.rs              快照式撤销/重做（450ms 合并、64 步上限）
-│  ├─ export.rs               RGBA8 → PNG 导出
+│  ├─ export.rs               PNG8/PNG16/HDR 后台导出与原子写盘
 │  ├─ logging.rs              应用内环形日志（2000 条、RUST_LOG 过滤）
 │  ├─ branding.rs             内嵌应用图标 → 运行时窗口/任务栏图标
 │  ├─ windowing.rs            按屏幕 85% 计算默认窗口尺寸并居中
@@ -277,8 +277,8 @@ smallpt-gpu-rs/
 │     ├─ viewport.rs          贴图、HUD、鼠标交互、拾取、选中瞄准圈
 │     ├─ logs.rs              「运行日志」窗口：筛选/搜索/复制/清空
 │     └─ dialogs.rs           帮助/关于/错误/CPU 对照/Toast
-├─ assets/                   图标矢量源、512px PNG、多尺寸 ICO 与资产说明
-├─ scenes/*.scn               SmallptGPU 6 场景 + Kevin smallpt.cpp 原版 + extraScenes 8 场景（含 vista 两版）+ smallpaint 原作场景 + 本项目 Quad 示例
+├─ assets/                    图标矢量源、512px PNG、多尺寸 ICO 与资产说明
+├─ scenes/*.scn               18 个内置场景的源文件（来源与数量见 docs/scenes.md）
 ├─ examples/gui_qa.rs         真实窗口自动验收脚本（注入事件 + eframe 截图）
 ├─ build.rs                   把 app-icon.ico 写入 Windows exe 资源
 ├─ docs/

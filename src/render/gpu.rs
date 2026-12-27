@@ -9,12 +9,21 @@
 //!
 //! # 一次「渲染一批样本」发生了什么？
 //!
+//! 一次 `render_samples(K)` 的提交顺序：
+//!
 //! ```text
-//! 宿主写 Globals（当前样本编号等）──▶ compute pass 1: accumulate
-//!                                      每个像素：采样 K 次，结果 += 累积缓冲
-//!                                  ──▶ compute pass 2: present
-//!                                      累积值 / 样本数 → 色调映射 → RGBA8 纹理
-//!                                  ──▶ 提交队列 → 等待完成（便于计时与读回）
+//! 宿主写 Globals（样本编号、本批样本数等）
+//!     │
+//!     ▼
+//! compute pass 1 · accumulate
+//!     每像素采样 K 次（按 tracing_mode 分派）→ 累加缓冲
+//!     │
+//!     ▼
+//! compute pass 2 · present
+//!     累积值 / 样本数 → 色调映射 → RGBA8 显示纹理
+//!     │
+//!     ▼
+//! 提交队列 → 等待 GPU 完成（同步，便于计时与读回）
 //! ```
 //!
 //! 显示纹理（`display_texture`）可以被 egui 直接采样绘制，也可以被读回保存成 PNG。
