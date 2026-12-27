@@ -23,11 +23,11 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (150, "03_focus.png"),
     (182, "04_paused.png"),
     (207, "05_selected.png"),
-    (228, "06_orbit.png"),
+    (228, "06_look.png"),
     (242, "06a_cancel.png"),
     (266, "06b_pan.png"),
-    (290, "06c_zoom.png"),
-    (320, "06d_wheel_zoom.png"),
+    (290, "06c_dolly.png"),
+    (320, "06d_wheel_dolly.png"),
     (356, "07_simple_scene.png"),
     (378, "08_cpu_reference.png"),
     (406, "09_log_window.png"),
@@ -35,10 +35,12 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (510, "11_wheel_outside.png"),
     (638, "12_wheel_recovered.png"),
     (760, "13_smallpaint.png"),
-    (870, "14_smallpaint_compat.png"),
+    (797, "14_orbit.png"),
+    (870, "15_smallpaint_compat.png"),
+    (990, "16_camera_panel.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 885;
+const CLOSE_AT_FRAME: u32 = 1010;
 
 struct QaApp {
     inner: SmallptApp,
@@ -47,12 +49,15 @@ struct QaApp {
     /// 点选的镜面球下标（从场景里找，不硬编码）。
     mirror_index: Option<usize>,
     /// 各导航步骤开始前的相机，用来断言「改了什么、没改什么」。
-    orbit_start: Option<Camera>,
-    /// 环绕结束、尚未取消时的相机；取消后必须回到这里。
-    orbit_end: Option<Camera>,
+    look_start: Option<Camera>,
+    /// 中键环顾结束后的相机；右键取消另一次拖动后必须回到这里。
+    look_end: Option<Camera>,
     pan_start: Option<Camera>,
-    zoom_start: Option<Camera>,
+    dolly_start: Option<Camera>,
     wheel_start: Option<Camera>,
+    /// 末尾 Alt+中键显式环绕：按下的相机、拖动中的支点。
+    orbit_start: Option<Camera>,
+    orbit_pivot: Option<smallpt_gpu_rs::math::Vec3>,
     /// 回到康奈尔盒后、缩远之前的相机；缩出再滚回来应恢复到这里。
     wheel_roundtrip_start: Option<Camera>,
 }
@@ -183,6 +188,11 @@ fn same_direction(a: smallpt_gpu_rs::math::Vec3, b: smallpt_gpu_rs::math::Vec3) 
     (a - b).length() < 1.0e-5
 }
 
+fn same_pose(a: &Camera, b: &Camera) -> bool {
+    same_direction(a.axes().forward, b.axes().forward)
+        && (a.vertical_fov_degrees() - b.vertical_fov_degrees()).abs() < 1.0e-4
+}
+
 impl eframe::App for QaApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.frame += 1;
@@ -192,7 +202,14 @@ impl eframe::App for QaApp {
         // ---------- 断言上一步的结果 ----------
         let snapshot = self.inner.qa_snapshot();
         match frame {
-            102 => check(snapshot.help_open, frame, "按 H 应打开快捷键帮助"),
+            102 => {
+                check(snapshot.help_open, frame, "按 H 应打开快捷键帮助");
+                check(
+                    (snapshot.vertical_fov_degrees - 42.879_78).abs() < 0.01,
+                    frame,
+                    "默认 45° 旧式平面缩放应显示为实际垂直视场 42.88°",
+                );
+            }
             126 => check(!snapshot.help_open, frame, "Esc 应关闭帮助"),
             133 => check(snapshot.focus_mode, frame, "Ctrl+B 应进入专注模式"),
             158 => check(!snapshot.focus_mode, frame, "再按 Ctrl+B 应退出专注模式"),
@@ -202,22 +219,33 @@ impl eframe::App for QaApp {
                 frame,
                 "点击镜面球投影位置应选中那颗镜面球",
             ),
-            212 => self.orbit_start = Some(snapshot.camera.clone()),
-            226 => {
-                let start = self.orbit_start.as_ref().expect("212 帧应已记录相机");
+            212 => self.look_start = Some(snapshot.camera.clone()),
+            218 => {
+                let start = self.look_start.as_ref().expect("212 帧应已记录相机");
                 check(
-                    snapshot.camera != *start,
+                    snapshot.active_gesture == Some("环顾中")
+                        && snapshot.camera.origin == start.origin,
                     frame,
-                    "中键水平拖动应环绕相机（暂停中也应补 1 个样本的预览）",
+                    "中键拖动中应显示「环顾中」，且相机位置保持不动",
                 );
-                self.orbit_end = Some(snapshot.camera.clone());
+            }
+            226 => {
+                let start = self.look_start.as_ref().expect("212 帧应已记录相机");
+                check(
+                    snapshot.camera != *start
+                        && snapshot.camera.origin == start.origin
+                        && !same_direction(snapshot.camera.axes().forward, start.axes().forward),
+                    frame,
+                    "松开中键后「环顾」只改朝向，位置不能移动",
+                );
+                self.look_end = Some(snapshot.camera.clone());
             }
             241 => {
-                let end = self.orbit_end.as_ref().expect("226 帧应已记录环绕后的相机");
+                let end = self.look_end.as_ref().expect("226 帧应已记录环顾后的相机");
                 check(
-                    snapshot.camera == *end,
+                    snapshot.camera == *end && snapshot.active_gesture.is_none(),
                     frame,
-                    "中键拖动中按右键取消，相机应回到拖动前",
+                    "中键拖动中按右键取消，应回到这次环顾开始前",
                 );
             }
             246 => self.pan_start = Some(snapshot.camera.clone()),
@@ -226,24 +254,20 @@ impl eframe::App for QaApp {
                 let moved = snapshot.camera.origin != start.origin;
                 let same_dir = same_direction(snapshot.camera.axes().forward, start.axes().forward);
                 check(
-                    moved && same_dir,
+                    moved && same_dir && same_pose(&snapshot.camera, start),
                     frame,
-                    "Shift+中键平移应只移动位置、不改变朝向",
+                    "Shift+中键平移应只移动位置、不改变朝向与视野",
                 );
             }
-            270 => self.zoom_start = Some(snapshot.camera.clone()),
+            270 => self.dolly_start = Some(snapshot.camera.clone()),
             284 => {
-                let start = self.zoom_start.as_ref().expect("270 帧应已记录相机");
+                let start = self.dolly_start.as_ref().expect("270 帧应已记录相机");
                 let moved = snapshot.camera.origin != start.origin;
                 let same_dir = same_direction(snapshot.camera.axes().forward, start.axes().forward);
-                // origin 与 target 一起平移，二者之差（方向锚点的相对位置）应保持不变。
-                let anchor_offset = (snapshot.camera.target - snapshot.camera.origin)
-                    - (start.target - start.origin);
-                let kept_anchor = anchor_offset.length() < 1.0e-4;
                 check(
-                    moved && same_dir && kept_anchor,
+                    moved && same_dir && same_pose(&snapshot.camera, start),
                     frame,
-                    "Ctrl+中键缩放应沿视线推近、朝向与锚点距离不变",
+                    "Ctrl+中键推拉应沿视线移动位置，不改朝向与 FOV",
                 );
             }
             294 => self.wheel_start = Some(snapshot.camera.clone()),
@@ -251,9 +275,10 @@ impl eframe::App for QaApp {
                 let start = self.wheel_start.as_ref().expect("294 帧应已记录相机");
                 check(
                     snapshot.camera.origin != start.origin
-                        && same_direction(snapshot.camera.axes().forward, start.axes().forward),
+                        && same_direction(snapshot.camera.axes().forward, start.axes().forward)
+                        && same_pose(&snapshot.camera, start),
                     frame,
-                    "滚轮应沿视线缩放",
+                    "滚轮应沿视线推拉，不改变朝向与 FOV",
                 );
             }
             333 => check(
@@ -295,7 +320,7 @@ impl eframe::App for QaApp {
                 check(
                     snapshot.scene_id == Some("cornell")
                         && (snapshot.camera.origin - start.origin).length() < 0.05
-                        && (snapshot.camera.target - start.target).length() < 0.05
+                        && same_pose(&snapshot.camera, start)
                         && self.inner.qa_center_hit_index() == Some(2),
                     frame,
                     "三格向上滚轮应穿过前墙恢复缩远前的相机与室内后墙画面",
@@ -339,13 +364,44 @@ impl eframe::App for QaApp {
                 frame,
                 "普通场景切到 smallpaint 应启用通用绘画感兼容模式并自动适配亮度倍率",
             ),
+            786 => self.orbit_start = Some(snapshot.camera.clone()),
+            796 => {
+                let start = self.orbit_start.as_ref().expect("786 帧应已记录相机");
+                check(
+                    snapshot.active_gesture == Some("环绕支点中")
+                        && snapshot.orbit_pivot.is_some()
+                        && snapshot.camera.origin != start.origin,
+                    frame,
+                    "Alt+中键按在表面拖动应显示显式环绕支点并改变相机",
+                );
+                self.orbit_pivot = snapshot.orbit_pivot;
+            }
+            802 => {
+                let start = self.orbit_start.as_ref().expect("786 帧应已记录相机");
+                let pivot = self.orbit_pivot.expect("796 帧应已记录支点");
+                let start_radius = (start.origin - pivot).length();
+                let end_radius = (snapshot.camera.origin - pivot).length();
+                check(
+                    snapshot.active_gesture.is_none()
+                        && snapshot.orbit_pivot.is_none()
+                        && (end_radius - start_radius).abs() < 1.0e-2
+                        && !same_direction(snapshot.camera.axes().forward, start.axes().forward),
+                    frame,
+                    "松开 Alt+中键后支点消失，环绕前后到支点的距离保持不变",
+                );
+            }
             874 => check(
                 snapshot.scene_id == Some("cornell")
                     && snapshot.tracing_mode == TracingMode::SmallpaintPainterly
                     && !snapshot.smallpaint_native
                     && (snapshot.smallpaint_compat_scale - 1.0).abs() > 1.0e-4,
                 frame,
-                "通用绘画感兼容状态应保持到 14 号截图之后",
+                "通用绘画感兼容状态应保持到 15 号截图之后",
+            ),
+            955 => check(
+                self.inner.qa_layout().camera_section_open,
+                frame,
+                "滚动右侧栏并点击「相机」标题应展开新相机面板",
             ),
             _ => {}
         }
@@ -374,11 +430,11 @@ impl eframe::App for QaApp {
             click_at(events, frame, 190, pos);
         }
 
-        // Blender 式导航：中键水平拖动 60 个逻辑点，测试「绕注视点环绕」。
+        // 中键水平拖动 60 个逻辑点：原地环顾，位置不能动。
         let drag_end = nav_start + egui::vec2(60.0, 0.0);
         drag_with_middle(events, frame, 212, nav_start, drag_end, 9, Modifiers::NONE);
 
-        // 中键拖动中按右键取消：相机应回到 06_orbit 结束时的状态（06a 与 06 像素一致）。
+        // 中键拖动中按右键取消：相机应回到 06_look 结束时的状态。
         let cancel_end = nav_start + egui::vec2(30.0, 0.0);
         if frame == 230 {
             events.push(Event::PointerMoved(nav_start));
@@ -405,7 +461,7 @@ impl eframe::App for QaApp {
             Modifiers::SHIFT,
         );
 
-        // Ctrl + 中键向上拖动：以注视点为中心缩放（推近）。
+        // Ctrl + 中键向上拖动：朝中心锚点推近，不改 FOV。
         drag_with_middle(
             events,
             frame,
@@ -416,7 +472,7 @@ impl eframe::App for QaApp {
             Modifiers::CTRL,
         );
 
-        // 滚轮缩放：一格向上（Line +1），等 egui 的平滑滚动把缩放送完。
+        // 滚轮推拉：一格向上（Line +1），等 egui 的平滑滚动把推拉送完。
         if frame == 294 {
             events.push(Event::PointerMoved(nav_start));
         } else if frame == 296 {
@@ -501,6 +557,48 @@ impl eframe::App for QaApp {
         {
             click_at(events, frame, 776, rect.center());
         }
+
+        // ---------- Alt+中键显式环绕：按在康奈尔盒中心可视表面 ----------
+        drag_with_middle(
+            events,
+            frame,
+            792,
+            nav_start,
+            nav_start + egui::vec2(45.0, -12.0),
+            6,
+            Modifiers::ALT,
+        );
+
+        // ---------- 相机面板：滚动右侧栏并展开，截一张布局验收图 ----------
+        // 先用 Home 恢复初始取景，相机面板展示的就是干净场景下的初始参数。
+        tap(events, frame, 878, Key::Home);
+        if let Some((_, rect)) = layout
+            .tracing_mode_buttons
+            .iter()
+            .find(|(mode, _)| *mode == TracingMode::ExplicitLights)
+        {
+            click_at(events, frame, 882, rect.center());
+        }
+        if let Some(panel) = layout.right_panel {
+            let scroll_pos = egui::pos2(panel.right() - 12.0, panel.top() + 160.0);
+            if frame == 890 {
+                events.push(Event::PointerMoved(scroll_pos));
+            }
+            for at in [894_u32, 898, 902, 906, 910, 914, 918, 922, 926, 930] {
+                if frame == at {
+                    events.push(wheel_event(-2.0));
+                }
+            }
+        }
+        if let Some(header) = layout.camera_section_header {
+            click_at(events, frame, 948, header.center());
+        }
+        // 展开后相机内容会变长，再向下滚一点让整块面板进入视口。
+        for at in [958_u32, 962, 966, 970, 974, 978] {
+            if frame == at {
+                events.push(wheel_event(-2.0));
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -577,11 +675,13 @@ fn main() -> anyhow::Result<()> {
                 frame: 0,
                 out_dir,
                 mirror_index: None,
-                orbit_start: None,
-                orbit_end: None,
+                look_start: None,
+                look_end: None,
                 pan_start: None,
-                zoom_start: None,
+                dolly_start: None,
                 wheel_start: None,
+                orbit_start: None,
+                orbit_pivot: None,
                 wheel_roundtrip_start: None,
             }))
         }),

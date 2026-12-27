@@ -32,6 +32,7 @@ use eframe::egui_wgpu;
 use crate::export;
 use crate::history::EditHistory;
 use crate::math::Vec3;
+use crate::navigation::{HeldNavigation, NavigationController};
 use crate::render::gpu::{DEFAULT_SEED, GpuRenderer};
 use crate::render::tonemap::{DEFAULT_EXPOSURE_EV, DEFAULT_GAMMA, ToneMap};
 use crate::scene::{self, BuiltinScene, Scene, TracingMode};
@@ -164,6 +165,11 @@ pub(crate) struct LayoutRects {
     pub scene_cards: Vec<(&'static str, egui::Rect)>,
     /// 右侧「路径追踪器」三个选项按钮的矩形（每帧重写）。
     pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
+    /// 右侧面板整体矩形，供 QA 把滚轮事件送到可滚动区域。
+    pub right_panel: Option<egui::Rect>,
+    /// 右侧「相机」折叠头的矩形与当前展开状态。
+    pub camera_section_header: Option<egui::Rect>,
+    pub camera_section_open: bool,
     /// 绘画感模式下方两个快捷按钮（只在 painterly 模式画出来时记录）。
     pub smallpaint_scene_button: Option<egui::Rect>,
     pub smallpaint_context_button: Option<egui::Rect>,
@@ -177,6 +183,9 @@ pub struct QaLayout {
     pub scene_tab_button: Option<egui::Rect>,
     pub scene_cards: Vec<(&'static str, egui::Rect)>,
     pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
+    pub right_panel: Option<egui::Rect>,
+    pub camera_section_header: Option<egui::Rect>,
+    pub camera_section_open: bool,
     pub smallpaint_scene_button: Option<egui::Rect>,
     pub smallpaint_context_button: Option<egui::Rect>,
 }
@@ -187,6 +196,9 @@ pub struct QaLayout {
 pub struct QaSnapshot {
     pub selected_sphere: Option<usize>,
     pub camera: crate::camera::Camera,
+    pub active_gesture: Option<&'static str>,
+    pub orbit_pivot: Option<Vec3>,
+    pub vertical_fov_degrees: f32,
     pub running: bool,
     pub focus_mode: bool,
     pub help_open: bool,
@@ -311,6 +323,8 @@ pub struct SmallptApp {
     pub(crate) scene_title: String,
     pub(crate) scene_blurb: String,
     pub(crate) history: EditHistory,
+    /// 视口导航的会话状态：拖拽深度、锚点、显式环绕支点与撤销分组；不属于场景。
+    pub(crate) navigation: NavigationController,
     pub(crate) selected_sphere: Option<usize>,
     pub(crate) left_tab: LeftTab,
     pub(crate) sphere_filter: String,
@@ -412,6 +426,7 @@ impl SmallptApp {
             settings.height,
             settings.seed
         );
+        let navigation = NavigationController::new(&scene, settings.width, settings.height);
         Ok(Self {
             scene: scene.clone(),
             pristine: scene.clone(),
@@ -419,6 +434,7 @@ impl SmallptApp {
             scene_title: default_scene.title.to_owned(),
             scene_blurb: default_scene.blurb.to_owned(),
             history: EditHistory::new(scene),
+            navigation,
             selected_sphere: None,
             left_tab: LeftTab::Scene,
             sphere_filter: String::new(),
@@ -477,6 +493,9 @@ impl SmallptApp {
             scene_tab_button: self.layout_rects.scene_tab_button,
             scene_cards: self.layout_rects.scene_cards.clone(),
             tracing_mode_buttons: self.layout_rects.tracing_mode_buttons.clone(),
+            right_panel: self.layout_rects.right_panel,
+            camera_section_header: self.layout_rects.camera_section_header,
+            camera_section_open: self.layout_rects.camera_section_open,
             smallpaint_scene_button: self.layout_rects.smallpaint_scene_button,
             smallpaint_context_button: self.layout_rects.smallpaint_context_button,
         }
@@ -488,6 +507,9 @@ impl SmallptApp {
         QaSnapshot {
             selected_sphere: self.selected_sphere,
             camera: self.scene.camera.clone(),
+            active_gesture: self.navigation.gesture_kind().map(|kind| kind.label()),
+            orbit_pivot: self.navigation.orbit_pivot(),
+            vertical_fov_degrees: self.scene.camera.vertical_fov_degrees(),
             running: self.running,
             focus_mode: self.focus_mode,
             help_open: self.help_open,
@@ -673,10 +695,13 @@ impl SmallptApp {
             Action::RequestSaveHdr => self.save_image_dialog(ctx, ExportKind::Hdr),
             Action::RestoreScene => {
                 self.scene = self.pristine.clone();
+                self.navigation
+                    .reset_scene(&self.scene, self.settings.width, self.settings.height);
                 self.selected_sphere = None;
                 self.set_toast("已还原场景到刚加载时的样子（可以撤销）", ToastTone::Info);
             }
             Action::ResetView => {
+                self.navigation.interrupt();
                 self.scene.camera = self.pristine.camera.clone();
                 self.set_toast("已恢复场景的初始视角（可以撤销）", ToastTone::Info);
             }
@@ -716,6 +741,8 @@ impl SmallptApp {
         self.scene = scene.clone();
         self.pristine = scene.clone();
         self.history.reset(scene);
+        self.navigation
+            .reset_scene(&self.scene, self.settings.width, self.settings.height);
         self.scene_source = SceneSource::Builtin(entry.id);
         self.scene_title = entry.title.to_owned();
         self.scene_blurb = entry.blurb.to_owned();
@@ -761,6 +788,8 @@ impl SmallptApp {
         self.scene = loaded;
         self.pristine = self.scene.clone();
         self.history.reset(self.scene.clone());
+        self.navigation
+            .reset_scene(&self.scene, self.settings.width, self.settings.height);
         self.scene_source = SceneSource::File(path.to_path_buf());
         self.scene_title = title;
         self.scene_blurb = blurb;
@@ -962,7 +991,9 @@ impl SmallptApp {
     /// 撤销一步。
     fn undo(&mut self) {
         let mut working = self.scene.clone();
-        if self.history.undo(&mut working) {
+        let undone = self.history.undo(&mut working);
+        self.navigation.interrupt();
+        if undone {
             self.scene = working;
             self.pending_scene_upload = true;
             self.set_toast("已撤销", ToastTone::Info);
@@ -972,7 +1003,9 @@ impl SmallptApp {
     /// 重做一步。
     fn redo(&mut self) {
         let mut working = self.scene.clone();
-        if self.history.redo(&mut working) {
+        let redone = self.history.redo(&mut working);
+        self.navigation.interrupt();
+        if redone {
             self.scene = working;
             self.pending_scene_upload = true;
             self.set_toast("已重做", ToastTone::Info);
@@ -1052,17 +1085,12 @@ impl SmallptApp {
             return;
         }
 
-        let forward = (self.scene.camera.target - self.scene.camera.origin).normalized_or_zero();
-        // 相机起点与注视点重合时没有方向可用，退回到原版默认的「看向 -Z」。
-        let forward = if forward.length_sq() > 0.5 {
-            forward
-        } else {
-            Vec3::new(0.0, 0.0, -1.0)
-        };
+        self.navigation.interrupt();
+        let forward = self.scene.camera.axes().forward;
         let distance = (sphere.radius * 3.2).clamp(3.0, 800.0);
         let center = sphere.center;
         self.scene.camera.origin = center - forward * distance;
-        self.scene.camera.target = center;
+        self.scene.camera.look_at(center);
         self.set_toast(format!("已聚焦到球体 #{index}"), ToastTone::Info);
         ctx.request_repaint();
     }
@@ -1160,8 +1188,17 @@ impl SmallptApp {
     /// 每帧 UI 结束后调用：自动检测场景/设置变化，把该同步给 GPU 的全部同步过去。
     pub(crate) fn sync_after_ui(&mut self, ctx: &egui::Context) {
         let was_complete = self.is_complete();
-        if self.history.track(&self.scene, Instant::now()) {
+        let now = Instant::now();
+        // 右键取消的请求要在本帧记账前清掉，否则恢复后的相机会被误记成一次新编辑。
+        if self.navigation.take_group_cancel() && self.history.cancel_group(&self.scene) {
             self.pending_scene_upload = true;
+        }
+        let group = self.navigation.history_group();
+        if self.history.track_grouped(&self.scene, now, group) {
+            self.pending_scene_upload = true;
+        }
+        if self.navigation.take_group_close() {
+            self.history.end_group();
         }
         if let Some(index) = self.selected_sphere
             && index >= self.scene.spheres.len()
@@ -1258,6 +1295,10 @@ impl SmallptApp {
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
 
+        let frame_dt = ctx.input(|i| i.stable_dt);
+        self.navigation.tick(frame_dt);
+        self.navigation.observe_camera(&self.scene.camera);
+
         let save = ctx
             .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
         let open = ctx
@@ -1272,6 +1313,7 @@ impl SmallptApp {
             || self.error.is_some()
             || self.cpu_preview.is_some()
         {
+            self.navigation.release_held_keys();
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.help_open = false;
                 self.about_open = false;
@@ -1303,6 +1345,7 @@ impl SmallptApp {
 
         // 正在输入框里打字（如球体筛选、数字编辑）时，单键快捷键全部让路。
         if ctx.egui_wants_keyboard_input() {
+            self.navigation.release_held_keys();
             return;
         }
 
@@ -1365,6 +1408,7 @@ impl SmallptApp {
             self.apply_action(Action::OpenCpuPreview, ctx);
         }
         if home {
+            self.navigation.interrupt();
             self.scene.camera = self.pristine.camera.clone();
             ctx.request_repaint();
         }
@@ -1382,68 +1426,80 @@ impl SmallptApp {
             }
         }
 
-        // ---------- 按住生效的相机 / 球体操作 ----------
-        let held = ctx.input(|i| HeldKeys {
-            dt: i.stable_dt.min(0.05),
-            shift: i.modifiers.shift,
-            blocked: i.modifiers.command || i.modifiers.alt,
-            w: i.key_down(Key::W),
-            s: i.key_down(Key::S),
-            a: i.key_down(Key::A),
-            d: i.key_down(Key::D),
-            q: i.key_down(Key::Q),
-            e: i.key_down(Key::E),
-            left: i.key_down(Key::ArrowLeft),
-            right: i.key_down(Key::ArrowRight),
-            up: i.key_down(Key::ArrowUp),
-            down: i.key_down(Key::ArrowDown),
-            page_up: i.key_down(Key::PageUp),
-            page_down: i.key_down(Key::PageDown),
-        });
-        if held.blocked || self.help_open || self.about_open {
+        if self.help_open
+            || self.about_open
+            || self.log_open
+            || self.error.is_some()
+            || self.cpu_preview.is_some()
+        {
+            self.navigation.release_held_keys();
             return;
         }
 
-        let dt = held.dt;
-        let mut moved = false;
-
-        // W/S 前后、A/D 左右、E/Q 升降；按住 Shift 加速 3 倍。
-        let forward = i32::from(held.w) - i32::from(held.s);
-        let strafe = i32::from(held.d) - i32::from(held.a);
-        let lift = i32::from(held.e) - i32::from(held.q);
-        if forward != 0 || strafe != 0 || lift != 0 {
-            let speed = if held.shift { 90.0 } else { 30.0 };
-            self.scene.camera.fly(
-                forward as f32 * speed * dt,
-                strafe as f32 * speed * dt,
-                lift as f32 * speed * dt,
-            );
-            moved = true;
+        // ---------- 按住生效的相机 / 球体操作 ----------
+        let held = ctx.input(|i| {
+            (
+                i.stable_dt,
+                i.modifiers.shift,
+                i.modifiers.command || i.modifiers.alt,
+                i.key_down(Key::W),
+                i.key_down(Key::S),
+                i.key_down(Key::A),
+                i.key_down(Key::D),
+                i.key_down(Key::Q),
+                i.key_down(Key::E),
+                i.key_down(Key::ArrowLeft),
+                i.key_down(Key::ArrowRight),
+                i.key_down(Key::ArrowUp),
+                i.key_down(Key::ArrowDown),
+                i.key_down(Key::PageUp),
+                i.key_down(Key::PageDown),
+            )
+        });
+        let (dt, shift, blocked, w, s, a, d, q, e, left, right, up, down, page_up, page_down) =
+            held;
+        if blocked {
+            self.navigation.release_held_keys();
+            return;
         }
 
-        if held.shift {
+        let mut moved = self.navigation.handle_held(
+            &mut self.scene.camera,
+            HeldNavigation {
+                forward: (i32::from(w) - i32::from(s)) as f32,
+                strafe: (i32::from(d) - i32::from(a)) as f32,
+                lift: (i32::from(e) - i32::from(q)) as f32,
+                // Shift+方向键仍然微调选中球体；单独的箭头负责原地环顾。
+                turn: if shift {
+                    0.0
+                } else {
+                    (i32::from(left) - i32::from(right)) as f32
+                },
+                look_up: if shift {
+                    0.0
+                } else {
+                    (i32::from(up) - i32::from(down)) as f32
+                },
+                fast: shift,
+            },
+            dt,
+        );
+
+        if shift {
             // Shift + 方向键：在相机平行画面内微调选中球体；Shift + PgUp/PgDn 沿世界 Y 轴。
             if let Some(index) = self.selected_sphere
                 && let Some(sphere) = self.scene.spheres.get_mut(index)
             {
                 let axes = self.scene.camera.axes();
                 let step = self.nudge_step;
-                let x = (i32::from(held.right) - i32::from(held.left)) as f32 * step;
-                let y = (i32::from(held.up) - i32::from(held.down)) as f32 * step;
-                let z = (i32::from(held.page_up) - i32::from(held.page_down)) as f32 * step;
+                let x = (i32::from(right) - i32::from(left)) as f32 * step;
+                let y = (i32::from(up) - i32::from(down)) as f32 * step;
+                let z = (i32::from(page_up) - i32::from(page_down)) as f32 * step;
                 let delta = axes.right * x + axes.up * y + Vec3::Y * z;
                 if delta != Vec3::ZERO {
                     sphere.center += delta;
                     moved = true;
                 }
-            }
-        } else {
-            // 方向键原地环顾：←/→ 偏航，↑/↓ 俯仰（俯仰有限位，不会翻过头顶）。
-            let yaw = (i32::from(held.left) - i32::from(held.right)) as f32 * 1.35 * dt;
-            let pitch = (i32::from(held.up) - i32::from(held.down)) as f32 * 1.05 * dt;
-            if yaw != 0.0 || pitch != 0.0 {
-                self.scene.camera.look(yaw, pitch);
-                moved = true;
             }
         }
 
@@ -1451,25 +1507,6 @@ impl SmallptApp {
             ctx.request_repaint();
         }
     }
-}
-
-/// 一帧里读取到的、需要「按住持续生效」的按键状态。
-struct HeldKeys {
-    dt: f32,
-    shift: bool,
-    blocked: bool,
-    w: bool,
-    s: bool,
-    a: bool,
-    d: bool,
-    q: bool,
-    e: bool,
-    left: bool,
-    right: bool,
-    up: bool,
-    down: bool,
-    page_up: bool,
-    page_down: bool,
 }
 
 impl eframe::App for SmallptApp {

@@ -54,11 +54,12 @@
 | 层 | 文件 | 职责 | 不做什么 |
 |---|---|---|---|
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
-| 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
+| 相机 | `camera.rs` | `Camera`（位置/偏航/俯仰/旧式平面缩放）、`CameraBasis`、像素→射线、纯姿态操作与实际 FOV 换算 | 不保存注视点/支点，不拥有像素缓冲 |
+| 导航 | `navigation.rs` | `NavigationController`：手势锁定、固定深度/锚点/显式支点、导航尺度、按住移动、撤销分组 | 不依赖 egui、不接触 GPU、不把会话状态写进场景 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
 | 场景 | `scene/{mod,parser,library}.rs` | 球体/Quad/材质/相机数据、`.scn` 解析、18 个内置场景与三种追踪语义 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
-| 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
+| 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、显式手势撤销分组、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
 | 入口 | `main.rs`、`lib.rs` | 窗口参数、模块导出 | 业务逻辑都在库里 |
 | 启动配套 | `logging.rs`、`windowing.rs`、`branding.rs` | 应用内环形日志、按屏幕比例计算并居中默认窗口、解码内嵌品牌图标 | 不接触场景与渲染资源 |
@@ -68,18 +69,19 @@
 - 世界空间：右手系，**+Y 朝上**，相机默认朝 **−Z**。
 - 图像坐标：**左上角原点**，行优先（`index = y * width + x`）。原版 GLUT 用左下角原点，
   这里等价地把 `y` 方向取反：`kcy = 0.5 - (y + 0.5 + jitter_y) / height`。
-- 相机有三个可编辑字段：`origin`、`target`、`fov_degrees`（默认 45），外加一个界面不直接
-  编辑的 `ray_start_offset`（默认 0.1）。方向与基向量每次按需派生，避免「改了 target 却忘了
-  更新 dir」：
+- 运行时相机是一台**自由相机**：`origin`（位置）、`yaw_degrees`、`pitch_degrees`、
+  `plane_scale`（原版成像平面缩放，弧度）和界面不直接编辑的 `ray_start_offset`（默认 0.1）。
+  旧 `.scn` 的 `camera ox oy oz tx ty tz` 只在 [`Camera::new`] 里用 `target - origin` 求一次
+  朝向，不保存 `target`；环绕支点、推拉锚点与平移深度都属于应用层的导航会话，不属于相机。
+  方向与基向量每次按需派生：
 
 ```text
-forward = normalize(target - origin)
+forward = (-sin(yaw)·cos(pitch), sin(pitch), -cos(yaw)·cos(pitch))
 right   = normalize(forward × Y)        // forward 正对 ±Y 时改用 forward × Z 兜底
 up      = right × forward
 
-fov_rad = radians(fov_degrees)
-成像平面：right_plane = right * (width * fov_rad / height)
-          up_plane    = up    * fov_rad
+成像平面：right_plane = right * (width * plane_scale / height)
+          up_plane    = up    * plane_scale
 
 像素内抖动 jx, jy ∈ [-0.5, 0.5]（渲染时随机；拾取时为 0）
 kcx = (x + 0.5 + jx) / width  - 0.5
@@ -91,7 +93,19 @@ ray.origin = camera.origin + ray.direction * camera.ray_start_offset   // 默认
 
 **原版视场公式的提醒**：`fov_rad` 被直接当作成像平面半宽缩放，而不是先取
 `tan(fov/2)`。这是 SmallptGPU 的历史写法，我们为了保真照搬。因此标称 45° 对应的实际
-垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。`fov_degrees` 滑块本质上在调这个旧式平面缩放。
+垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。内部字段 `plane_scale` 仍保存这个旧式缩放；
+`.scn` 的 `fov <度>` 仍换算成 `plane_scale = radians(fov)`。界面不再把它误叫实际 FOV：
+
+```text
+实际垂直 FOV = 2 * atan(plane_scale / 2)
+实际水平 FOV = 2 * atan(plane_scale * width / height / 2)
+设置实际垂直 FOV 时：plane_scale = 2 * tan(垂直 FOV / 2)
+```
+
+默认旧式 45° 在面板显示 42.9°，`quad_cornell` 的 47.465378 显示 45.0°，
+`smallpaint` 的 114.59156 显示 90.0°；渲染仍使用同一个 `plane_scale`，因此显示语义修正
+不会改变出图。`.scn` 没有写回功能；若以后增加保存，规范锚点应写 `position + forward`，
+旧式 `fov` 写 `plane_scale.to_degrees()`。
 
 **extraScenes 的相机**：Kevin Beason 原版 smallpt 的相机在 `(50,52,295.6)`、视口缩放
 `0.5135 rad`，并把每条相机射线写成 `Ray(cam.o + d*140, d.norm())`。这行 C++ 的实参
@@ -828,45 +842,52 @@ sequenceDiagram
 新的编辑清空重做栈。`undo/redo` 用 `mem::replace` 交换当前场景并把另一份压入相反栈。
 `sync_after_ui` 会把撤销后的场景当作普通改动同步给 GPU。
 
+相机拖拽、连续滚轮与按住键移动不用时间窗口猜边界，而是带 `NavigationController` 的
+显式分组 ID 调用 `track_grouped`：组内只把快照更新到当前场景供 GPU 同步，不立即动
+撤销/重做栈；`end_group` 在整段手势结束时压入组前快照，`cancel_group` 则丢弃整组
+（右键取消不会留下撤销步骤，也不会清掉已有重做分支）。手势结束后的普通编辑与组
+不会因为间隔短而被误合并；`undo/redo` 遇到未结束的分组会先收尾再交换快照。
+
 ### 6.5 鼠标导航与键盘快捷键
 
-鼠标导航在 `ui/viewport.rs`，键位对齐 Blender 的默认 3D 视口：**中键拖动**环绕，
-**Shift+中键**平移，**Ctrl+中键**缩放，**滚轮**缩放（Blender 默认以视图中心而非鼠标位置
-为缩放中心），**Shift+滚轮**竖直平移。左键单击仍是画面拾取；右键单击打开视图上下文菜单
-（聚焦、恢复初始视角、暂停/继续、重新采样、专注模式、`FocusSelected` 等走 `Action`）；
-中键拖拽期间按右键会取消这次导航并把相机恢复成拖拽前快照（`NavigationDrag` 存在
-egui 临时数据里）。
+`ui/viewport.rs` 只收集鼠标意图与画 HUD/支点；所有导航规则集中在 `src/navigation.rs`
+的 `NavigationController`。它不属于 `Scene`，也不进撤销快照或 `.scn`。
 
-拖拽方向遵循屏幕坐标的直觉：向右拖视线右转，向左拖左转，向上拖抬高视线（相机绕
-注视点向下走），向下拖压低视线；`orbit_from_drag()` 对水平、竖直位移都取反，并有两个
-回归测试钉住「上下不再颠倒、左右保持原样」。
+**自由相机 + 显式环绕：**
 
-这里有一个 smallpt 特有的坑：`camera.target` 常常只是相机前方 1 个单位的方向锚点，而
-场景几何在几百个单位外（Cornell 的 target 距离约 1，画面中心射线命中约 205）。所以
-平移/缩放不能像普通 look-at 相机那样用 `|target - origin|` 当尺度：
-`view_focus_distance()` 从画面中心发一条 CPU 射线取得真实命中深度（打空时退回 target
-距离），平移的 `units_per_point = fov_rad * depth / image_height` 才能 1:1 跟手。
-环绕仍绕 `camera.target`（方向锚点）旋转，保持原来的「原地环顾」手感。
+- **中键拖动 = 环顾**：只改偏航/俯仰，位置不动；水平、竖直拖动都按屏幕方向取反
+  （向右拖视线右转、向上拖视线抬高）。方向键提供同样的键盘替代。
+- **Shift+中键 = 平移**：位置沿屏幕平面移动；按下瞬间取一次中心命中深度 `d`，
+  `world_per_point = plane_scale * d / 显示图像高度`，整次手势固定不变。中心打空时用
+  导航参考尺度 `S` 兜底，不再使用旧 `|target - origin|`。
+- **Ctrl+中键 / 滚轮 / 触控板捏合 = 推拉**：沿视线朝世界空间锚点 `dolly_toward`，
+  只改位置，不改朝向或字节里的 FOV；倍率仍夹在 `0.1..=10`。连续滚轮共用
+  `dolly_anchor`，锚点只在相机未被其它动作改变时复用；缩出外壳再反向滚仍能沿原路
+  穿回室内。`Shift+滚轮` 是屏幕平面内的上下平移。
+- **Alt+中键按在可见表面 = 显式环绕**：按下时从光标发 CPU 射线，命中的最近表面点
+  作为 `orbit_pivot`；位置与朝向绕该点做刚性旋转，俯仰仍限制在 ±89°，画面显示支点
+  标记。空处按下不会开始，提示用户按在物体表面；没有持久 `target` 可绕。
+- **WASD / QE**：`W/S` 沿含俯仰的视线飞行，`A/D` 沿水平右轴侧移，`Q/E` 沿世界 Y；
+  `Shift` 3 倍速。基础速度 `0.12 * S * 移动速度倍率`，逐帧移动拆成不超过 1/120 s 的
+  等长子步，因此相同真实时间在 30/60/144 FPS 下位移一致。`S` 在场景载入时取中心
+  真实命中深度，打空则取有限几何包围盒对角线 1/4（至少 1），取景中不随命中变化。
 
-缩放还有第二个坑：**不能每一步都拿「此刻最近命中」当尺度**。Cornell 盒的相机缩远到一定
-程度会越过前墙外壳，此时中心射线首先撞上黑色前墙的外表面，命中距离从约 250 突降到
-几十；若继续按 `view_distance * (1 - factor)` 挪动，向内滚只会让步长随这个距离一起
-趋零、无限逼近墙面。键盘 `W` 是固定速度，所以反而能直接穿回室内——这正是
-「缩出去变黑后拼命放大仍黑，只能用键盘移动回来」的根因。
+**手势与撤销分组：** 拖动类型在按下时锁定（`Alt > Shift > Ctrl > 无`），之后即便按住/松开
+其它修饰键也不会切换到另一动作；平移到深度、推拉锚点、环绕支点在整次手势中固定。
+中键拖动中按右键会恢复按下前的整台相机并取消该组撤销；长拖动、连续滚轮（空闲 0.35 s
+收尾）和按住键移动各自通过 `NavigationController::history_group()` 合并为一步撤销。
+`EditHistory::track_grouped` 在组内只确认当前快照、不立刻写撤销/重做栈；`end_group`
+才压入一步，`cancel_group` 丢弃整组。没有显式分组的滑条编辑继续用 450 ms 合并窗口。
 
-视口因此用 `ViewportZoom { camera, anchor }`（egui 临时数据）保存**固定的世界空间锚点**：
-第一次滚轮 / Ctrl+中键 / 触控板缩放时把画面中心命中点记为
-`origin + forward * view_focus_distance()`，之后每一步调用
-`Camera::zoom_about_anchor(factor, anchor)`，按当前相机到该锚点的距离等比进退
-（`origin` 与 `target` 一起平移，方向不变，倍率仍夹在 0.1..=10）。锚点不随最近命中
-改变，所以缩出外壳后再向内滚会沿同一把尺子穿回前墙、回到原视角。环绕、平移、键盘
-飞行、聚焦、切场景或撤销只要改过相机，`camera != saved.camera` 就会让下一次缩放重新
-取当前中心命中；`Camera::zoom(factor, view_distance)` 仍保留为单步 API。`Shift+滚轮`
-的竖直平移仍用当前命中深度换算。
+**相机面板与表达：** 右侧「相机」显示位置、偏航/俯仰、实际垂直 FOV、只读水平 FOV、
+鼠标灵敏度和移动速度倍率；不再显示可编辑的“注视点”。FOV 读写经 `Camera` 的
+`vertical_fov_degrees / set_vertical_fov_degrees` 换算，内部 `plane_scale` 保持原版公式。
+导航偏好只影响操作，不进入 `Scene`、不触发重采样。
 
-实现在 `SmallptApp::handle_shortcuts`，优先处理弹窗、文件快捷键与撤销；若
-`ctx.egui_wants_keyboard_input()`（正在文字输入）则让路。相机飞行/环顾与球体微调通过
-`key_down` 读取并乘以 `stable_dt`（上限 0.05 s），所以按住有平滑效果。
+左侧拾取、右键菜单（`FocusSelected` 等走 `Action`）、`Home`/`F`、弹窗与文件快捷键保持
+原职责；`F` 用 `Camera::look_at` 一次性朝向球心并把位置放到 3.2R 外，不会留下目标点。
+若 `ctx.egui_wants_keyboard_input()`（正在文字输入）、有弹窗或按住 `Ctrl/Alt`，键盘导航
+让路并释放按住键组。`handle_shortcuts` 每帧先 `tick` 并在焦点离开时释放按键，避免卡键。
 焦点切换快捷键特意选了 `Ctrl+B` 而不是 `Tab`——`Tab` 会被 egui 用于控件焦点导航，
 会把「场景」菜单按钮变成键盘焦点，随后 Space 会误开菜单（这是 QA 截图发现的真实问题）。
 
@@ -996,13 +1017,13 @@ egui 临时数据里）。
 | 关注点 | 测试所在模块 | 代表测试 |
 |---|---|---|
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
-| 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
+| 相机/导航 | `camera.rs`、`navigation.rs` | `basis_matches_original_fov_and_aspect_scaling`、`actual_fov_round_trips_through_legacy_plane_scale`、`legacy_origin_target_pair_maps_to_the_same_rendering_basis`、`middle_look_changes_orientation_but_keeps_position_fixed`、`quad_cornell_middle_drag_looks_around_instead_of_orbiting_the_room_center`、`pan_uses_one_fixed_scale_for_the_whole_gesture`、`explicit_orbit_requires_a_surface_and_cancels_back_to_start`、`held_keys_move_the_same_distance_at_different_frame_rates` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
 | 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、18 个内置场景的球数/Quad 数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值、Quad 退化与折射拒绝 |
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`quad_intersection_is_bounded_two_sided_and_rejects_misses`、`quad_blocks_shadow_rays_and_emits_via_area_sampling`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays`、`smallpaint_compat_mode_on_cornell_is_lit_after_scale_fit` |
 | GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_quad_cornell_statistically`、`gpu_and_cpu_agree_for_classic_quad_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_and_cpu_agree_for_smallpaint_compat_on_cornell`、`gpu_classic_depth_cap_stops_glass_tir_trap`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
-| 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 18 个状态的注入事件 + 截图（见 README） |
+| 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step`、`explicit_group_coalesces_a_long_gesture_into_one_undo_step`、`cancelling_a_group_restores_nothing_and_keeps_existing_history` |
+| 真实窗口验收 | `examples/gui_qa.rs` | 20 个状态的注入事件 + 截图（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 

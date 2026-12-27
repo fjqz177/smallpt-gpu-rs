@@ -173,16 +173,15 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
     for (index, name) in camera_names.iter().enumerate() {
         camera_values[index] = parse_f32(camera_tokens[1 + index], camera_line, name)?;
     }
-    let mut camera = Camera::new(
-        Vec3::new(camera_values[0], camera_values[1], camera_values[2]),
-        Vec3::new(camera_values[3], camera_values[4], camera_values[5]),
-    );
-    if (camera.target - camera.origin).length_sq() < 1.0e-12 {
+    let origin = Vec3::new(camera_values[0], camera_values[1], camera_values[2]);
+    let target = Vec3::new(camera_values[3], camera_values[4], camera_values[5]);
+    if (target - origin).length_sq() < 1.0e-12 {
         return Err(SceneParseError::at(
             camera_line,
             "camera 的起点与注视点重合，无法确定观察方向",
         ));
     }
+    let mut camera = Camera::new(origin, target);
 
     // ---------- 2. 可选头部扩展：fov / tracer / offset，顺序任意 ----------
     let mut fov_seen = false;
@@ -214,7 +213,8 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
                     format!("fov 必须在 0° 与 180° 之间（不含端点），当前为 {fov}°"),
                 ));
             }
-            camera.fov_degrees = fov;
+            // `.scn` 的 `fov` 是原版成像平面缩放（度），不是界面显示的实际视场角。
+            camera.set_legacy_fov_degrees(fov);
         } else if keyword == "tracer" {
             lines.next();
             if tracer_seen {
@@ -572,8 +572,9 @@ mod tests {
     fn parses_a_minimal_scene() {
         let scene = parse_scene(tiny_scene()).expect("最小场景应能解析");
         assert_eq!(scene.camera.origin, Vec3::new(0.0, 0.0, 5.0));
-        assert_eq!(scene.camera.target, Vec3::ZERO);
-        assert_eq!(scene.camera.fov_degrees, 45.0);
+        assert_eq!(scene.camera.yaw_degrees(), 0.0);
+        assert_eq!(scene.camera.pitch_degrees(), 0.0);
+        assert!((scene.camera.legacy_fov_degrees() - 45.0).abs() < 1.0e-5);
         assert_eq!(scene.camera.ray_start_offset, 0.1);
         assert_eq!(scene.tracing_mode, TracingMode::ExplicitLights);
         assert_eq!(scene.spheres.len(), 1);
@@ -605,8 +606,8 @@ mod tests {
         let source = "# smallpt 原版视口：0.5135 rad\ncamera 50 52 295.6 50 51.957388 294.6\n\
             # fov 是本项目的可选扩展\nfov 29.421383\nsize 0\n";
         let scene = parse_scene(source).unwrap();
-        assert_eq!(scene.camera.fov_degrees, 29.421383);
-        let plane_scale = scene.camera.fov_degrees.to_radians();
+        assert!((scene.camera.legacy_fov_degrees() - 29.421383).abs() < 1.0e-5);
+        let plane_scale = scene.camera.plane_scale();
         assert!(
             (plane_scale - 0.5135).abs() < 1.0e-6,
             "fov 应还原原版的 0.5135 弧度平面缩放，实际 {plane_scale}"
@@ -657,7 +658,7 @@ mod tests {
             let source = format!("camera 0 0 5 0 0 0\n{header}\nsize 0\n");
             let scene = parse_scene(&source).unwrap();
             assert_eq!(scene.tracing_mode, TracingMode::ClassicSmallpt);
-            assert_eq!(scene.camera.fov_degrees, 29.421383);
+            assert!((scene.camera.legacy_fov_degrees() - 29.421383).abs() < 1.0e-5);
         }
         let gpu = parse_scene("camera 0 0 5 0 0 0\ntracer gpu\nsize 0\n").unwrap();
         assert_eq!(gpu.tracing_mode, TracingMode::ExplicitLights);
@@ -673,7 +674,7 @@ mod tests {
             let scene = parse_scene(&source).unwrap();
             assert_eq!(scene.tracing_mode, TracingMode::SmallpaintPainterly);
             assert!(scene.smallpaint_native);
-            assert_eq!(scene.camera.fov_degrees, 114.59156);
+            assert!((scene.camera.legacy_fov_degrees() - 114.59156).abs() < 1.0e-5);
         }
     }
 
@@ -683,7 +684,7 @@ mod tests {
             fov 29.421383\ntracer smallpt\noffset 140\nsize 0\n";
         let scene = parse_scene(source).unwrap();
         assert_eq!(scene.camera.ray_start_offset, 140.0);
-        assert_eq!(scene.camera.fov_degrees, 29.421383);
+        assert!((scene.camera.legacy_fov_degrees() - 29.421383).abs() < 1.0e-5);
         assert_eq!(scene.tracing_mode, TracingMode::ClassicSmallpt);
 
         let zero = parse_scene("camera 0 0 5 0 0 0\noffset 0\nsize 0\n").unwrap();

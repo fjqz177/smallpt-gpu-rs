@@ -12,7 +12,7 @@
 
 - **CPU 与 GPU 同构**：`src/render/cpu.rs` 与 `src/render/shader.wgsl` 是同一算法的两套实现。改材质、采样、求交或发光逻辑时同步改两边，并保持随机数消耗顺序：每个样本在 `seed_for_pixel` 后先消耗两次抖动，再进入 `radiance`；其余顺序见 architecture §4.3。显示编码同理：`src/render/tonemap.rs` 与 WGSL 的 `present` 要一致。CPU 端还承担拾取与参考快照，不是可删除的后备代码。
 - **GPU 布局是手工 ABI**：`GpuSphere`（48 B）、`GpuCamera`（64 B）和 `GpuGlobals`（对应 WGSL `Globals`，48 B）必须与 `shader.wgsl` 顶部逐字段一致。改字段时同步两端、编译期大小断言，以及 `gpu_struct_layouts_match_the_wgsl_contract` 的 `offset_of!` 断言。
-- **同步与重置只有一条路径**：`SmallptApp::sync_after_ui` 统一处理上传与清空累积：场景（含相机）、种子、分辨率变化都会重置样本；色调映射、EV、Gamma 只重跑 `present`，保留样本（`GpuRenderer::set_tone_mapping`）。简单数值编辑直接改 `scene` / `settings`，由 `Scene` 比较和 `history.track` 自动发现；复合行为走 `Action` → `apply_action`。`ui/` 只画界面和收集动作，不直接管理 GPU 资源；新增会改变画面的状态时，把它接入这条同步路径。
+- **同步与重置只有一条路径**：`SmallptApp::sync_after_ui` 统一处理上传与清空累积：场景（含相机）、种子、分辨率变化都会重置样本；色调映射、EV、Gamma 只重跑 `present`，保留样本（`GpuRenderer::set_tone_mapping`）。简单数值编辑直接改 `scene` / `settings`，由 `Scene` 比较和 `history.track` 自动发现；相机拖拽/连续滚轮/按住键移动由 `NavigationController` 提供显式分组 ID，走 `history.track_grouped`，整段手势只占一步撤销；复合行为走 `Action` → `apply_action`。`ui/` 只画界面和收集动作，不直接管理 GPU 资源；新增会改变画面的状态时，把它接入这条同步路径。
 - **忠实还原是默认值**：除非任务明确要求改算法，保留 `EPSILON = 0.01`、`MAX_DEPTH = 6`（最多 7 次表面命中）、漫反射不做俄罗斯轮盘赌、玻璃 IOR 1.5 与旧式 FOV 平面缩放；发光是否计入由 `last_bounce_was_specular` 门控。先看 architecture §4.4 区分「已修复的原版 bug」和「刻意保留的特征」，不要把这些看似怪异的保真项顺手改掉。
 - **场景与测试联动**：`scenes/*.scn` 通过 `src/scene/library.rs` 的 `include_str!` 编进二进制，改动后需重新编译；新增内建场景要注册进 `BUILTIN_SCENES` 并更新库测试。扩展步骤见 architecture §9.1。
 - **中文优先**：源码注释、模块/仓库文档、界面文案使用简体中文，保留解释「为什么」与原版取舍的注释；代码标识符用英文。

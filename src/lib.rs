@@ -15,6 +15,7 @@ pub mod export;
 pub mod history;
 pub mod logging;
 pub mod math;
+pub mod navigation;
 pub mod render;
 pub mod rng;
 pub mod sampling;

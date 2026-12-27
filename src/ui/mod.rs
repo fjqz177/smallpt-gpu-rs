@@ -89,7 +89,7 @@ pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
                 actions.extend(left_panel::show(app, ui));
             });
 
-        egui::Panel::right("smallpt_right_panel")
+        let right_panel = egui::Panel::right("smallpt_right_panel")
             .resizable(false)
             .exact_size(316.0)
             .frame(
@@ -100,6 +100,7 @@ pub fn draw(app: &mut SmallptApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 actions.extend(right_panel::show(app, ui));
             });
+        app.layout_rects.right_panel = Some(right_panel.response.rect);
     }
 
     egui::CentralPanel::no_frame()
@@ -168,7 +169,7 @@ fn status_bar(app: &SmallptApp, ui: &mut Ui) {
             ui.add_space(14.0);
             ui.label(
                 RichText::new(
-                    "中键 环绕  ·  Shift+中键 平移  ·  Ctrl+中键 缩放  ·  滚轮 缩放  ·  H 帮助",
+                    "中键 环顾  ·  Shift+中键 平移  ·  滚轮/Ctrl+中键 推拉  ·  WASD 飞行  ·  H 帮助",
                 )
                 .size(font::CAPTION)
                 .color(TEXT_DIM),

@@ -547,6 +547,15 @@ Kevin Beason 主页的 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extr
 > 每像素 4 个累积槽，`present` / `read_display_linear` / CPU 快照统一走子像素 clamp。
 > 根因、回归测试与 18,285 spp 验收见 architecture §4.5.6。
 
+> **相机与导航重构（2026-12-27）**：第 3 / 10 节记录的 `Camera { origin, target }` 与
+> "中键环绕" 已被自由相机模型替换。运行时相机只保存位置、偏航/俯仰、原版平面缩放与
+> 射线起点偏移；`.scn` 的旧 `target` 只在加载时转成朝向。`navigation.rs` 接管会话态：
+> 中键原地环顾、`Shift`+中键固定深度平移、`Ctrl`+中键/滚轮沿固定锚点推拉、`Alt`+中键
+> 绕可见表面支点显式环绕，以及 `WASD`/`QE` 按住移动。实际 FOV 与旧式平面缩放分开显示；
+> 长拖动、连续滚轮、按住键移动用 `EditHistory::track_grouped` 合并成一步，取消不污染
+> 撤销/重做。`GpuCamera` 布局与原版成像公式未变，旧 `.scn` 出图兼容；取舍与新旧键位见
+> architecture §3、§6.5 和 `docs/camera-navigation-proposal.md`。
+
 ---
 
 ## 读完之后可以试试的练习

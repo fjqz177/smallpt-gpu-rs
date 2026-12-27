@@ -270,7 +270,7 @@ fn display_section(app: &mut SmallptApp, ui: &mut Ui) {
 }
 
 fn camera_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    egui::CollapsingHeader::new(
+    let response = egui::CollapsingHeader::new(
         RichText::new("相机")
             .size(font::EMPHASIS)
             .strong()
@@ -278,17 +278,99 @@ fn camera_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) 
     )
     .default_open(false)
     .show(ui, |ui| {
+        let camera = &mut app.scene.camera;
         ui.label(RichText::new("位置").size(font::SMALL).color(TEXT_MUTED));
-        ui.vec3_row(&mut app.scene.camera.origin, 0.5, -100_000.0..=100_000.0, 2);
-        ui.label(RichText::new("注视点").size(font::SMALL).color(TEXT_MUTED));
-        ui.vec3_row(&mut app.scene.camera.target, 0.5, -100_000.0..=100_000.0, 2);
-        ui.add(
-            egui::Slider::new(&mut app.scene.camera.fov_degrees, 15.0..=130.0)
-                .text("视野 FOV")
+        ui.vec3_row(&mut camera.origin, 0.5, -100_000.0..=100_000.0, 2);
+        widgets::hint(ui, "眼睛所在的世界坐标；只改变位置，不改变朝向和镜头。");
+
+        ui.add_space(3.0);
+        ui.label(RichText::new("朝向").size(font::SMALL).color(TEXT_MUTED));
+        let mut yaw = camera.yaw_degrees();
+        if ui
+            .add(
+                egui::Slider::new(&mut yaw, -180.0..=180.0)
+                    .text("偏航")
+                    .suffix("°")
+                    .fixed_decimals(1),
+            )
+            .on_hover_text("0° 沿 -Z；正数向左转")
+            .changed()
+        {
+            camera.set_yaw_degrees(yaw);
+        }
+        let mut pitch = camera.pitch_degrees();
+        if ui
+            .add(
+                egui::Slider::new(
+                    &mut pitch,
+                    -crate::camera::MAX_PITCH_DEGREES..=crate::camera::MAX_PITCH_DEGREES,
+                )
+                .text("俯仰")
                 .suffix("°")
                 .fixed_decimals(1),
+            )
+            .on_hover_text("0° 水平；正数抬头，范围 ±89°")
+            .changed()
+        {
+            camera.set_pitch_degrees(pitch);
+        }
+        widgets::hint(ui, "只改变看向哪里；相机没有常驻的“注视点”参数。");
+
+        ui.add_space(3.0);
+        let mut vertical_fov = camera.vertical_fov_degrees();
+        ui.add(
+            egui::Slider::new(
+                &mut vertical_fov,
+                crate::camera::MIN_VIEW_FOV_DEGREES..=crate::camera::MAX_VIEW_FOV_DEGREES,
+            )
+            .text("垂直视野")
+            .suffix("°")
+            .fixed_decimals(1),
+        )
+        .on_hover_text("当前画面真实的上下张角；内部仍按原版平面缩放渲染");
+        if (vertical_fov - camera.vertical_fov_degrees()).abs() > 1.0e-4 {
+            camera.set_vertical_fov_degrees(vertical_fov);
+        }
+        let aspect = app.settings.width as f32 / app.settings.height.max(1) as f32;
+        ui.label(
+            RichText::new(format!(
+                "水平视野 {:.1}°（当前画幅 {:.2}:1，只读）",
+                camera.horizontal_fov_degrees(aspect),
+                aspect
+            ))
+            .size(font::CAPTION)
+            .color(TEXT_MUTED),
         );
-        widgets::hint(ui, "原版默认 45°；数值越大，画面越广。");
+        widgets::hint(
+            ui,
+            "显示的是实际视场角；原版旧式 45° 平面缩放会显示为 42.9°，画面保持兼容。",
+        );
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("导航偏好")
+                .size(font::SMALL)
+                .color(TEXT_MUTED),
+        );
+        ui.add(
+            egui::Slider::new(&mut app.navigation.mouse_sensitivity, 0.25..=3.0)
+                .text("灵敏度")
+                .suffix("×")
+                .fixed_decimals(2),
+        )
+        .on_hover_text("鼠标环顾与 Alt+中键环绕的灵敏度倍率");
+        ui.add(
+            egui::Slider::new(&mut app.navigation.move_speed, 0.25..=4.0)
+                .text("速度")
+                .suffix("×")
+                .fixed_decimals(2),
+        )
+        .on_hover_text("WASD/QE 的移动速度倍率");
+        widgets::hint(
+            ui,
+            "灵敏度影响鼠标环顾与显式环绕，速度影响 WASD/QE；不写入场景，也不会清空采样。",
+        );
+
         ui.horizontal(|ui| {
             if ui.button("恢复初始视角").clicked() {
                 actions.push(Action::ResetView);
@@ -298,6 +380,8 @@ fn camera_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) 
             }
         });
     });
+    app.layout_rects.camera_section_header = Some(response.header_response.rect);
+    app.layout_rects.camera_section_open = response.openness > 0.5;
 }
 
 fn statistics_section(app: &SmallptApp, ui: &mut Ui) {

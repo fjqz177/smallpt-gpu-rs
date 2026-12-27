@@ -1975,12 +1975,15 @@ mod tests {
             eprintln!("跳过 GPU 对照测试：没有可用的 wgpu 适配器");
             return;
         };
-        // 截图里的拖动后相机：origin 变成 (49.81, 51.97, 295.58)，注视点保持不动。
+        // 截图里的旧式拖动后相机：origin 变成 (49.81, 51.97, 295.58)，仍看向原来的
+        // 注视点。新相机没有持久 target，这里用 look_at 复现完全相同的朝向。
         // 此时 vista_declaration 的云层（球 19/20）会暴露下面这个回归。
         let mut scene = crate::scene::library::find_builtin("vista_declaration")
             .expect("vista_declaration 应存在")
             .load();
+        let old_target = scene.camera.origin + scene.camera.axes().forward;
         scene.camera.origin = Vec3::new(49.81, 51.97, 295.58);
+        assert!(scene.camera.look_at(old_target));
         let (width, height) = (960u32, 720u32);
         let samples = 96u32;
         let seed = 2026u32;

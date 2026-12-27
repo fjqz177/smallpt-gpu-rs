@@ -290,9 +290,9 @@ mod tests {
             assert_eq!(scene.quad_count(), quads, "场景 {id} 的 Quad 数量不对");
             assert_eq!(scene.emissive_count(), lights, "场景 {id} 的光源数量不对");
             assert!(
-                (scene.camera.fov_degrees - fov).abs() < 1.0e-5,
-                "场景 {id} 的 fov 应为 {fov}，实际 {}",
-                scene.camera.fov_degrees
+                (scene.camera.legacy_fov_degrees() - fov).abs() < 1.0e-5,
+                "场景 {id} 的旧式 fov 应为 {fov}，实际 {}",
+                scene.camera.legacy_fov_degrees()
             );
             assert!(
                 (scene.camera.ray_start_offset - offset).abs() < 1.0e-5,
@@ -497,7 +497,7 @@ mod tests {
         let front_glass = &wada.spheres[6];
         assert_eq!(front_glass.material, crate::scene::Material::Refractive);
         assert_eq!(wada.camera.ray_start_offset, 140.0);
-        let forward = (wada.camera.target - wada.camera.origin).normalize();
+        let forward = wada.camera.axes().forward;
         let ray_start = wada.camera.origin + forward * wada.camera.ray_start_offset;
         let distance = (ray_start - front_glass.center).length();
         assert!(

@@ -1,8 +1,12 @@
-//! 中央视口：显示 GPU 渲染出的纹理，并承载鼠标交互（选球、环绕、平移、推拉）。
+//! 中央视口：显示 GPU 渲染出的纹理，并把鼠标意图交给导航控制器。
 //!
 //! 这里没有使用 `egui::Image` 控件，而是自己按「等比缩放、居中」算出图片矩形，
 //! 再用 `Painter::image` 直接贴上去——这样鼠标坐标 ↔ 渲染像素坐标的换算完全可控，
-//! 画面上的 HUD 小标签与选中球体的瞄准圈也可以画在同一个坐标空间里。
+//! 画面上的 HUD 小标签、手势胶囊、临时环绕支点与选中球体的瞄准圈也可以画在同一个
+//! 坐标空间里。
+//!
+//! 本文件只负责「看到什么、把什么意图交给 [`crate::navigation`]」以及画 HUD；
+//! 手势的数学、深度/锚点/支点、撤销分组全部在 `NavigationController` 里，便于单测。
 
 use eframe::egui::{
     self, Color32, CursorIcon, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -12,79 +16,12 @@ use eframe::egui::{
 use super::theme::*;
 use super::widgets::{self, paint_chip};
 use crate::app::{Action, LeftTab, SmallptApp, ToastTone};
-use crate::camera::Camera;
+use crate::navigation::{GestureKind, GestureStartError, WHEEL_DOLLY_PER_POINT};
 use crate::render::cpu::intersect_scene;
-use crate::scene::Scene;
 
-/// Blender 风格环绕：每个逻辑点的偏航/俯仰弧度。
-const ORBIT_RADIANS_PER_POINT: f32 = 0.0075;
-/// Ctrl + 中键拖拽缩放：每个逻辑点的指数缩放倍率。
-const DRAG_ZOOM_PER_POINT: f32 = 0.008;
-/// 滚轮缩放：每个逻辑点滚动量的指数缩放倍率（一个滚轮格约 40 点 → 约 18%）。
-const WHEEL_ZOOM_PER_POINT: f32 = 0.005;
-
-/// 把一次中键拖拽的屏幕位移映射为环绕方向。
-///
-/// egui 的 y 轴向下：`drag_delta.y < 0` 表示向上拖。向上拖应抬高视线（相机绕注视点
-/// 向下走），所以俯仰与水平一样对屏幕位移取负；只翻转垂直分量，不改左右手感。
-fn orbit_from_drag(camera: &mut Camera, drag_delta: Vec2) {
-    camera.orbit(
-        -drag_delta.x * ORBIT_RADIANS_PER_POINT,
-        -drag_delta.y * ORBIT_RADIANS_PER_POINT,
-    );
-}
-
-/// 一次中键导航的起始快照：右键取消时用它恢复整个相机。
-#[derive(Clone)]
-struct NavigationDrag {
-    start_camera: Camera,
-    cancelled: bool,
-}
-
-/// 一次连续滚轮 / 缩放手势使用的固定锚点。
-///
-/// `camera` 用来判断锚点是否仍对应当前视图：只要其他操作动过相机，下一次缩放
-/// 就会从新的画面中心命中重新取锚点。`anchor` 本身始终留在世界空间里，不随
-/// 「此刻最近命中的表面」改变。
-#[derive(Clone, Debug)]
-struct ViewportZoom {
-    camera: Camera,
-    anchor: crate::math::Vec3,
-}
-
-/// 以当前视图中心为锚点做一步缩放，并把锚点保存在 `state` 里供连续滚动复用。
-///
-/// 只在相机未变时复用锚点。这样缩出封闭房间后向内滚仍以房间内的原锚点为准，
-/// 不会把前墙外表面误当成新的缩放中心；环绕、平移、键盘飞行或撤销改变相机后，
-/// 下一次缩放会按新的视图中心重新取景深。
-fn zoom_at_view_center(
-    scene: &mut Scene,
-    width: u32,
-    height: u32,
-    factor: f32,
-    state: &mut Option<ViewportZoom>,
-) -> bool {
-    if !factor.is_finite() || factor <= 0.0 {
-        return false;
-    }
-    let before = scene.camera.clone();
-    let anchor = match state {
-        Some(saved) if saved.camera == before => saved.anchor,
-        _ => {
-            let depth = view_focus_distance(scene, width, height);
-            before.origin + before.axes().forward * depth
-        }
-    };
-    scene.camera.zoom_about_anchor(factor, anchor);
-    if scene.camera == before {
-        return false;
-    }
-    *state = Some(ViewportZoom {
-        camera: scene.camera.clone(),
-        anchor,
-    });
-    true
-}
+/// 底部提示的简短操作表；右键菜单与 HUD 共用，避免不同入口文案漂移。
+const NAV_HINT: &str =
+    "中键 环顾  ·  Shift+中键 平移  ·  Ctrl+中键/滚轮 推拉  ·  WASD 飞行  ·  Alt+中键 环绕表面";
 
 /// 画中央视口并处理其上的鼠标操作。
 pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
@@ -131,99 +68,73 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         StrokeKind::Outside,
     );
 
-    // ---------- 鼠标交互：Blender 风格导航 ----------
+    // ---------- 鼠标交互：交给 NavigationController ----------
     //
-    // 中键拖动 = 环绕；Shift + 中键 = 平移；Ctrl + 中键 = 缩放；滚轮 = 缩放。
-    // 中键拖拽过程中按右键可取消本次导航（回到开始拖拽前的相机），这是 Blender
-    // 模态导航里很顺手的习惯。左键单击仍然是拾取球体，右键单击打开上下文菜单。
+    // 拖动开始时锁定手势：
+    //   中键 = 原地环顾；Shift+中键 = 平移；Ctrl+中键 = 推拉；
+    //   Alt+中键按在可见表面 = 绕该支点环绕。
+    // 中键拖动中按右键取消整次手势；左键单击仍是拾取球体，右键单击打开菜单。
     let image_response = ui.interact(
         image_rect,
         ui.scope_id().with("render_viewport"),
         Sense::click_and_drag(),
     );
     let drag_delta = image_response.drag_delta();
-    let drag_state_id = ui.scope_id().with("viewport_navigation_drag");
     let suppress_menu_id = ui.scope_id().with("viewport_suppress_context_menu");
-    let zoom_state_id = ui.scope_id().with("viewport_zoom_anchor");
-    let mut zoom_state = ui.data(|data| data.get_temp::<ViewportZoom>(zoom_state_id));
-    let mut zoom_state_dirty = false;
     let middle_down = ui.input(|i| i.pointer.button_down(PointerButton::Middle));
+    let secondary_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
 
     if image_response.drag_started_by(PointerButton::Middle) {
-        ui.data_mut(|data| {
-            data.insert_temp(
-                drag_state_id,
-                NavigationDrag {
-                    start_camera: app.scene.camera.clone(),
-                    cancelled: false,
-                },
-            );
-        });
+        let modifiers = ui.input(|i| i.modifiers);
+        let kind = GestureKind::from_modifiers(modifiers.alt, modifiers.shift, modifiers.ctrl);
+        let pointer = image_response
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()));
+        let pointer_pixel = pointer.and_then(|p| pointer_to_pixel(p, image_rect, width, height));
+        if let Err(GestureStartError::OrbitNeedsSurface) = app.navigation.begin_gesture(
+            &app.scene,
+            kind,
+            width,
+            height,
+            image_rect.height(),
+            pointer_pixel,
+        ) {
+            app.set_toast("Alt+中键：请按在可见表面上再环绕", ToastTone::Info);
+        }
+        ctx.request_repaint();
     }
 
     if image_response.dragged_by(PointerButton::Middle) {
-        let mut drag = ui
-            .data_mut(|data| data.get_temp::<NavigationDrag>(drag_state_id))
-            .unwrap_or(NavigationDrag {
-                start_camera: app.scene.camera.clone(),
-                cancelled: false,
-            });
-        let cancel_requested = ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
-        if cancel_requested {
-            app.scene.camera = drag.start_camera.clone();
-            drag.cancelled = true;
-            ui.data_mut(|data| data.insert_temp(drag_state_id, drag));
+        if secondary_pressed && app.navigation.gesture_kind().is_some() {
+            app.navigation.cancel_gesture(&mut app.scene);
             // 取消手势时按下的右键不能被松开时误判成「打开上下文菜单」的点击。
             ui.data_mut(|data| data.insert_temp(suppress_menu_id, true));
             ctx.request_repaint();
-        } else if !drag.cancelled && drag_delta != Vec2::ZERO {
-            let (shift_held, ctrl_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
-            if shift_held {
-                // 平移：画面跟着鼠标走。一个逻辑点对应的世界距离由渲染用的同一套
-                // 视场约定（fov 弧度直接当作成像平面缩放）与当前视图深度换算，保证 1:1 跟手。
-                let depth = view_focus_distance(&app.scene, width, height);
-                let units_per_point = app.scene.camera.fov_degrees.to_radians() * depth
-                    / image_rect.height().max(1.0);
-                app.scene.camera.pan(
-                    -drag_delta.x * units_per_point,
-                    drag_delta.y * units_per_point,
-                );
-            } else if ctrl_held {
-                // 向上拖 = 推近；向下拖 = 拉远。
-                zoom_state_dirty |= zoom_at_view_center(
-                    &mut app.scene,
-                    width,
-                    height,
-                    (drag_delta.y * DRAG_ZOOM_PER_POINT).exp(),
-                    &mut zoom_state,
-                );
-            } else {
-                // 环绕：向右拖 → 视线向右转；向上拖 → 视线抬高（垂直方向与屏幕 y 相反）。
-                orbit_from_drag(&mut app.scene.camera, drag_delta);
-            }
-            ui.data_mut(|data| data.insert_temp(drag_state_id, drag));
+        } else if app.navigation.gesture_kind().is_some() && drag_delta != Vec2::ZERO {
+            app.navigation
+                .apply_drag(&mut app.scene, drag_delta.x, drag_delta.y);
             ctx.request_repaint();
         }
     } else if image_response.drag_stopped_by(PointerButton::Middle) {
-        ui.data_mut(|data| data.remove::<NavigationDrag>(drag_state_id));
+        app.navigation.end_gesture();
+    }
+    // 指针在视口外松开或窗口失焦时，egui 可能不给 drag_stopped；用按键状态兜底。
+    if !middle_down && app.navigation.gesture_kind().is_some() {
+        app.navigation.end_gesture();
+        ctx.request_repaint();
     }
 
-    if image_response.hovered() {
+    // ---------- 滚轮 / 触控板：只在没有拖动时处理 ----------
+    if image_response.hovered() && app.navigation.gesture_kind().is_none() {
         let (scroll, zoom_delta, shift_held) =
             ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
         let mut changed = false;
         if (zoom_delta - 1.0).abs() > 1.0e-4 {
-            // egui 会把 Ctrl + 滚轮 / 触控板捏合折算成 zoom_delta，也当作相机缩放。
-            zoom_state_dirty |= zoom_at_view_center(
-                &mut app.scene,
-                width,
-                height,
-                1.0 / zoom_delta,
-                &mut zoom_state,
-            );
-            changed = true;
-        }
-        if shift_held {
+            // egui 会把 Ctrl+滚轮 / 触控板捏合折算成 zoom_delta；和滚轮一样沿视线推拉。
+            changed |= app
+                .navigation
+                .dolly_wheel(&mut app.scene, 1.0 / zoom_delta, width, height);
+        } else if shift_held {
             // Blender：Shift + 滚轮竖直平移（egui 会把 Shift+滚轮折算到 x 分量）。
             let vertical = if scroll.x.abs() > 0.01 {
                 scroll.x
@@ -231,29 +142,25 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
                 scroll.y
             };
             if vertical.abs() > 0.01 {
-                let depth = view_focus_distance(&app.scene, width, height);
-                let units_per_point = app.scene.camera.fov_degrees.to_radians() * depth
-                    / image_rect.height().max(1.0);
-                app.scene.camera.pan(0.0, vertical * units_per_point);
-                changed = true;
+                changed |= app.navigation.pan_wheel(
+                    &mut app.scene,
+                    0.0,
+                    vertical,
+                    width,
+                    height,
+                    image_rect.height(),
+                );
             }
         } else if scroll.y.abs() > 0.01 {
-            // Blender 默认以视图中心（我们的注视点）为缩放中心，而不是鼠标位置。
-            zoom_state_dirty |= zoom_at_view_center(
-                &mut app.scene,
-                width,
-                height,
-                (-scroll.y * WHEEL_ZOOM_PER_POINT).exp(),
-                &mut zoom_state,
-            );
-            changed = true;
+            // 推拉镜头位置，不改 FOV；连续滚动共用控制器里的固定世界锚点。
+            let factor = (-scroll.y * WHEEL_DOLLY_PER_POINT).exp();
+            changed |= app
+                .navigation
+                .dolly_wheel(&mut app.scene, factor, width, height);
         }
         if changed {
             ctx.request_repaint();
         }
-    }
-    if zoom_state_dirty && let Some(state) = zoom_state {
-        ui.data_mut(|data| data.insert_temp(zoom_state_id, state));
     }
 
     if image_response.clicked_by(PointerButton::Primary)
@@ -262,7 +169,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         pick_sphere_at(app, pointer, image_rect, &ctx);
     }
 
-    if image_response.dragged() {
+    if app.navigation.gesture_kind().is_some() || image_response.dragged() {
         ctx.set_cursor_icon(CursorIcon::Grabbing);
     } else if image_response.hovered() {
         ctx.set_cursor_icon(CursorIcon::Crosshair);
@@ -318,7 +225,12 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
             }
             ui.separator();
             ui.label(
-                RichText::new("中键 环绕 · Shift+中键 平移 · Ctrl+中键 缩放")
+                RichText::new(NAV_HINT)
+                    .size(font::CAPTION)
+                    .color(TEXT_MUTED),
+            );
+            ui.label(
+                RichText::new("中键拖动中按右键可取消 · Alt+中键需按在物体表面")
                     .size(font::CAPTION)
                     .color(TEXT_MUTED),
             );
@@ -378,19 +290,31 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
     } else {
         None
     };
+    let has_overlay_badge = overlay_badge.is_some();
     if let Some((text, color)) = overlay_badge {
-        // 排版一次：量宽度决定居中位置后，用同一个 galley 画。
-        let galley = widgets::chip_galley(&painter, text, color);
-        let chip_width = galley.size().x + 16.0;
-        widgets::paint_chip_galley(
+        paint_centered_chip(
             &painter,
-            pos2(
-                image_rect.center().x - chip_width / 2.0,
-                image_rect.top() + 10.0,
-            ),
-            galley,
+            image_rect.center().x,
+            image_rect.top() + 10.0,
+            text,
             color,
             Color32::from_rgba_unmultiplied(8, 10, 15, 220),
+        );
+    }
+
+    // 当前手势胶囊：明确告诉用户「现在在环顾/平移/推拉/环绕」，右键可取消。
+    let mut hud_top = image_rect.top() + 10.0;
+    if has_overlay_badge {
+        hud_top += 30.0;
+    }
+    if let Some(kind) = app.navigation.gesture_kind() {
+        paint_centered_chip(
+            &painter,
+            image_rect.center().x,
+            hud_top,
+            format!("{}  ·  右键取消", kind.label()),
+            ACCENT_BRIGHT,
+            Color32::from_rgba_unmultiplied(8, 10, 15, 225),
         );
     }
 
@@ -398,31 +322,36 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         paint_chip(
             &painter,
             pos2(image_rect.left() + 10.0, image_rect.bottom() - 30.0),
-            "中键 环绕  ·  Shift+中键 平移  ·  Ctrl+中键 缩放  ·  滚轮 缩放  ·  右键 菜单",
+            format!("{NAV_HINT}  ·  H 帮助"),
             TEXT_MUTED,
             Color32::from_rgba_unmultiplied(8, 10, 15, 170),
         );
     }
 
-    // ---------- 选中球体的瞄准圈 ----------
+    // ---------- 选中球体瞄准圈与临时环绕支点 ----------
     draw_selection_marker(app, &painter, image_rect);
+    draw_orbit_pivot(app, &painter, image_rect);
     actions
 }
 
-/// 当前视图中心的「注视深度」：从画面中心射出的射线到最近几何体的距离。
-///
-/// smallpt 风格的 `camera.target` 往往只是原点前方 1 个单位的方向锚点（真正的几何体
-/// 在几百个单位之外），不能当作平移/缩放的比例尺。这里复用 CPU 拾取求交取得真实
-/// 命中深度，让 Shift+中键和滚轮的手感与 Blender 一致；打空时退回目标距离。
-fn view_focus_distance(scene: &Scene, width: u32, height: u32) -> f32 {
-    let basis = scene.camera.basis(width, height);
-    let ray = basis.ray(width / 2, height / 2, 0.0, 0.0);
-    match intersect_scene(scene, &ray) {
-        Some(hit) if hit.t.is_finite() && hit.t > 0.05 => hit.t,
-        _ => (scene.camera.target - scene.camera.origin)
-            .length()
-            .max(0.25),
-    }
+fn paint_centered_chip(
+    painter: &egui::Painter,
+    center_x: f32,
+    top: f32,
+    text: impl Into<String>,
+    text_color: Color32,
+    background: Color32,
+) {
+    let text = text.into();
+    let galley = widgets::chip_galley(painter, text, text_color);
+    let width = galley.size().x + 16.0;
+    widgets::paint_chip_galley(
+        painter,
+        pos2(center_x - width / 2.0, top),
+        galley,
+        text_color,
+        background,
+    );
 }
 
 fn paint_chip_right(
@@ -544,140 +473,75 @@ fn draw_selection_marker(app: &SmallptApp, painter: &egui::Painter, image_rect: 
     paint_chip(painter, label_pos, label, BG_DEEP, ACCENT);
 }
 
+/// 显式环绕期间画出世界空间支点在画面上的位置；它不会长期保留。
+fn draw_orbit_pivot(app: &SmallptApp, painter: &egui::Painter, image_rect: Rect) {
+    let Some(pivot) = app.navigation.orbit_pivot() else {
+        return;
+    };
+    let (width, height) = app.gpu.size();
+    let basis = app.scene.camera.basis(width, height);
+    let Some((pixel_x, pixel_y)) = basis.project(pivot) else {
+        return;
+    };
+    if !(0.0..=width as f32).contains(&pixel_x) || !(0.0..=height as f32).contains(&pixel_y) {
+        return;
+    }
+    let screen = pos2(
+        image_rect.left() + pixel_x / width as f32 * image_rect.width(),
+        image_rect.top() + pixel_y / height as f32 * image_rect.height(),
+    );
+    painter.circle_stroke(
+        screen,
+        9.0,
+        Stroke::new(3.0, Color32::from_black_alpha(160)),
+    );
+    painter.circle_stroke(screen, 8.0, Stroke::new(1.8, TEAL));
+    painter.line_segment(
+        [screen - Vec2::splat(12.0), screen + Vec2::splat(12.0)],
+        Stroke::new(1.2, TEAL),
+    );
+    painter.line_segment(
+        [
+            screen + Vec2::new(-12.0, 12.0),
+            screen + Vec2::new(12.0, -12.0),
+        ],
+        Stroke::new(1.2, TEAL),
+    );
+    let label_pos = if screen.x + 100.0 < image_rect.right() {
+        pos2(screen.x + 14.0, screen.y - 26.0)
+    } else {
+        pos2(screen.x - 88.0, screen.y - 26.0)
+    };
+    paint_chip(painter, label_pos, "环绕支点", BG_DEEP, TEAL);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::Vec3;
-
-    fn test_camera() -> Camera {
-        Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO)
-    }
 
     #[test]
-    fn dragging_up_raises_the_view_and_dragging_down_lowers_it() {
-        let mut up = test_camera();
-        let before = up.axes().forward;
-        orbit_from_drag(&mut up, Vec2::new(0.0, -20.0));
-        let raised = up.axes().forward;
-        assert!(raised.y > before.y + 0.05, "向上拖应抬高视线：{raised:?}");
-        assert!(raised.x.abs() < 1.0e-4, "纯竖直拖动不应改变左右方向");
-        assert!(up.origin.y < 0.0, "视线抬高时相机绕注视点向下走");
-
-        let mut down = test_camera();
-        orbit_from_drag(&mut down, Vec2::new(0.0, 20.0));
-        assert!(
-            down.axes().forward.y < before.y - 0.05,
-            "向下拖应压低视线：{:?}",
-            down.axes().forward
-        );
-    }
-
-    #[test]
-    fn horizontal_orbit_direction_was_not_flipped() {
-        let mut right = test_camera();
-        orbit_from_drag(&mut right, Vec2::new(20.0, 0.0));
-        assert!(right.axes().forward.x > 0.05, "向右拖 → 视线向右转");
-        assert!(right.axes().forward.y.abs() < 1.0e-4);
-
-        let mut left = test_camera();
-        orbit_from_drag(&mut left, Vec2::new(-20.0, 0.0));
-        assert!(left.axes().forward.x < -0.05, "向左拖 → 视线向左转");
-    }
-
-    fn center_hit(scene: &Scene, width: u32, height: u32) -> Option<crate::render::cpu::Hit> {
-        let basis = scene.camera.basis(width, height);
-        let ray = basis.ray(width / 2, height / 2, 0.0, 0.0);
-        intersect_scene(scene, &ray)
-    }
-
-    #[test]
-    fn fixed_zoom_anchor_can_reenter_an_enclosed_scene_after_wheel_zooms_out() {
-        let mut scene = crate::scene::library::find_builtin("cornell")
-            .expect("应有康奈尔盒")
-            .load();
-        let original = scene.camera.clone();
-        let mut zoom_state = None;
-        let wheel_notch = (40.0 * WHEEL_ZOOM_PER_POINT).exp();
-
-        // 三格滚轮缩远会越过前端黑色墙的外表面；最近命中因此从后墙（2）变成前墙（3）。
-        for _ in 0..3 {
-            assert!(zoom_at_view_center(
-                &mut scene,
-                960,
-                720,
-                wheel_notch,
-                &mut zoom_state
-            ));
-        }
+    fn pointer_inside_the_image_maps_to_pixel_coordinates() {
+        let rect = Rect::from_min_size(pos2(100.0, 50.0), Vec2::new(960.0, 720.0));
         assert_eq!(
-            center_hit(&scene, 960, 720).map(|hit| hit.index),
-            Some(3),
-            "测试前提：相机应确实缩到了 Cornell 盒外壳之外"
-        );
-
-        // 原来的实现此时会用 36 左右的近墙命中距离当新尺度，放大只能无限逼近墙面。
-        // 固定锚点仍指向最初的场景中心，三格滚轮回来应穿过前墙并恢复原视角。
-        for _ in 0..3 {
-            assert!(zoom_at_view_center(
-                &mut scene,
-                960,
-                720,
-                wheel_notch.recip(),
-                &mut zoom_state
-            ));
-        }
-        assert!(
-            (scene.camera.origin - original.origin).length() < 0.01,
-            "回来的相机位置应接近出发位置：{:?}",
-            scene.camera.origin
-        );
-        assert!(
-            (scene.camera.target - original.target).length() < 0.01,
-            "回来的注视点应接近出发位置：{:?}",
-            scene.camera.target
+            pointer_to_pixel(pos2(100.0, 50.0), rect, 960, 720),
+            Some((0, 0))
         );
         assert_eq!(
-            center_hit(&scene, 960, 720).map(|hit| hit.index),
-            Some(2),
-            "回到室内后中心射线应重新看见后墙"
+            pointer_to_pixel(pos2(580.0, 410.0), rect, 960, 720),
+            Some((480, 360))
+        );
+        assert_eq!(
+            pointer_to_pixel(pos2(1059.99, 769.99), rect, 960, 720),
+            Some((959, 719))
         );
     }
 
     #[test]
-    fn changing_the_camera_reanchors_the_next_zoom_at_the_new_view_center() {
-        let mut scene = crate::scene::library::find_builtin("cornell")
-            .expect("应有康奈尔盒")
-            .load();
-        let mut zoom_state = None;
-        let wheel_notch = (40.0 * WHEEL_ZOOM_PER_POINT).exp();
-        for _ in 0..3 {
-            assert!(zoom_at_view_center(
-                &mut scene,
-                960,
-                720,
-                wheel_notch,
-                &mut zoom_state
-            ));
-        }
-
-        // 模拟环绕 / 键盘飞行 / 撤销等“不是这次滚轮手势”的相机变化。
-        scene.camera.translate(Vec3::new(7.0, 0.0, -12.0));
-        let moved = scene.camera.clone();
-        let new_depth = view_focus_distance(&scene, 960, 720);
-        assert!(zoom_at_view_center(
-            &mut scene,
-            960,
-            720,
-            0.9,
-            &mut zoom_state
-        ));
-
-        let saved = zoom_state.expect("缩放后应保存新锚点");
-        let expected_anchor = moved.origin + moved.axes().forward * new_depth;
-        assert!(
-            (saved.anchor - expected_anchor).length() < 1.0e-3,
-            "相机被外部改变后，应以新的中心命中重新取锚点"
-        );
-        assert_eq!(saved.camera, scene.camera);
+    fn pointer_outside_the_image_is_rejected() {
+        let rect = Rect::from_min_size(pos2(100.0, 50.0), Vec2::new(960.0, 720.0));
+        assert_eq!(pointer_to_pixel(pos2(99.0, 60.0), rect, 960, 720), None);
+        assert_eq!(pointer_to_pixel(pos2(100.0, 49.0), rect, 960, 720), None);
+        assert_eq!(pointer_to_pixel(pos2(1060.0, 60.0), rect, 960, 720), None);
+        assert_eq!(pointer_to_pixel(pos2(500.0, 770.0), rect, 960, 720), None);
     }
 }
