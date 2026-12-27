@@ -21,7 +21,7 @@ use crate::rng::Rng;
 /// (r·cosφ, r·sinφ, z)
 /// ```
 ///
-/// 注意：结果方向本身是球面坐标，与场景无关；调用方再加上光源中心并乘半径。
+/// 注意：结果方向本身是球面坐标，与场景无关；调用方先乘半径，再加光源中心。
 pub fn sample_uniform_sphere(rng: &mut Rng) -> Vec3 {
     let u1 = rng.next_f32();
     let u2 = rng.next_f32();

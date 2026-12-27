@@ -22,8 +22,8 @@ pub const MIN_WINDOW_HEIGHT: f32 = 640.0;
 
 /// 纯计算：给定显示器逻辑尺寸，返回默认客户区逻辑尺寸。
 ///
-/// 常规尺寸下宽和高都正好是显示器的 [`DEFAULT_WINDOW_SCREEN_FRACTION`]；只有小屏幕
-/// 才会被最小可用尺寸托底（否则左右侧栏会挤坏）。未知/非法尺寸退回最小尺寸。
+/// 宽高先按显示器的 [`DEFAULT_WINDOW_SCREEN_FRACTION`] 计算并四舍五入到整数点；
+/// 结果不足最小可用尺寸时会被托底（否则左右侧栏会挤坏）。未知/非法尺寸退回最小尺寸。
 pub fn initial_inner_size(screen_width: f64, screen_height: f64) -> (f64, f64) {
     let usable = |value: f64| value.is_finite() && value > 0.0;
     if !usable(screen_width) || !usable(screen_height) {
@@ -111,12 +111,12 @@ pub fn apply_default_geometry(cc: &eframe::CreationContext<'_>) {
         )));
 
     log::info!(
-        "窗口已按显示器尺寸的 {:.0}% 居中打开：{:.0}×{:.0} 点（屏幕 {:.0}×{:.0} 点）",
-        DEFAULT_WINDOW_SCREEN_FRACTION * 100.0,
+        "窗口已居中打开：{:.0}×{:.0} 点（屏幕 {:.0}×{:.0} 点；目标比例为 {:.0}%，小屏会托底到最小尺寸）",
         inner_width,
         inner_height,
         screen_width,
-        screen_height
+        screen_height,
+        DEFAULT_WINDOW_SCREEN_FRACTION * 100.0
     );
 }
 

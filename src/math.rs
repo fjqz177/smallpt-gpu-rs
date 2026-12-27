@@ -8,7 +8,7 @@
 //! - **方向**：光线方向、法线；
 //! - **颜色**：RGB 辐射亮度（radiance）、材质反照率。
 //!
-//! 选 `Vec3` 与 `Vec3` 相乘时是**逐分量相乘**（`a * b`），因为着色器里最常见的
+//! 两个 `Vec3` 相乘时是**逐分量相乘**（`a * b`），因为着色器里最常见的
 //! 颜色调制就是「光线能量 × 物体颜色」。标量缩放写作 `v * 2.0`。
 
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
@@ -265,8 +265,11 @@ impl DivAssign<f32> for Vec3 {
 
 /// 一条射线：`origin + t * direction`，其中 `t > 0` 的部分才在「前方」。
 ///
-/// 约定 `direction` 是单位向量（相机生成光线、弹射反射/折射方向时都会归一化），
-/// 这样 `t` 就直接等于传播距离。
+/// 常规路径（相机、显式与经典模式）约定 `direction` 是单位向量（相机生成光线、
+/// 弹射反射/折射方向时都会归一化），这样 `t` 就直接等于传播距离。
+/// 例外是 smallpaint 绘画感模式：为复刻上游 bug，它会把 `normal + local` 这类
+/// 未归一化方向直接作为下一条射线，因此该模式下 `t` 不一定等于几何距离，
+/// smallpaint 求交器也刻意沿用「方向是单位向量」的错误假设。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
     pub origin: Vec3,

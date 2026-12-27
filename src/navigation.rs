@@ -223,7 +223,10 @@ impl NavigationController {
         self.wheel_group_idle = 0.0;
     }
 
-    /// 每帧推进一点点时间；连续滚轮空闲后自动结束这一组撤销。
+    /// 每帧累计一点空闲时间；连续滚轮空闲超过阈值后请求结束这一组撤销。
+    ///
+    /// 只累计调用方传入的帧 `dt`，不会读取墙钟时间；界面暂停重绘时该计时不会推进，
+    /// 因此不保证在无帧期间自动收口。
     pub fn tick(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
@@ -245,7 +248,9 @@ impl NavigationController {
         }
     }
 
-    /// 输入焦点离开视口/窗口失焦时调用：把当前按住键的手势结束掉。
+    /// 把当前按住的键手势结束掉。调用方在弹窗打开、输入框聚焦或按住 Ctrl/Alt
+    /// 等需要让路的分支里调用；当前没有窗口失焦事件直接调用本方法，失焦由输入
+    /// 状态清空（不再有动作）兜底。
     pub fn release_held_keys(&mut self) {
         if self.key_group_active {
             self.key_group_active = false;
@@ -399,7 +404,10 @@ impl NavigationController {
         true
     }
 
-    /// 强制结束某次手势但不恢复相机（用于场景被外部替换时）；不产生新撤销。
+    /// 强制结束某次鼠标拖动但不恢复相机（用于场景被外部替换时）。
+    ///
+    /// 只丢弃当前拖动；不会修改相机，也不会自动取消或收尾已经生成的显式历史分组。
+    /// 若调用方需要“不产生新撤销”，应在场景替换/同步前先处理对应分组。
     pub fn abandon_gesture(&mut self) {
         self.gesture = None;
     }

@@ -53,7 +53,8 @@
 //! - 一条光路最多处理 7 次表面交互（`depth = 0..=6`），之后直接返回；
 //! - **漫反射不掷俄罗斯轮盘赌**（原版为了 SIMT 效率删掉了它），
 //!   只有折射时的「反射还是透射」用菲涅耳概率做选择；
-//! - 漫反射命中时先做一次**直接光采样**（遍历所有发光球），颜色乘进路径吞吐量之后再加；
+//! - 漫反射命中时先做一次**直接光采样**（遍历所有发光图元：先球体，后 Quad），
+//!   颜色乘进路径吞吐量之后再加；
 //! - 发光只在「上一次是镜面弹射」时计入：相机直视光源、镜面反射看到光源、折射后看到光源；
 //!   漫反射命中发光体不加，因为它的贡献已由直接光采样覆盖。
 //!
@@ -83,7 +84,7 @@ pub const EPSILON: f32 = 0.01;
 /// Kevin Beason 原版 `smallpt.cpp` 在 `Sphere::intersect` 里写的自交阈值 `eps = 1e-4`。
 ///
 /// 经典模式必须用这个更小的阈值：巨型墙球相交处，贴着接缝的漫反射命中点离相邻墙只有
-/// 0.01 以下（实测约 0.008），用显式模式的 `EPSILON = 0.01` 会把真正的下一面墙当成
+/// 0.01 以下（典型样本约 0.0046～0.008），用显式模式的 `EPSILON = 0.01` 会把真正的下一面墙当成
 /// 自交丢掉，射线随后穿出房间命中室外灯球，在天花板与墙的交线上留下一条白缝。
 pub const CLASSIC_EPSILON: f32 = 1.0e-4;
 
@@ -112,16 +113,19 @@ pub const SMALLPAINT_MAX_HITS: u32 = 20;
 pub const SMALLPAINT_IOR: f32 = 1.9;
 /// smallpaint 自己的 `eps = 1e-4`（平面与球求交共用）。
 pub const SMALLPAINT_EPSILON: f32 = 1.0e-4;
-/// 半径不小于这个值的球体在 smallpaint 模式里按「房间平面」处理。
+/// 半径不小于这个值的球体在原生 smallpaint 模式里按「房间平面」处理。
 ///
 /// smallpaint 原作的墙是六个平面；内置
 /// `scenes/smallpaint.scn` 用半径 10000 的巨型球近似它们。若沿用原版「假设方向是
 /// 单位向量」的球面求交，巨型球并不会等价于平面（未归一化的方向会得到完全不同
-/// 的判别式）。因此 smallpaint 内核把半径 ≥ 1000 的球换成它的切平面来求交与取法线，
-/// 正好还原原版 `Plane::intersect` / `Plane::normal` 的语义。普通 smallpt 路径不使用
-/// 这条规则，仍走它们原本的球面求交。
+/// 的判别式）。因此原生 smallpaint 内核（`smallpaint_native`）把半径 ≥ 1000 的球
+/// 换成它的切平面来求交与取法线，正好还原原版 `Plane::intersect` / `Plane::normal`
+/// 的语义。smallpaint 兼容模式对巨型球改用高精度球面求交；普通 smallpt 路径仍走
+/// 它们原本的球面求交。
 pub const SMALLPAINT_PLANE_RADIUS: f32 = 1000.0;
-/// 原版每命中一次都把 `emission` 乘 2 直接加到结果里（没有吞吐量、也不门控）。
+/// 原版每命中一次都把 `emission` 乘 2 加到当前路径结果里；没有独立的发光门控，
+/// 但祖先漫反射权重仍会参与。本迭代实现等价地写成
+/// `total += weight * emission * 2`（`weight` 对应原版递归返回后乘上的权重）。
 pub const SMALLPAINT_EMISSION_SCALE: f32 = 2.0;
 /// 原版漫反射权重里的魔法系数：`cost * color * 0.1`。
 pub const SMALLPAINT_DIFFUSE_SCALE: f32 = 0.1;
@@ -297,8 +301,8 @@ pub fn intersect_quad(quad: &Quad, ray: &Ray) -> Option<f32> {
 ///
 /// 这里把和/积的舍入误差留在 `lo` 里（TwoSum / TwoProduct），等价于把关键
 /// 表达式以约 48 位尾数求值。WGSL 没有 f64，`shader.wgsl` 里有一份逐句对应的
-/// `Df` 实现；**只给 `tracer smallpt` 用**，显式光采样模式仍保留原版
-/// SmallptGPU 的 f32 语义。
+/// `Df` 实现；**供 `tracer smallpt` 以及 smallpaint 兼容模式对半径 ≥ 1000 球的
+/// 高精度球面求交使用**。显式光采样模式仍保留原版 SmallptGPU 的 f32 语义。
 #[derive(Clone, Copy, Debug)]
 struct Df {
     hi: f32,
@@ -317,7 +321,9 @@ impl Df {
     /// lo = e - (hi - s)`）；保持 (s, e) 这种未规范化（lazy）的表示，后续的
     /// df_add / df_mul 仍然按同一套公式参与计算。仅靠 lazy 还不够：WGSL 允许
     /// 实现重新结合浮点运算，`shader.wgsl` 的 `df_guard` 会把中间值异或一个
-    /// 编译期未知的 0（`globals._pad2`）来阻止补偿项被代数化简掉。
+    /// 编译期未知的 0 来阻止补偿项被代数化简掉。这个 0 由 binding 6 的只读存储槽
+    /// `df_zero_source` 提供，在路径开头读入 `var<private> df_zero`；不能放回
+    /// uniform padding（早期 `globals._pad2` 方案会偶发被驱动优化穿透，已废弃）。
     #[inline]
     fn add(self, other: Self) -> Self {
         let s = self.hi + other.hi;
@@ -362,7 +368,8 @@ fn refined_div(numerator: f32, denominator: f32) -> f32 {
 
 /// 与 [`intersect_sphere`] 相同的几何，但判别式用 float-float 计算；`epsilon` 是最近根下限。
 ///
-/// 这是经典 smallpt 语义专用：原版用 double，我们补回巨型球体上损失的精度。
+/// 它用于经典 smallpt 语义，以及 smallpaint 兼容模式的巨型球求交：原版用 double，
+/// 我们补回巨型球体上损失的精度。
 /// 普通求交用原版的 `eps = 1e-4`；从上一命中点出发时，上一颗球单独用 0.01 挡住
 /// f32 命中点量化造成的自交（见 [`CLASSIC_EPSILON`] 与 `intersect_scene_precise_guarded`）。
 #[inline]
@@ -437,7 +444,7 @@ pub fn intersect_scene_precise(scene: &Scene, ray: &Ray) -> Option<Hit> {
 /// 巨型墙球以 f32 坐标表示时，命中点 `ray.at(t)` 的坐标量化误差可达 0.004；若对所有球
 /// 都用原版的 1e-4，下一跳可能因这一点误差再次“命中”同一颗球（CPU 与 GPU 的舍入
 /// 方向还不同，会破坏对拍）。这里只对 `previous_hit` 保留显式模式的 0.01 自交保护，
-/// 其他球（例如接缝另一侧只隔着 0.008 的相邻墙）仍按原版 1e-4 正常命中。
+/// 其他图元（例如接缝另一侧只隔着约 0.0046～0.008 的相邻墙）仍按原版 1e-4 正常命中。
 ///
 /// 叠加 Quad 后仍按统一图元下标从大到小检查（先 Quad、后球体），严格 `<` 才替换，
 /// 与 GPU 的遍历顺序保持一致；没有 Quad 的旧场景行为逐位不变。
@@ -545,16 +552,19 @@ pub fn is_occluded(scene: &Scene, ray: &Ray, max_t: f32) -> bool {
 /// Le · (4π·r²) · wi · wo / distance²
 /// ```
 ///
-/// 其中 `4πr²` 是整颗球的表面积：在灯面上均匀选点，相当于对整片发光面积积分。
-/// 这个估计量与漫反射的 BRDF（`albedo/π`）和余弦项组合后，`π` 恰好被约掉，
-/// 所以这里不需要额外乘 `1/π`——和原版的做法一致。
+/// 其中 `4πr²` 是整颗球的表面积：在灯面上按面积均匀选点，PDF 为 `1/(4πr²)`。
+/// 这里沿用原版 SmallptGPU 的保真口径，直接计入 `4πr²`、没有额外乘 `1/π`。
+/// 如果严格按漫反射 BRDF `albedo/π` 与面积 PDF 推导，面积因子应为 `4r²`；
+/// 当前写法相对该推导多保留一个 `π`，这是刻意保留的原版特征，不是 π 抵消。
 ///
 /// 对每盏发光 Quad（双面发光）：
 ///
 /// 1. 消耗两次 `[0, 1)` 随机数 `(s, t)`，在参数平面上均匀取出点
 ///    `origin + s·u + t·v`；面积 PDF 为 `1 / |u × v|`；
 /// 2. `wo = |direction · unit_normal|`（双面都发光），`wi = direction · normal`；
-/// 3. 可见时贡献 `Le · area · wi · wo / distance²`，`π` 同样与 BRDF 约掉。
+/// 3. 可见时贡献 `Le · area · wi · wo / distance²`。与球灯相同，这里沿用显式
+///    光采样的保真口径，直接计入 `area`、没有额外乘 `1/π`；严格按 `albedo/π`
+///    与面积 PDF `1/area` 推导应为 `area/π`，当前同样多保留一个 `π`。
 ///
 /// # 随机数顺序
 ///
@@ -648,9 +658,10 @@ pub fn sample_lights(scene: &Scene, hit_point: Vec3, normal: Vec3, rng: &mut Rng
 ///
 /// 返回值是 RGB 三通道的**线性空间**辐射亮度，还没有做伽马校正或色调映射。
 /// 默认的 [`TracingMode::ExplicitLights`] 走 SmallptGPU 的显式光采样算法
-/// （`radiance_explicit_lights`）；[`TracingMode::ClassicSmallpt`] 走 Kevin Beason
-/// 原版 smallpt 的经典语义（`radiance_classic_smallpt`）。两者分别与 WGSL 的
-/// `radiance` / `radiance_classic` 对应。
+/// （`radiance_explicit_lights`，对应 WGSL `radiance`）；[`TracingMode::ClassicSmallpt`]
+/// 走 Kevin Beason 原版 smallpt 的经典语义（`radiance_classic_smallpt`，对应 WGSL
+/// `radiance_classic`）；[`TracingMode::SmallpaintPainterly`] 复刻绘画感 bug
+/// （`radiance_smallpaint_painterly`，对应 WGSL `radiance_smallpaint`）。
 pub fn radiance(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec3 {
     match scene.tracing_mode {
         TracingMode::ExplicitLights => radiance_explicit_lights(scene, start_ray, rng),
@@ -710,7 +721,7 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
                 // 光线能量乘上表面颜色；之后不管直接光还是间接光都用新的吞吐量。
                 throughput *= surface.color();
 
-                // 1) 直接光采样：连向所有发光球，降低「等随机弹射恰好撞到灯」的噪声。
+                // 1) 直接光采样：连向所有发光图元（先球体，后 Quad），降低「等随机弹射恰好撞到灯」的噪声。
                 let direct = sample_lights(scene, hit_point, nl, rng);
                 total += throughput * direct;
 
@@ -758,8 +769,8 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
                     let fresnel = r0 + (1.0 - r0) * c.powi(5);
                     let transmittance = 1.0 - fresnel;
 
-                    // 原版用「反射概率 P = 0.25 + 0.5·Re」做俄罗斯轮盘赌，
-                    // 选中的分支除以对应概率，保证期望值不变。
+                    // SmallptGPU 原版在显式模式下用「反射概率 P = 0.25 + 0.5·Re」
+                    // 做俄罗斯轮盘赌，选中的分支除以对应概率，保证期望值不变。
                     let p_reflect = 0.25 + 0.5 * fresnel;
                     let reflect_weight = fresnel / p_reflect;
                     let transmit_weight = transmittance / (1.0 - p_reflect);
@@ -789,12 +800,16 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
 ///   的概率继续并令 `f /= p`，否则返回当前表面的 `throughput * emission`；
 /// - 因此没有 [`MAX_DEPTH`] 的硬截断，路径可以继续很多次（只要轮盘让它活下来）。
 ///
-/// 原版在玻璃且 `depth ≤ 2` 时会把反射、透射两条分支都求出来加权相加；这里不用递归或
-/// 分支栈，仍对每次玻璃命中抽一次随机数选一条分支。原版的「按 `P = 0.25 + 0.5·Re`
-/// 选分支、除以 P」虽然期望相同，但在 `overlap` 这种镜面球与玻璃反复相交的场景里，
-/// 近法线透射的权重是 1.315，反复透射后少数样本的权重指数增长，形成长期不消退的
-/// 萤火虫。经典 smallpt 语义改用真实的菲涅耳反射率 `Re` 作为反射概率，两分支权重
-/// 都等于 1：期望不变，玻璃分支不再贡献额外权重方差。显式光采样模式仍保留原版 P 公式。
+/// 上游 smallpt.cpp 的玻璃分支按 `++depth` 区分：`depth ≤ 2` 同时计算反射、透射
+/// 两条分支，并按菲涅耳反射率 `Re` 与透射率 `Tr` 加权求和（不抽随机数）；`depth > 2`
+/// 才以 `P = 0.25 + 0.5·Re` 掷一次轮盘，并分别用 `Re/P`、`Tr/(1-P)` 补偿权重。
+/// 本实现不区分这两档：每次玻璃命中都抽一次随机数，以真实菲涅耳反射率
+/// `clamp(Re, 0, 1)` 作为概率选一条分支，两分支权重都等于 1。这样与上游各深度的
+/// 估计器期望相同：相对上游浅层的双分支求和，它用一次重要性采样替代双分支展开
+/// （少了重复追踪，但多一次选择方差）；相对上游深层的 P 轮盘，它消除了
+/// `Re/P`、`Tr/(1-P)` 的额外权重方差，避免 `overlap` 中近法线透射权重反复放大
+/// 形成的长尾萤火虫。显式 SmallptGPU 模式则在所有深度都使用 P 轮盘并补偿权重，
+/// 不是“只复刻了原版浅层”。
 ///
 /// 随机数消耗顺序与 WGSL 版本严格一致：`depth > 5` 先抽一次轮盘，DIFF 抽两次，
 /// 玻璃在 `cos2t >= 0` 时抽一次选分支，SPEC 不抽。`extraScenes` 的八个场景用
@@ -891,13 +906,16 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
 /// 2. **没有把半球样本转进法线坐标系**：`direction = normal + local`，直接相加；
 ///    也不归一化。小球的法线朝外、墙面巨型球的法线朝房间里，方向分布会随法线方向
 ///    扭曲成彩色笔触；后续的余弦权重、反射和折射都会继承这个偏差。
-/// 3. **不使用直接光采样**：命中发光球时直接加 `emission * 2`（递归的每一层都加），
-///    光路还会继续弹射；镜面不乘物体颜色、玻璃永远只折射、没有菲涅耳选择。
+/// 3. **不使用直接光采样**：命中发光图元时累加 `weight * emission * 2`（递归的
+///    每一层都加，`weight` 保留祖先漫反射权重），光路还会继续弹射；镜面不乘物体颜色、
+///    玻璃永远只折射、没有菲涅耳选择。
 /// 4. **硬深度 20**（原版 `if (depth >= 20) return`）；没有俄罗斯轮盘。
 ///
 /// 权重 `weight` 是把原版递归改成迭代后的等价物：漫反射分支乘 `cost * color * 0.1`，
-/// 镜面/折射分支保持权重不变。和原版一样，数值最终除以 [`SMALLPAINT_DISPLAY_DIVISOR`]，
-/// 让默认的显示管线可以直接使用；把 Gamma 设为 1.0 时与原作直接写 PPM 的观感一致。
+/// 镜面/折射分支保持权重不变。原生 smallpaint 的数值最终除以
+/// [`SMALLPAINT_DISPLAY_DIVISOR`]，让默认显示管线可以直接使用；兼容模式不除 255，
+/// 改为乘 `smallpaint_compat_scale`。把 Gamma 设为 1.0 并使用 Clamp 色调映射时，
+/// 原生场景与原作直接写 PPM 的观感一致。
 ///
 /// 原版逐线程持久的 Halton 状态会受 OpenMP 调度影响；本实现在每个样本开头只消耗
 /// `rng.next_u32()` 作为 Halton 起始下标，之后不再消耗随机数，CPU/GPU 的消耗顺序一致。
@@ -1050,8 +1068,9 @@ fn smallpaint_intersect_plane(sphere: &Sphere, ray: &Ray) -> Option<f32> {
 }
 
 /// smallpaint 版的最近命中：**从前往后**遍历（原版 `for x=0..size` + 严格小于，tie 取小下标），
-/// 大球用平面近似、小球用原版那套单位方向的球面求交。随后再正序检查 Quad（统一图元
-/// 下标更大），使用标准射线-平行四边形求交；旧场景没有 Quad 时顺序完全不变。
+/// 原生 smallpaint 的大球用切平面近似，兼容模式的大球用高精度球面求交，小球用原版
+/// 那套单位方向的球面求交。随后再正序检查 Quad（统一图元下标更大），使用标准
+/// 射线-平行四边形求交；旧场景没有 Quad 时顺序完全不变。
 fn smallpaint_intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
     let mut best_t = 1.0e20_f32;
     let mut best_index = None;
@@ -1122,8 +1141,8 @@ fn classic_pixel_jitter(sample_index: u32, rng: &mut Rng) -> (f32, f32) {
     ((sx + 0.5 + dx) * 0.5 - 0.5, (sy + 0.5 + dy) * 0.5 - 0.5)
 }
 
-/// 一个样本属于哪个累积槽：显式模式只有一个槽；经典模式按 `sample_index % 4`
-/// 轮流进入 2×2 子像素槽。和 [`classic_subpixel`] 必须一致。
+/// 一个样本属于哪个累积槽：非经典模式（显式与 smallpaint）只有一个槽；经典模式按
+/// `sample_index % 4` 轮流进入 2×2 子像素槽。和 [`classic_subpixel`] 必须一致。
 fn sample_slot(tracing_mode: TracingMode, sample_index: u32) -> usize {
     if tracing_mode == TracingMode::ClassicSmallpt {
         classic_subpixel(sample_index) as usize
@@ -1138,9 +1157,12 @@ fn sample_slot(tracing_mode: TracingMode, sample_index: u32) -> usize {
 ///
 /// 1. `pixel_index = y * width + x`；
 /// 2. 用 `seed_for_pixel(seed, pixel_index, sample_index)` 初始化本样本的 `Rng`；
-/// 3. 显式模式先取两次 `next_signed()` 作为均匀抖动；经典模式改用两次随机数做
-///    `tent_jitter()`，再按 `sample_index % 4` 放进 2×2 子像素的对应中心；
-/// 4. 之后的随机数全部交给 [`radiance`] 的弹射/采样流程。
+/// 3. 非经典模式先取两次 `next_signed()` 作为均匀抖动：显式模式随即进入 `radiance`；
+///    smallpaint 模式在 `radiance_smallpaint_painterly` 开头再消耗一次 `next_u32()`
+///    作为 Halton 起始下标，之后不再消耗随机数；
+/// 4. 经典模式改用两次随机数做 `tent_jitter()`，再按 `sample_index % 4` 放进 2×2
+///    子像素的对应中心；
+/// 5. 之后的随机数全部交给 [`radiance`] 的弹射/采样流程。
 ///
 /// 这个顺序是 CPU 与 GPU 能逐样本对照的基础，改任何一步都要同步改 `shader.wgsl`。
 pub fn sample_pixel_radiance(
@@ -1167,7 +1189,8 @@ pub fn sample_pixel_radiance(
 
 /// 每个像素的累积数据：四个子像素槽各自保存辐射亮度总和与路径数。
 ///
-/// 显式模式只使用槽 0；经典 smallpt 模式四个槽都用。把槽分开，才能在显示时
+/// 非经典模式（显式与 smallpaint）只使用槽 0；经典 smallpt 模式四个槽都用。
+/// 把槽分开，才能在显示时
 /// 还原原版「每个子像素先 clamp 到 `[0, 1]`、再平均」的抗锯齿语义。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PixelSlots {
@@ -1222,7 +1245,8 @@ impl PixelSlots {
 /// 用 CPU 参考实现完整渲染一张图，返回**逐像素的平均线性辐射亮度**（行优先、左上角原点）。
 ///
 /// 这是「把每个样本估计加起来再除以样本数」的最朴素累积方式，**不做**经典模式的
-/// 子像素 clamp；GPU 版 `read_accumulation()` 返回同样口径的原始平均，供对拍与教学用。
+/// 子像素 clamp；GPU 版 `read_accumulation()` 返回同样口径的总和与计数
+/// （`xyz / w` 即原始平均），供对拍与教学用。
 /// 需要和屏幕显示一致的线性结果（含 2×2 子像素 clamp）时用
 /// [`render_reference_display`] 或 [`render_reference_parallel_display`]。
 ///
@@ -1624,7 +1648,8 @@ mod tests {
     fn precise_classic_intersection_repairs_huge_sphere_cancellation() {
         // sky 的 grnd 是半径 100000 的巨型球。这条像素 (80,366) 的中心射线在
         // 地平线附近掠过它：朴素 f32 判别式三个 ~1e10 的项相减后只剩 8.9e4，
-        // 交点距离从 2810.51 偏成 2813.34（约 0.1%）。float-float 结果应回到 f64。
+        // 交点距离的 f64 参考为 2816.2294，f32 朴素公式得到 2814.4236（偏约
+        // 0.064%），float-float 得到 2816.2295。float-float 结果应回到 f64。
         let scene = crate::scene::library::find_builtin("sky")
             .expect("sky 应存在")
             .load();
@@ -1851,7 +1876,7 @@ mod tests {
 
     #[test]
     fn direct_light_sampling_contributes_for_a_visible_sphere_light() {
-        // 彩色漫反射球在原点，上方悬着一颗白色发光球；从正上方看漫反射球顶点。
+        // 白色漫反射球在原点，上方悬着一颗白色发光球；从正上方看漫反射球顶点。
         let diffuse = unit_sphere(Vec3::ZERO);
         let light = Sphere {
             center: Vec3::new(0.0, 4.0, 0.0),
@@ -1959,7 +1984,8 @@ mod tests {
     #[test]
     fn parallel_reference_matches_single_threaded_bit_for_bit() {
         let scene = default_scene().load();
-        // 37 行是质数：无论机器有几个线程，行分片的边界都不会整除，最后一块总是更短。
+        // 37 行是质数，便于覆盖多数线程数下除不尽、最后一块更短的行分片；若线程数
+        // 恰为 37 或退回单线程，分块同样应正确。
         let (width, height, samples, seed) = (48_u32, 37_u32, 3_u32, 2026_u32);
         let started = std::time::Instant::now();
         let single = render_reference(&scene, width, height, samples, seed);
@@ -2088,7 +2114,7 @@ mod tests {
         // overlap 的镜面球 + 玻璃球 + 内部灯会让同一路径穿过玻璃几十次。若经典模式仍用
         // P = 0.25 + 0.5·Re，近法线透射权重 1.315 会反复相乘；这个采样点在旧实现下
         // （seed 2026、20_000 样本）的标准差约 1.2495、最大 luma 41.84。
-        // 改成真实菲涅耳率 F 选分支、权重 1 后应降到约 0.6522 / 5.36。
+        // 改成真实菲涅耳率 F 选分支、权重 1 后实测 mean=0.1590、sd=0.6552、max=5.363。
         let scene = crate::scene::library::find_builtin("overlap")
             .expect("overlap 应存在")
             .load();

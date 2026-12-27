@@ -1,4 +1,4 @@
-//! 右侧栏：渲染控制、分辨率、色调映射、相机、统计与高级选项。
+//! 右侧栏：渲染控制、路径追踪器、分辨率、显示与色调映射、统计、相机与高级选项。
 
 use eframe::egui::{self, RichText, Ui};
 
@@ -34,8 +34,13 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
 }
 
 /// 三条路径追踪语义的切换区。之前 `tracer` 只能写在 `.scn` 头部；现在可以从界面上
-/// 即时切换（仍然只是改 `scene.tracing_mode`，由统一的 `history.track` / `sync_after_ui`
-/// 负责上传与清空累积）。这同时是体验 smallpaint 绘画感 bug 的入口。
+/// 即时切换：设置 `scene.tracing_mode`，普通场景每次切入 smallpaint 绘画感还会同步用
+/// CPU 低分辨率预采样重算并写回 `scene.smallpaint_compat_scale`，之后由统一的
+/// `history.track` / `sync_after_ui` 负责上传与清空累积。这同时是体验 smallpaint
+/// 绘画感 bug 的入口。
+///
+/// 这些按钮直接调用 `SmallptApp::set_tracing_mode`（「适配亮度」按钮调用
+/// `fit_smallpaint_compat_scale`），是 UI 直接调用应用方法的显式例外，不经 `Action`。
 fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     widgets::section_title(ui, "路径追踪器");
     app.layout_rects.smallpaint_scene_button = None;
@@ -79,7 +84,7 @@ fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
     if app.scene.smallpaint_native {
         widgets::hint(
             ui,
-            "这是原版 smallpaint 的原生场景（0–255 材质 + 0.0001 半径点光源），只适配 smallpaint 追踪器；切到显式光采样或原版 smallpt 会几乎全黑且极慢。要对比，请先选择普通 smallpt 场景。",
+            "这是原版 smallpaint 的原生场景（0–255 材质 + 0.0001 半径点光源），只适配 smallpaint 追踪器，所以显式光采样与原版 smallpt 按钮被禁用：强行使用会让画面几乎全黑且极慢。要对比，请先选择普通 smallpt 场景。",
         );
     } else {
         widgets::hint(ui, app.scene.tracing_mode.description());
@@ -129,7 +134,7 @@ fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
     } else {
         widgets::hint(
             ui,
-            "切换只改变当前场景的追踪语义并从头采样，可以用 Ctrl+Z 撤销。",
+            "切换会改当前场景的追踪语义；普通场景切入 smallpaint 时还会同步重算亮度倍率。追踪语义或倍率变化都会从头采样，可用 Ctrl+Z 撤销。",
         );
     }
 }
@@ -437,7 +442,10 @@ fn statistics_section(app: &SmallptApp, ui: &mut Ui) {
                 &format!("{} × {} · {}", width, height, widgets::thousands(pixels)),
             );
         });
-    widgets::hint(ui, "吞吐 = 每像素样本数 × 像素总数 ÷ GPU 渲染耗时。");
+    widgets::hint(
+        ui,
+        "吞吐 = 每像素样本数 × 像素总数 ÷ 实测批次耗时（含提交与同步等待，不含界面绘制与暂停时间）。",
+    );
 }
 
 fn stat_row(ui: &mut Ui, label: &str, value: &str) {
@@ -457,7 +465,10 @@ fn advanced_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>
                     actions.push(Action::RerollSeed);
                 }
             });
-            widgets::hint(ui, "同一种子 + 场景 + 分辨率可复现同一张图；改种子会重新采样。");
+            widgets::hint(
+                ui,
+                "同一种子 + 场景 + 分辨率 + 相同采样数与显示设置可复现同一张图；改种子会重新采样。",
+            );
             ui.add(
                 egui::Slider::new(&mut app.settings.frame_budget_ms, 4.0..=33.0)
                     .text("帧预算")

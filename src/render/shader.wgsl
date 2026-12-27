@@ -257,8 +257,9 @@ fn intersect_quad(quad: GpuQuad, origin: vec3<f32>, direction: vec3<f32>, epsilo
 // 的巨型球，f32 的 b*b - dot(op,op) + r*r 三个 ~1e10 的数相减会丢掉大量有效位，
 // 让掠射光线的根偏掉千分之几（sky 的地面会系统性少蓝约 4/255）。
 // 这里的 Df 用 hi+lo 两个 f32 保存约 48 位尾数，与 src/render/cpu.rs 的 Df
-// 逐句对应；只给 tracer smallpt 的 intersect_scene_precise 使用，显式光采样
-// 模式仍是原版 SmallptGPU 的 f32 语义。
+// 逐句对应；用于 tracer smallpt 的 intersect_scene_precise，以及 smallpaint 兼容
+// 模式对半径 ≥ 1000 球的高精度球面求交。显式光采样模式仍是原版 SmallptGPU 的
+// f32 语义。
 // ----------------------------------------------------------------------------
 
 struct Df {
@@ -313,7 +314,6 @@ fn df_sq(a: Df) -> Df {
     return Df(p, e);
 }
 
-// 与 intersect_sphere 同样的几何与 EPSILON 约定，只把判别式换成 float-float。
 fn refined_div(numerator: f32, denominator: f32) -> f32 {
     // WGSL 的 f32 除法只保证约 2.5 ULP 误差（NVIDIA 上实测会与 CPU 的 IEEE
     // 除法差 1 ULP，足以让同种子 CPU/GPU 对拍走上不同路径）。用一次 FMA
@@ -323,6 +323,8 @@ fn refined_div(numerator: f32, denominator: f32) -> f32 {
     return quotient + residual / denominator;
 }
 
+// 与 intersect_sphere 同样的几何；判别式用 float-float，epsilon 由调用方传入
+// （经典普通图元用 CLASSIC_EPSILON，上一命中图元用 EPSILON）。未命中返回 0.0。
 fn intersect_sphere_precise(
     center: vec3<f32>,
     radius: f32,
@@ -419,8 +421,9 @@ fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function
 }
 
 // 经典 smallpt 专用的 intersect_scene：遍历、tie-break 都不变，只换求交函数。
-// previous_hit 是当前射线刚离开的球；只对它使用 0.01 自交保护，其它球（例如接缝
-// 另一侧只隔 0.008 的相邻墙）用原版 1e-4。与 cpu.rs 的 guarded 版本逐句对应。
+// previous_hit 是当前射线刚离开的图元（球体或 Quad）；只对它使用 0.01 自交保护，
+// 其它图元（例如接缝另一侧只隔着约 0.0046～0.008 的相邻墙）用原版 1e-4。
+// 与 cpu.rs 的 guarded 版本逐句对应。
 fn intersect_scene_precise(
     origin: vec3<f32>,
     direction: vec3<f32>,
@@ -499,6 +502,8 @@ fn smallpaint_intersect_sphere(
 
 // 半径 >= 1000 的「房间球」按它的切平面求交：n = -normalize(center)、
 // 平面方程 n·p + (|center| - radius) = 0。与 cpu.rs 的 smallpaint_intersect_plane 一致。
+// 仅原生 smallpaint 使用；兼容模式的大球在 smallpaint_intersect_scene 中走
+// intersect_sphere_precise。
 fn smallpaint_intersect_plane(
     center: vec3<f32>,
     radius: f32,
@@ -521,8 +526,9 @@ fn smallpaint_intersect_plane(
     return 0.0;
 }
 
-// smallpaint 的最近命中：从前往后遍历（tie 取小下标），大球用平面近似、小球用
-// 原版的单位方向假设求交；随后正序检查 Quad（统一图元下标更大），用标准求交。
+// smallpaint 的最近命中：从前往后遍历（tie 取小下标）。原生 smallpaint 的大球用
+// 切平面近似，兼容模式的大球用高精度球面求交；小球用原版的单位方向假设求交。
+// 随后正序检查 Quad（统一图元下标更大），用标准求交。
 // 与 cpu.rs 的 smallpaint_intersect_scene 一致。
 fn smallpaint_intersect_scene(
     origin: vec3<f32>,
@@ -798,9 +804,12 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
 // Kevin Beason 原版 smallpt 的路径追踪语义（与 cpu.rs 的 radiance_classic_smallpt 对应）。
 // 和上面的 `radiance` 不同：不做直接光采样；发光不按上一次弹射类型门控、且不乘余弦；
 // 漫反射只做余弦半球弹射；超过 5 次弹射后用俄罗斯轮盘决定是否继续。
-// 原版在浅层玻璃处同时求反射+透射两条分支；这里与显式模式一样随机选一条，但经典模式
-// 用真实菲涅耳反射率 F 作概率、两分支权重都为 1（原版 P=0.25+0.5F 会在反复透射时
-// 放大样本权重，造成 overlap 这类场景的长尾萤火虫）。随机数消耗顺序与 CPU 严格一致。
+// 上游 smallpt.cpp 在玻璃 `depth <= 2` 时同时求反射+透射并按 Re/Tr 加权求和，
+// `depth > 2` 才用 P=0.25+0.5F 轮盘并以 Re/P、Tr/(1-P) 补偿。这里经典模式不区分
+// 深度：每次玻璃命中用真实菲涅耳反射率 F 作概率随机选一条分支、两分支权重都为 1；
+// 与上游各深度估计器期望相同（浅层相对双分支求和少一次展开但多一次选择方差，
+// 深层则消除了 Re/P、Tr/(1-P) 的权重方差与 overlap 中反复透射的长尾萤火虫）。
+// 显式模式在所有深度使用 P 公式并补偿权重。随机数消耗顺序与 CPU 严格一致。
 fn radiance_classic(
     start_origin: vec3<f32>,
     start_direction: vec3<f32>,
@@ -896,11 +905,12 @@ fn radiance_classic(
                 let c4 = c2 * c2;
                 let fresnel = r0 + (1.0 - r0) * (c4 * c);
 
-                // 经典 smallpt 场景会在玻璃与镜面球之间弹射很多次。反射概率若仍取
-                // 原版的 0.25 + 0.5·F，透射权重在近法线入射时是 1.315 > 1；反复透射
+                // 经典 smallpt 场景会在玻璃与镜面球之间弹射很多次。若仍取上游深层
+                // 的 P = 0.25 + 0.5·F，透射权重在近法线入射时是 1.315 > 1；反复透射
                 // 会使极少数样本的权重指数增长（与俄罗斯轮盘叠加后形成萤火虫）。
-                // 直接用真实的菲涅耳反射率 F 选分支、并给两分支权重 1，期望值不变，
-                // 且能把这种高方差权重压掉。显式 SmallptGPU 语义仍保留原版 P 公式。
+                // 这里对所有深度都用真实菲涅耳反射率 F 选分支、并给两分支权重 1：
+                // 与上游浅层双分支求和及深层 P 轮盘的期望都相同（浅层多一次选择方差，
+                // 深层压掉高方差权重）。显式 SmallptGPU 模式仍在所有深度使用 P 公式。
                 let p_reflect = clamp(fresnel, 0.0, 1.0);
 
                 if (rng_next_f32(rng) < p_reflect) {
@@ -922,7 +932,8 @@ fn radiance_classic(
 // radiance_smallpaint_painterly 逐句对应。刻意复刻：
 //   * base-2 Halton 的两个维度相同（u1 == u2，永远在同一条对角线上）；
 //   * 半球样本直接加世界法线（不旋转进正交基）且不归一化；
-//   * 不采样光源、命中发光就加 emission*2、镜面不染 color、玻璃没有菲涅耳；
+//   * 不采样光源；命中发光图元就累加 weight * emission * 2（weight 保留祖先漫反射
+//     权重），镜面不染 color、玻璃没有菲涅耳；
 //   * 硬上限 20 次表面命中。
 // 这是对上游 smallpaint 的衍生实现，许可见 LICENSES/README.md（MITNC-1.0）。
 fn radiance_smallpaint(
@@ -985,6 +996,7 @@ fn radiance_smallpaint(
             normal = normalize(cross(quad.edge_u, quad.edge_v));
         }
 
+        // 原版递归返回时会乘上祖先漫反射权重；迭代写法在当前层用 weight 乘 emission*2。
         total = total + weight * object_emission * SMALLPAINT_EMISSION_SCALE;
 
         if (object_material == 0u) {
@@ -1105,7 +1117,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             accumulation[slot] = vec4<f32>(accum.xyz + color, accum.w + 1.0);
         }
     } else {
-        // 显式 SmallptGPU 语义：每像素一个累积槽，先均匀抖动再进入路径追踪。
+        // 非经典模式（显式与 smallpaint）：每像素一个累积槽，先均匀抖动再进入路径追踪。
         var accum = accumulation[pixel_index];
         for (var k: u32 = 0u; k < globals.samples_to_add; k = k + 1u) {
             let sample_index = globals.sample_index + k;

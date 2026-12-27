@@ -4,7 +4,7 @@
 //! 但显示器期待的是经过伽马编码的 sRGB 数值。如果直接把线性值乘 255，
 //! 暗部会显得过暗——这就是原版最后一步 `pow(clamp(c, 0, 1), 1/2.2)` 存在的原因。
 //!
-//! 本项目默认的 [`ToneMap::Clamp`] + `gamma = 2.2` 与原版逐像素等价；
+//! 本项目默认的 [`ToneMap::Clamp`] + `gamma = 2.2`（`EV = 0`）与原版逐像素等价；
 //! 另外提供两种常见的电影感色调映射，只是**显示变换**，不会改动采样结果或累积缓冲。
 //! 切换色调映射无需重新采样：GPU 的 `present` 入口会用同一份累积缓冲重新出图。
 
@@ -19,7 +19,8 @@ pub const DEFAULT_EXPOSURE_EV: f32 = 0.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ToneMap {
-    /// 原版做法：把线性值钳制到 `[0, 1]`，再乘曝光并做伽马编码。
+    /// 原版做法：先压掉负值并按 EV 曝光（乘 `2^EV`），再把映射结果钳制到 `[0, 1]`，
+    /// 最后做伽马编码；默认 `EV = 0` 时与原版先截断后伽马等价。
     #[default]
     Clamp = 0,
     /// Reinhard：`x / (1 + x)`，让高光平缓滚降、不容易整片死白。
@@ -60,7 +61,7 @@ impl ToneMap {
     /// 给界面用的简短说明。
     pub const fn description(self) -> &'static str {
         match self {
-            ToneMap::Clamp => "直接截断超过 1 的亮度，与原版 C++/Python 的观感一致",
+            ToneMap::Clamp => "曝光后直接截断超过 1 的亮度，EV = 0 时与原版 C++/Python 的观感一致",
             ToneMap::Reinhard => "x / (1 + x)，高光更柔和，亮部细节更多",
             ToneMap::Aces => "Krzysztof Narkowicz 的 ACES 拟合，对比更强、更有胶片感",
         }

@@ -17,23 +17,25 @@ use eframe::egui::{
 use crate::scene::Material;
 
 // ---------- 字号尺度 ----------
-// 整个界面只用这六档，面板里不再随手写 11.0 / 12.5 / 13.5 这样的数字：
-// 早先 66 处 `.size(..)` 用了 11 种字号，相邻两档只差 0.5，看起来像不一致而不是层次。
-// `install()` 里登记的 TextStyle 也用同一组数字，默认标签与显式标注的标签才会对齐。
+// 正文/界面常驻文字使用下面六档主字号，方便维持层次，面板里尽量引用常量而不是
+// 随手写裸数字。等宽文本、日志行与快捷键键帽另有专用尺寸例外：Monospace TextStyle
+// 为 SMALL + 0.5（12.5），HUD chip 为 12.0，键帽与日志行使用 11.5。
+// `install()` 里登记的 TextStyle 映射为：Heading → DISPLAY、Body/Button → EMPHASIS、
+// Small → CAPTION、Monospace → SMALL + 0.5；默认标签与显式标注的字号并不完全相同。
 
 /// 字号尺度的命名常量（逻辑点）。
 pub mod font {
-    /// 状态栏、底栏提示、键帽旁的连接符。
+    /// 状态栏、底栏提示、表单辅助说明、胶囊标签与键帽旁的连接符。
     pub const CAPTION: f32 = 11.0;
-    /// 次要说明、筛选项、列表行、表单里的辅助文字。
+    /// 列表行、表单标签、筛选项、普通说明与关于窗口正文。
     pub const SMALL: f32 = 12.0;
-    /// 正文、表单标签、卡片标题、菜单项。
+    /// 显式标注的正文、按钮/对话框内的小标题；默认 `TextStyle::Body` 用 `EMPHASIS`。
     pub const BODY: f32 = 13.0;
-    /// 主按钮、弹窗正文、空状态提示。
+    /// 主按钮、默认正文/按钮（`TextStyle::Body` / `Button`）、面板小节标题、空状态提示。
     pub const EMPHASIS: f32 = 14.0;
-    /// 面板小节标题、弹窗标题、关于窗口的名字。
+    /// 顶栏品牌、场景标题、帮助/日志/CPU 预览标题；关于窗口的主标题用 `DISPLAY`。
     pub const TITLE: f32 = 18.0;
-    /// 关于窗口的大标题。
+    /// 关于窗口主标题，以及 `TextStyle::Heading`。
     pub const DISPLAY: f32 = 22.0;
 }
 
@@ -142,7 +144,8 @@ pub fn install(ctx: &egui::Context) {
 
     // ---------- 字体与字号 ----------
     // 拉丁字符使用 egui 自带的干净无衬线字体；中文由 eframe 的系统字体回退补齐。
-    // 字号与上面的 `font` 尺度一致。
+    // 主字号引用上面的 `font` 常量；默认 TextStyle 的映射为：Heading → DISPLAY、
+    // Body/Button → EMPHASIS、Small → CAPTION、Monospace → SMALL + 0.5（专用例外）。
     style.text_styles.insert(
         TextStyle::Heading,
         FontId::new(font::DISPLAY, FontFamily::Proportional),

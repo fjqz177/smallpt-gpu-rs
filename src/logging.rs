@@ -4,9 +4,10 @@
 //! - 一个全局 [`Log`] 实现把记录写入最多 [`MAX_ENTRIES`] 条的环形缓冲，
 //!   「帮助 → 运行日志…」窗口每帧取 [`snapshot`]：缓冲没变时拿到的是同一份 `Arc`，
 //!   不再逐帧克隆条目；
-//! - 仍可通过 `RUST_LOG` 过滤模块与级别（默认 `info`），旧的调试习惯不用改；
-//! - 不向 stdout / stderr 写任何东西，release 版因此可以以 Windows GUI 子系统
-//!   启动，不会附带一个控制台窗口。
+//! - 仍可通过 `RUST_LOG` 过滤模块与级别（默认本项目 `info`、第三方 `warn`/`error`），
+//!   旧的调试习惯不用改；
+//! - 不向 stdout / stderr 写任何东西；Windows 构建因此以 GUI 子系统启动，
+//!   不会附带一个控制台窗口。
 //!
 //! 唯一的例外是 [`append_fatal_log`]：启动失败或 panic 时窗口可能根本没起来，
 //! 这时把错误追加写到系统临时目录，让用户有东西可以反馈。
@@ -126,9 +127,9 @@ fn full_local_time() -> String {
 
 /// 把一条致命错误**追加**写到系统临时目录的 `smallpt-gpu-rs-error.log`，返回写到的路径。
 ///
-/// 运行日志刻意只在内存里；但 release 版是无控制台的 GUI 子系统，窗口没起来时
-/// 界面日志也看不到——这是用户唯一能把错误带出来反馈的通道。写失败只意味着
-/// 没有日志文件（返回 `None`），调用方仍应弹窗提示。
+/// 常规运行日志刻意只在内存里；但 Windows 构建无控制台，窗口没起来时界面日志
+/// 也看不到——这是用户唯一能把错误带出来反馈的通道。写失败只意味着没有日志文件
+/// （返回 `None`），调用方仍应弹窗提示。
 pub fn append_fatal_log(message: &str) -> Option<PathBuf> {
     let path = std::env::temp_dir().join(FATAL_LOG_FILE_NAME);
     let mut file = OpenOptions::new()

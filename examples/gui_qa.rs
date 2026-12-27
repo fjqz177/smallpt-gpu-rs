@@ -4,8 +4,9 @@
 //! - 点击位置从上一帧的布局矩形推导（视口图片矩形、页签按钮、场景卡片），
 //!   由 `SmallptApp::qa_layout` / `qa_sphere_screen_position` 提供。面板宽度、字号或
 //!   窗口尺寸变化后不需要同步维护坐标；
-//! - 每一步注入事件后都用 `SmallptApp::qa_snapshot` **断言状态**（选中了哪颗球、
-//!   相机是否回到拖动前、弹窗开没开……），布局一变就立刻 panic，而不是靠人眼看 18 张 PNG。
+//! - 在关键状态节点后使用 `SmallptApp::qa_snapshot` **断言状态**（选中了哪颗球、
+//!   相机是否回到拖动前、弹窗开没开……），断言失败即 panic；其余步骤靠 20 张 PNG
+//!   截图人工核对（不代表每个注入事件后都有状态断言）。
 //!
 //! 运行：`cargo run --release --example gui_qa`，退出码非零即有断言失败。
 
@@ -183,7 +184,7 @@ fn check(condition: bool, frame: u32, what: &str) {
     }
 }
 
-/// 两个方向向量是否一致（平移会同时移动起点与注视点，差 1 ulp 也算一致）。
+/// 两个方向向量是否一致（平移不应改变朝向；这里允许 1e-5 的浮点容差）。
 fn same_direction(a: smallpt_gpu_rs::math::Vec3, b: smallpt_gpu_rs::math::Vec3) -> bool {
     (a - b).length() < 1.0e-5
 }
@@ -428,7 +429,7 @@ impl eframe::App for QaApp {
         tap_with_modifiers(events, frame, 156, Key::B, Modifiers::COMMAND);
         tap(events, frame, 163, egui::Key::Space);
 
-        // 左键点击镜面球：把球心投影到上一帧的图片矩形，点在球心正上方。
+        // 左键点击镜面球：把球心投影到上一帧的图片矩形，点在球心投影位置。
         if let Some(index) = self.inner.qa_first_specular_sphere()
             && let Some(pos) = self.inner.qa_sphere_screen_position(index)
         {
@@ -535,7 +536,7 @@ impl eframe::App for QaApp {
                 events.push(wheel_event(1.0));
             }
         }
-        // 640 帧（最后一格滚轮后约 1.2 秒）等 egui 的 wheel 平滑完全送完，才能要求
+        // 640 帧（最后一格滚轮在 522 帧，相隔 118 帧）等 egui 的 wheel 平滑完全送完，才能要求
         // 相机精确回到缩远前的位置；512 帧的断言只检查已经缩出外壳。
 
         // ---------- smallpaint 绘画感入口 ----------
@@ -631,7 +632,7 @@ impl eframe::App for QaApp {
         }
         if self.frame == CLOSE_AT_FRAME - 1 {
             eprintln!(
-                "[qa] 全部状态断言通过，{} 张截图已写入 target/qa/",
+                "[qa] 全部状态断言通过，已请求保存 {} 张截图到 target/qa/（截图保存结果见上方输出）",
                 SCREENSHOTS.len()
             );
         }

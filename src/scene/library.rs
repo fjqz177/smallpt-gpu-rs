@@ -26,7 +26,8 @@ use super::parser::parse_scene;
 pub enum BuiltinOrigin {
     /// Kevin Beason `smallpt.cpp` 源码里自带的原始 Cornell Box 场景。
     BeasonSmallpt,
-    /// Kevin Beason `extraScenes.txt` 的额外场景声明（包括 vista 的站点重建/声明对照）。
+    /// 据 Kevin Beason `extraScenes.txt` 与作者站点材料整理的 extra 场景分组：
+    /// 8 个声明场景（vista 声明另保留为 `vista_declaration`）以及按站点参考图重建的 `vista`。
     BeasonExtraScenes,
     /// David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包自带 `.scn`。
     BucciarelliSmallptGpu,
@@ -69,9 +70,10 @@ pub struct BuiltinScene {
     pub blurb: &'static str,
     /// 编进二进制的 `.scn` 文本。前六个与 David Bucciarelli 的 SmallptGPU v1.6 /
     /// SmallptGPU2 v2.0 分发包里的 `.scn` 逐字节相同；`smallpt_cornell` 按 Kevin
-    /// Beason `smallpt.cpp` 原样写成；其余九个来自 Kevin 的 extraScenes（8 个把
-    /// `extraScenes.txt` 的 C++ 表达式求值后写成，vista 另有按站点参考图的重建版与
-    /// 声明原版对照）。
+    /// Beason `smallpt.cpp` 原样写成；接着九个属于 Kevin 的 extraScenes 分组：
+    /// 8 个声明场景把 `extraScenes.txt` 的 C++ 表达式按 double 求值后写成（其中 vista
+    /// 声明对应 `vista_declaration`），另一个 `vista` 是按作者站点参考图重建的对照版；
+    /// `smallpaint` 来自 Károly Zsolnai-Fehér 的原作场景，`quad_cornell` 为本项目原创。
     pub source: &'static str,
 }
 
@@ -127,7 +129,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 18] = [
         title: "康奈尔盒 · 宽厅",
         short_title: "宽厅",
         origin: BuiltinOrigin::BucciarelliSmallptGpu,
-        blurb: "SmallptGPU 自带的宽厅版康奈尔盒：把墙和相机一同拉远，看同一套光照在更大空间里的效果。",
+        blurb: "SmallptGPU 自带的宽厅版康奈尔盒：把右墙、前墙外移并把相机后移，看同一套光照在更大空间里的效果。",
         source: include_str!("../../scenes/cornell_large.scn"),
     },
     BuiltinScene {
@@ -167,7 +169,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 18] = [
         title: "远景 · 山湖云（站点参考图）",
         short_title: "山湖远景",
         origin: BuiltinOrigin::BeasonExtraScenes,
-        blurb: "Kevin Beason extraScenes 的 vista 站点参考图重建版：暮色山湖，雪山、云朵、水面与草地；按官方参考图重建的 22 球版本（无玻璃球）。",
+        blurb: "Kevin Beason extraScenes 的 vista 站点参考图重建版：暮色山湖，雪山、云朵、水面与草地；按官方参考图重建的 22 球版本（无前景玻璃装饰球，水面仍为折射材质 2）。",
         source: include_str!("../../scenes/vista.scn"),
     },
     BuiltinScene {
@@ -175,7 +177,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 18] = [
         title: "重叠 · 镜面球内",
         short_title: "重叠球体",
         origin: BuiltinOrigin::BeasonExtraScenes,
-        blurb: "Kevin Beason extraScenes.txt 的 overlap：三颗相互交叠的球，站在半径 300 的镜面球里看玻璃与暖灯。",
+        blurb: "Kevin Beason extraScenes.txt 的 overlap：三颗逐层嵌套的球——半径 28 的光源位于半径 150 的玻璃球内，二者又都在半径 300 的镜面球内。",
         source: include_str!("../../scenes/overlap.scn"),
     },
     BuiltinScene {
@@ -183,7 +185,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 18] = [
         title: "wada · 彩色镜厅 (R=60)",
         short_title: "镜厅 I",
         origin: BuiltinOrigin::BeasonExtraScenes,
-        blurb: "Kevin Beason extraScenes.txt 的 wada：五颗 R=60 球围成的彩色镜厅；相机位于玻璃前球内部。",
+        blurb: "Kevin Beason extraScenes.txt 的 wada：五颗 R=60 球围成的彩色镜厅；相机沿视线前移 140 后的射线起点位于玻璃前球内部。",
         source: include_str!("../../scenes/wada.scn"),
     },
     BuiltinScene {
@@ -191,7 +193,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 18] = [
         title: "wada2 · 蓝调镜厅 (R=120)",
         short_title: "镜厅 II",
         origin: BuiltinOrigin::BeasonExtraScenes,
-        blurb: "Kevin Beason extraScenes.txt 的 wada2：R=120 的蓝调镜厅，球体自带微弱冷色发光。",
+        blurb: "Kevin Beason extraScenes.txt 的 wada2：R=120 的蓝调镜厅，红、绿、蓝三颗彩色镜面球带微弱冷色自发光。",
         source: include_str!("../../scenes/wada2.scn"),
     },
     BuiltinScene {
@@ -215,7 +217,7 @@ pub const BUILTIN_SCENES: [BuiltinScene; 18] = [
         title: "smallpt 原版 · 康奈尔盒",
         short_title: "smallpt 原版",
         origin: BuiltinOrigin::BeasonSmallpt,
-        blurb: "Kevin Beason smallpt.cpp 自带的原始 Cornell Box：0.5135 rad 视场、140 起点前移、半径 600 的大面光与 .999 的镜面/玻璃球。",
+        blurb: "Kevin Beason smallpt.cpp 自带的原始 Cornell Box：0.5135 rad 旧式成像平面缩放（并非实际视场角）、140 起点前移、半径 600 的大面光与 .999 的镜面/玻璃球。",
         source: include_str!("../../scenes/smallpt_cornell.scn"),
     },
     BuiltinScene {
@@ -462,8 +464,10 @@ mod tests {
         }
     }
 
+    // 只抽查三个代表场景的关键字段，防止 double→f32 换算与代表性公式回归；
+    // 不是对全部 extraScenes 数值的逐项覆盖。
     #[test]
-    fn extra_scene_expressions_were_evaluated_faithfully() {
+    fn extra_scene_expression_spot_checks() {
         let sky = find_builtin("sky").unwrap().load();
         assert_eq!(sky.spheres[0].radius, 1600.0);
         assert_eq!(

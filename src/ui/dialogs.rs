@@ -1,4 +1,4 @@
-//! 浮窗：快捷键帮助、关于、错误提示与底部 Toast。
+//! 浮窗：快捷键帮助、关于、错误提示、CPU 参考对照与底部 Toast。
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -60,7 +60,7 @@ fn help_contents(ui: &mut Ui) {
     ui.add_space(2.0);
     widgets::hint(
         ui,
-        "相机是一台自由相机：中键拖动只改朝向（环顾），WASD 沿视线飞行；Shift+中键平移、Ctrl+中键/滚轮推拉。只有 Alt+中键按在可见表面上时，才绕那个明确支点环绕。所有单键快捷键只在输入框没有聚焦时生效。",
+        "相机是一台自由相机：中键拖动只改朝向（环顾），WASD 沿视线飞行；Shift+中键平移、Ctrl+中键/滚轮推拉。只有 Alt+中键按在可见表面上时，才绕那个明确支点环绕。有浮窗时只处理关闭浮窗的按键（Esc、帮助的 F1/H、日志的 F12）；否则输入框聚焦时单键快捷键让路，Ctrl+S/O/Q 仍可用，Ctrl+Z/Y/B 也让路。",
     );
     ui.add_space(6.0);
 
@@ -118,7 +118,7 @@ fn help_contents(ui: &mut Ui) {
     shortcut_row(
         ui,
         &["左键单击画面"],
-        "拾取并选中球体，自动切到左侧「球体」页",
+        "拾取并选中球体，自动切到左侧对象页（球 N · 面 M）",
     );
     shortcut_row(ui, &["[", "]"], "选择上一个 / 下一个球体");
     shortcut_row(ui, &["F"], "把相机聚焦到选中的球体");
@@ -127,7 +127,7 @@ fn help_contents(ui: &mut Ui) {
     shortcut_row(
         ui,
         &["Ctrl+Z"],
-        "撤销上一步（450ms 内的连续拖动合并为一步）",
+        "撤销上一步（相邻两次修改间隔小于 450ms 的连续编辑合并为一步）",
     );
     shortcut_row(ui, &["Ctrl+Y"], "重做（也可以 Ctrl+Shift+Z）");
     shortcut_row(ui, &["Esc"], "关闭弹窗 → 退出专注模式 → 取消选择");
@@ -219,7 +219,7 @@ fn show_about(app: &mut SmallptApp, ctx: &egui::Context) {
             ui.label(RichText::new("外部库").size(font::BODY).strong().color(TEXT));
             widgets::hint(
                 ui,
-                "eframe / egui（界面）· wgpu（计算）· bytemuck（GPU 数据布局）· image（PNG）· rfd（系统文件对话框）· anyhow / log / env_filter / jiff（错误与日志）· pollster（仅测试）。",
+                "eframe / egui（界面）· wgpu（计算）· bytemuck（GPU 数据布局）· image（PNG / HDR）· rfd（系统文件对话框）· anyhow / log / env_filter / jiff（错误与日志）· pollster（测试 / 示例）。",
             );
             ui.add_space(6.0);
 
@@ -369,7 +369,3 @@ fn show_cpu_preview(app: &mut SmallptApp, ctx: &egui::Context) {
         app.cpu_preview = None;
     }
 }
-
-/// 供 UI 内部使用的透明色，避免各处手写。
-#[allow(dead_code)]
-const _TRANSPARENT: Color32 = Color32::TRANSPARENT;

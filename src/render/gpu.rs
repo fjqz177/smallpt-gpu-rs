@@ -33,7 +33,7 @@
 //! # 与 CPU 参考实现的关系
 //!
 //! 本模块不改变算法：随机数顺序、像素坐标、材质分支都严格照着 `cpu.rs` 写。
-//! `gpu_and_cpu_agree_for_cornell` 测试会拿同一组种子对比两条路径的累积结果。
+//! `gpu_and_cpu_agree_for_cornell_statistically` 测试会拿同一组种子对比两条路径的累积结果。
 
 use std::borrow::Cow;
 use std::mem::size_of;
@@ -99,7 +99,8 @@ impl From<&Sphere> for GpuSphere {
 /// GPU 版本的有限面积平行四边形。与 WGSL 的 `GpuQuad` 必须**逐字节**一致。
 ///
 /// `P(s, t) = origin + s·edge_u + t·edge_v`，`s, t ∈ [0, 1]`。每个 `vec3` 后面
-/// 跟一个标量填满 16 字节对齐空位，五个 `vec3` 共 80 字节。
+/// 跟一个标量填满 16 字节对齐空位，五个 `vec3` 各带一个标量（每组 16 字节），
+/// 共 80 字节。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuQuad {
@@ -140,7 +141,8 @@ impl From<&Quad> for GpuQuad {
 
 /// GPU 版本的相机基向量，4 个 `vec4<f32>`，共 64 字节。
 ///
-/// `origin.w` 存放相机射线起点沿成像平面方向前移的距离（通常 0.1，extraScenes 为 140），
+/// `origin.w` 存放相机射线起点沿归一化后的相机射线方向前移的距离（通常 0.1，
+/// extraScenes 为 140），
 /// 其余三个 `w` 不参与运算，只为满足 WGSL 的 16 字节对齐要求而存在。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -210,7 +212,7 @@ pub struct GpuGlobals {
     pub _pad5: u32,
 }
 
-// 编译期确认三个结构体的大小与 WGSL 约定一致。
+// 编译期确认四个结构体的大小与 WGSL 约定一致。
 const _: () = {
     assert!(size_of::<GpuSphere>() == 48);
     assert!(size_of::<GpuQuad>() == 80);
@@ -522,8 +524,9 @@ impl GpuRenderer {
 
     /// 一次性更新场景、相机与分辨率；三者任一变化都会清空累积缓冲并重置样本计数。
     ///
-    /// 这是界面「场景/相机/球体被修改、分辨率被调整」之后的统一入口：
-    /// 它自动判断是否需要重建尺寸相关资源，然后重新上传相机与球体。
+    /// 这是界面「场景/相机/球体/Quad 被修改、分辨率被调整」之后的统一入口：
+    /// 它自动判断是否需要重建尺寸相关资源，然后重新上传相机、球体与 Quad
+    /// （并同步发光图元索引、追踪语义与 smallpaint 亮度字段）。
     pub fn set_scene(&mut self, scene: &Scene, width: u32, height: u32) {
         assert_valid_dimensions(width, height);
         if (width, height) != (self.width, self.height) {
@@ -532,7 +535,8 @@ impl GpuRenderer {
         self.upload_scene(scene);
     }
 
-    /// 在尺寸不变的前提下重新上传相机与球体，并清空累积。
+    /// 在尺寸不变的前提下重新上传相机、球体与 Quad，同步发光图元索引、追踪语义
+    /// 与 smallpaint 亮度字段，并清空累积。
     ///
     /// 相机的 `right/up` 基向量依赖分辨率，所以修改相机后应通过
     /// [`Self::set_scene`]（或先 `upload_scene`）让 GPU 拿到新基向量。
@@ -547,7 +551,8 @@ impl GpuRenderer {
             1.0
         };
 
-        // 经典 smallpt 每像素有 4 个子像素累积槽（2×2），显式模式只有 1 个。
+        // 经典 smallpt 每像素有 4 个子像素累积槽（2×2），非经典模式（显式与
+        // smallpaint）只有 1 个。
         // 切换语义时必须同步重建累积缓冲，因为 present 会按 tracing_mode 读取不同布局。
         if next_tracing_mode != self.tracing_mode {
             self.tracing_mode = next_tracing_mode;
@@ -659,8 +664,9 @@ impl GpuRenderer {
 
     /// 修改色调映射 / 曝光 / 伽马，并立即重画显示纹理；**不**清空已累积的样本。
     ///
-    /// 参数会被收拢到安全范围（伽马至少 0.05），避免着色器里出现除以 0 或溢出。
-    /// 如果只是改了这些显示参数，无需重新采样。
+    /// 参数会被收拢到安全范围：曝光 EV 限制在 `[-16, 16]`，非有限 EV 回落为 0；
+    /// 伽马至少 0.05，非有限伽马回落为默认 [`DEFAULT_GAMMA`]。这样可以避免
+    /// 着色器里出现除以 0 或溢出。如果只是改了这些显示参数，无需重新采样。
     pub fn set_tone_mapping(&mut self, tone_map: ToneMap, exposure_ev: f32, gamma: f32) {
         self.tone_map = tone_map;
         self.exposure_ev = if exposure_ev.is_finite() {
@@ -689,9 +695,10 @@ impl GpuRenderer {
     /// 读回累积缓冲：每个像素一个 `[x, y, z, w]`（xyz 是辐射亮度总和，w 是样本数）。
     ///
     /// 经典 smallpt 的 4 个子像素槽会在这里合并成逐像素总和（w 仍等于 `sample_count()`），
-    /// 因此与 CPU 的 [`crate::render::cpu::render_reference`] 原始平均对拍时口径一致。
-    /// 这个结果是未做子像素 clamp 的原始平均；界面显示与 16 位 PNG/HDR 导出请用
-    /// [`Self::read_display_linear`]。主要给测试与教学观察用；正常显示不需要它。
+    /// 与 CPU 的 [`crate::render::cpu::render_reference`] 对拍时用 `xyz / w` 求口径
+    /// 一致的原始平均。返回的是未做子像素 clamp 的总和与计数，不是平均本身；
+    /// 界面显示与 16 位 PNG/HDR 导出请用 [`Self::read_display_linear`]。主要给测试
+    /// 与教学观察用；正常显示不需要它。
     pub fn read_accumulation(&self) -> Vec<[f32; 4]> {
         let slots = self.read_accumulation_slots();
         let slots_per_pixel = self.accumulation_slots() as usize;
@@ -713,7 +720,8 @@ impl GpuRenderer {
 
     /// 读回与显示纹理同一口径的逐像素线性颜色（未做 EV、色调映射和伽马）。
     ///
-    /// 显式模式就是原始平均；经典 smallpt 模式则按原版语义，把每个 2×2 子像素先
+    /// 非经典模式（显式与 smallpaint）就是原始平均；经典 smallpt 模式则按原版语义，
+    /// 把每个 2×2 子像素先
     /// clamp 到 `[0, 1]` 再按路径数加权平均。16 位 PNG / HDR 导出与这条曲线一致；
     /// 原始未截断的总和请用 [`Self::read_accumulation`]。
     pub fn read_display_linear(&self) -> Vec<Vec3> {
@@ -742,7 +750,8 @@ impl GpuRenderer {
         pixels
     }
 
-    /// 累积缓冲的原始槽数据（不合并子像素）。经典模式每像素 4 个槽，显式模式 1 个。
+    /// 累积缓冲的原始槽数据（不合并子像素）。经典模式每像素 4 个槽，非经典模式
+    /// （显式与 smallpaint）1 个。
     fn read_accumulation_slots(&self) -> Vec<[f32; 4]> {
         let byte_count =
             (self.width as u64) * (self.height as u64) * u64::from(self.accumulation_slots()) * 16;
@@ -763,7 +772,8 @@ impl GpuRenderer {
         bytemuck::cast_slice(&bytes).to_vec()
     }
 
-    /// 当前累积缓冲每像素的槽数：显式模式 1，经典 smallpt 4（2×2 子像素）。
+    /// 当前累积缓冲每像素的槽数：非经典模式（显式与 smallpaint）1，经典 smallpt 4
+    /// （2×2 子像素）。
     fn accumulation_slots(&self) -> u32 {
         accumulation_slots_for(self.tracing_mode)
     }
@@ -865,7 +875,8 @@ impl GpuRenderer {
         );
     }
 
-    /// 上传发光球下标（升序）。容量不够时才重新分配缓冲并重建绑定组。
+    /// 上传发光图元统一图元下标（升序：先球体，再 Quad；来自
+    /// [`Scene::emissive_indices`]）。容量不够时才重新分配缓冲并重建绑定组。
     fn upload_light_indices(&mut self, indices: &[u32]) {
         if indices.len() > self.light_index_capacity {
             self.light_index_capacity = indices.len();
@@ -1598,7 +1609,8 @@ mod tests {
         let mut scene = default_scene().load();
         scene.tracing_mode = crate::scene::TracingMode::SmallpaintPainterly;
         assert!(!scene.smallpaint_native, "cornell 是普通 smallpt 场景");
-        // 自动曝光预采样会给出约 0.06 的倍率（raw mean≈7.5 → 0.45）；测试用固定值即可。
+        // 这里固定使用 0.06 的兼容亮度倍率，不依赖界面自动曝光预采样；只验证
+        // CPU/GPU 在该倍率下的一致性。
         scene.smallpaint_compat_scale = 0.06;
 
         let (width, height, samples, seed) = (64_u32, 48_u32, 4_u32, 2026_u32);

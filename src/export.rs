@@ -10,16 +10,17 @@
 //!
 //! - [`encode_png`]：8 位 RGBA，就是屏幕上看到的显示画面（原版 `toInt` 的等价物）；
 //! - [`encode_png16`]：16 位 RGB，同样的显示编码但保留 16 位精度，给后期调色留余地；
-//! - [`encode_hdr`]：Radiance `.hdr`，**线性**辐射亮度不做任何色调映射，给合成/调光用。
+//! - [`encode_hdr`]：Radiance `.hdr`，**线性显示值**，走与显示相同的口径（经典 smallpt
+//!   先逐子像素 clamp 再平均），未应用 EV / 最终色调映射 / Gamma；不承诺保留 >1 的
+//!   动态范围，给合成/调光用。
 //!   后两种通过 [`crate::render::gpu::GpuRenderer::read_display_linear`] 读回与显示同口径的
-//!   线性值（经典 smallpt 已含逐子像素 clamp 后平均），再用 [`linear_to_rgb16`] 做显示编码
-//!   或直接交给 `image` 的 RGBE 编码器。
+//!   线性显示值，再用 [`linear_to_rgb16`] 做显示编码或直接交给 `image` 的 RGBE 编码器。
 //!
 //! # 原子写
 //!
 //! [`write_atomically`] 先把字节写到同目录的 `.<文件名>.tmp`，再 `rename` 到目标路径。
-//! 同一卷内的 rename 是原子的，所以要么得到完整的新文件，要么保留旧文件，
-//! 不会因为磁盘满或中途出错留下一个截断的 PNG。
+//! 目标文件只会在 rename 成功后出现或替换；写临时文件自身失败（如磁盘满）时目标保持
+//! 原样，但可能留下未清理的 `.tmp`（清理只覆盖 rename 失败分支）。
 
 use std::path::{Path, PathBuf};
 
@@ -96,8 +97,12 @@ pub fn encode_png16(width: u32, height: u32, rgb: &[u16]) -> Result<Vec<u8>, Str
     Ok(buffer.into_inner())
 }
 
-/// 把**线性** RGB 辐射亮度（每像素 3 个 `f32`，行优先）编码成 Radiance `.hdr`
-/// （RGBE 共享指数，32 位/像素）。不做任何色调映射，保留场景的动态范围。
+/// 把**线性显示值** RGB（每像素 3 个 `f32`，行优先）编码成 Radiance `.hdr`
+/// （RGBE 共享指数，32 位/像素）。
+///
+/// 输入通常来自 `read_display_linear`：与显示同一口径（经典 smallpt 先对 2×2 子像素
+/// 均值逐通道 clamp 到 `[0, 1]` 再平均），未应用 EV、最终色调映射和 Gamma。
+/// 因此不承诺保留 >1 的动态范围，也不保证能靠重新曝光找回高光。
 pub fn encode_hdr(width: u32, height: u32, rgb_f32: &[f32]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("图片宽高必须大于 0".to_owned());
@@ -166,8 +171,9 @@ pub fn flatten_linear(linear: &LinearImage) -> Vec<f32> {
 
 /// 原子写：先写同目录的临时文件，再 rename 覆盖目标。
 ///
-/// 临时文件名是 `.<目标文件名>.tmp`（带前导点，资源管理器里不显眼）；
-/// 任何一步失败都会清理临时文件并返回错误，目标路径保持原样。
+/// 临时文件名是 `.<目标文件名>.tmp`（带前导点，资源管理器里不显眼）。
+/// 只有 rename 失败时会清理临时文件；写临时文件自身失败（如磁盘满）可能留下
+/// 未清理的 `.tmp`，但目标路径保持原样。
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = temporary_path_for(path);
     std::fs::write(&temporary, bytes)?;
@@ -273,8 +279,9 @@ mod tests {
     }
 
     #[test]
-    fn failed_write_keeps_the_old_file_and_cleans_up() {
-        // 目标是一个不存在的目录：写临时文件就失败，更不会碰任何旧文件。
+    fn missing_directory_fails_without_creating_target() {
+        // 目标位于不存在的目录：写临时文件在创建阶段就失败；
+        // 本用例不覆盖临时文件已创建后的清理分支。
         let missing_dir = temp_png_path("atomic-missing").join("nested").join("x.png");
         assert!(write_atomically(&missing_dir, b"png").is_err());
         assert!(!missing_dir.exists());
@@ -297,7 +304,8 @@ mod tests {
 
     #[test]
     fn encodes_radiance_hdr_with_scene_linear_values() {
-        // 1.0 以外的值才看得出「没有做色调映射」：HDR 里 12.0 仍是 12.0。
+        // 这里只测编码器：合成输入里的 12.0 经 RGBE 往返后仍是 12.0；
+        // 真实导出的显示口径（经典 smallpt 会预 clamp）见 encode_hdr 文档。
         let linear = vec![12.0_f32, 0.25, 1.0, 0.0, 3.5, 0.125];
         let bytes = encode_hdr(2, 1, &linear).expect("HDR 应能编码");
         assert!(bytes.starts_with(b"#?RADIANCE\n"), "Radiance 魔术字节");
@@ -340,7 +348,7 @@ mod tests {
         let rgb = linear_to_rgb16(&linear, ToneMap::Clamp, 0.0, 2.2);
         assert_eq!(&rgb[..3], &[0, 0, 0]);
         assert_eq!(&rgb[3..6], &[65535, 65535, 65535]);
-        // 与 8 位编码一致：8 位是 186（pow(0.5, 1/2.2) ≈ 0.7297），16 位约为 47833。
+        // 与 8 位编码一致：8 位是 186（pow(0.5, 1/2.2) ≈ 0.7297），16 位约为 47824。
         let expected = (encode_channel(0.5, ToneMap::Clamp, 0.0, 2.2) * 65535.0 + 0.5) as u16;
         assert_eq!(rgb[6], expected);
         assert!((186.0 / 255.0 - expected as f32 / 65535.0).abs() < 0.002);

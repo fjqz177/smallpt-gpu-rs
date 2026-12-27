@@ -2,7 +2,7 @@
 //!
 //! 原版 SmallptGPU 的世界里只有一种几何体——**球**。房间的墙、地板、天花板其实是
 //! 半径一万的巨型球面：对相机来说，它们和平面几乎没区别。这种「万物皆球」的设定
-//! 让求交代码短到可以放进教学演示里，同时仍能渲染出经典 picture。
+//! 让求交代码短到可以放进教学演示里，同时仍能渲染出经典画面。
 //!
 //! 本版额外支持有限面积的平行四边形 [`Quad`]：用起点和两条边向量表示，
 //! 可以拼出房间、方块与矩形面光源。旧场景不写 `quads` 行时仍然只有球体，
@@ -20,19 +20,26 @@ use crate::math::Vec3;
 pub use library::{BUILTIN_SCENES, BuiltinOrigin, BuiltinScene, default_scene};
 pub use parser::{SceneLoadError, SceneParseError, load_scene, parse_scene};
 
-/// 球体的三种材质，对应原版枚举 `DIFF / SPEC / REFR` 以及 `.scn` 文件里的数字。
+/// 球体与 Quad 共用的三种材质，对应原版枚举 `DIFF / SPEC / REFR` 以及 `.scn` 文件里的数字。
 ///
-/// 材质只决定「光线碰到表面后往哪走」；发光是每个球体独立的属性
-/// （`Sphere::emission`），并不单独占用一种材质类型。
+/// 材质只决定「光线碰到表面后往哪走」；发光是每个图元独立的属性
+/// （`Sphere::emission` / `Quad::emission`），并不单独占用一种材质类型。
+///
+/// 下面各材质的过程描述默认/经典 smallpt 的常规散射；smallpaint 内核会覆写
+/// 其中的采样或材质规则，具体见各变体说明。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Material {
-    /// 理想漫反射（`DIFF`，编号 0）：光线在法线所在一侧按余弦分布随机散射。
+    /// 理想漫反射（`DIFF`，编号 0）：默认/经典 smallpt 下，光线在法线所在一侧
+    /// 按余弦分布随机散射；smallpaint 使用有偏的相关 Halton 半球采样。
     #[default]
     Diffuse = 0,
-    /// 理想镜面（`SPEC`，编号 1）：按镜面反射方向继续前进。
+    /// 理想镜面（`SPEC`，编号 1）：按镜面反射方向继续前进；普通 smallpt 会把颜色
+    /// 乘进光线能量，smallpaint 镜面不染色。
     Specular = 1,
-    /// 理想电介质（`REFR`，编号 2）：玻璃，按菲涅耳概率选择反射或折射。
+    /// 理想电介质（`REFR`，编号 2）：普通 smallpt 的玻璃折射率为 1.5。默认显式模式
+    /// 以 `P = 0.25 + 0.5·F` 选择反射或折射并用权重补偿；经典 smallpt 直接以菲涅耳
+    /// 反射率 `F` 为概率。smallpaint 使用独立的折射率 1.9，不做菲涅耳二选一，只尝试折射。
     Refractive = 2,
 }
 
@@ -69,17 +76,23 @@ impl Material {
     /// 一句面向学习者的材质说明。
     pub const fn description(self) -> &'static str {
         match self {
-            Material::Diffuse => "粗糙表面：按余弦加权在半球内随机散射，颜色乘进光线能量",
-            Material::Specular => "完美镜子：沿镜面反射方向继续前进，颜色乘进光线能量",
-            Material::Refractive => "玻璃：按菲涅耳反射率概率选择反射或折射，折射率 1.5",
+            Material::Diffuse => {
+                "粗糙表面：默认/经典 smallpt 下按余弦加权在半球内随机散射，颜色乘进光线能量；smallpaint 使用有偏采样"
+            }
+            Material::Specular => {
+                "完美镜子：沿镜面反射方向继续前进，颜色乘进光线能量；smallpaint 模式不乘镜面颜色"
+            }
+            Material::Refractive => {
+                "玻璃：普通 smallpt 折射率 1.5；显式模式按 P=0.25+0.5·F 抽样并补偿权重，经典模式以菲涅耳反射率作概率；smallpaint 用 1.9 且只尝试折射"
+            }
         }
     }
 }
 
 /// 场景使用的路径追踪语义。
 ///
-/// 默认的 [`TracingMode::ExplicitLights`] 是 SmallptGPU 的算法：漫反射点显式采样所有发光球，
-/// 并只在「上一次弹射是镜面」时把命中发光体的能量加进画面。原版 smallpt 的
+/// 默认的 [`TracingMode::ExplicitLights`] 是 SmallptGPU 的算法：漫反射点显式采样所有发光图元
+/// （先球体、后 Quad），并只在「上一次弹射是镜面」时把命中发光体的能量加进画面。原版 smallpt 的
 /// [`TracingMode::ClassicSmallpt`] 则不给漫反射做直接光采样：路径靠随机弹射命中发光体，
 /// 发光不按上一次弹射类型门控，超过 5 次弹射后用俄罗斯轮盘决定是否继续。
 /// [`TracingMode::SmallpaintPainterly`] 是另一个教学项目 smallpaint 的「画家笔触」内核：
@@ -88,11 +101,14 @@ impl Material {
 ///
 /// 前两种 smallpt 语义都是无偏的，但同一个场景在两种算法下观感会明显不同。Kevin Beason 的
 /// `extraScenes.txt` 是为原版 smallpt 写的（大量使用内向发光的天空球和近完美镜面），
-/// 所以那八个内置场景用 `tracer smallpt` 显式选择经典语义；其余场景保持默认。
+/// 所以 `extraScenes.txt` 的 8 个声明场景、按站点参考图重建的 `vista`，以及
+/// `smallpt.cpp` 自带的原始 Cornell Box 共 10 个内置条目都用 `tracer smallpt`
+/// 显式选择经典语义。`smallpaint` 场景用 `tracer smallpaint` 选择绘画感内核；其余
+/// SmallptGPU 的 6 个场景与 Quad 示例保持默认的显式光采样。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum TracingMode {
-    /// SmallptGPU 的显式光采样算法（本项目默认，原有六个场景都用它）。
+    /// SmallptGPU 的显式光采样算法（本项目默认；SmallptGPU 的 6 个场景与 Quad 示例使用它）。
     #[default]
     ExplicitLights = 0,
     /// Kevin Beason 原版 smallpt 的路径追踪语义（无直接光采样、发光不门控、俄罗斯轮盘）。

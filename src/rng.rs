@@ -14,13 +14,15 @@
 //! 这样同样的场景、分辨率、种子和样本编号永远得到同样的结果（CPU 与 GPU 也能逐样本对齐），
 //! 方便做回归测试，也更容易讲清楚「蒙特卡洛估计」到底在估计什么。
 //!
-//! 算法来自 Melissa O'Neill 的 PCG 系列（`pcg32` 的 32 位输出变体）。
+//! 算法来自 Melissa O'Neill 的 PCG 系列：`pcg_hash` 是 32 位状态的 PCG hash，
+//! 输出使用 RXS-M-XS-32 置换（不是 64 位状态 `pcg32` 的 XSH-RR）。
 //! 它足够用于渲染采样，**但绝不适合密码学或安全用途**。
 
 /// 单次 PCG 哈希：把任意 32 位输入雪崩成一个看起来毫无规律的 32 位输出。
 ///
-/// 常数来自 PCG 论文附带的参考实现。Rust 的 `u32` 溢出会 panic，
-/// 所以这里全部使用 `wrapping_*`，与 WGSL 的 `u32` 自然回绕保持一致。
+/// 常数来自 PCG 论文附带的参考实现。Rust 在开启溢出检查的构建（如 dev profile）里
+/// 会让 `u32` 溢出 panic，release 默认回绕；所以这里全部显式使用 `wrapping_*`，
+/// 与 WGSL 的 `u32` 自然回绕保持一致。
 #[inline]
 pub fn pcg_hash(input: u32) -> u32 {
     let state = input.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
@@ -60,7 +62,8 @@ impl Rng {
 
     /// 生成下一个 32 位无符号整数。
     ///
-    /// 这就是标准的 PCG 32/32 输出函数：状态线性同余推进，再做 XSH-RR 输出置换。
+    /// 这是 PCG 32 位 hash 的输出函数（PCG-RXS-M-XS-32）：状态先做一次 LCG 推进，
+    /// 再经随机移位、乘法与异或移位输出；它不是 `pcg32` 的 XSH-RR 输出置换。
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
         self.state = self

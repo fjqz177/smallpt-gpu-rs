@@ -1,7 +1,7 @@
-//! 左侧栏：「场景」与「球体」两个页签。
+//! 左侧栏：「场景」与对象页（按钮显示「球 N · 面 M」）两个页签。
 //!
 //! 把「换场景」和「改球体」分成两个页签，是为了在有限的侧栏高度里给
-//! 球体列表和属性编辑器留出足够空间；在画面中点击球体时会自动切到「球体」页。
+//! 球体列表和属性编辑器留出足够空间；在画面中点击球体时会自动切到对象页。
 
 use eframe::egui::{self, RichText, Sense, TextEdit, Ui, Vec2};
 
@@ -101,7 +101,8 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
     widgets::section_title(ui, "切换内置场景");
     let gap = ui.spacing().item_spacing.x;
     let cell_width = ((ui.available_width() - gap) / 2.0).max(80.0);
-    // 每帧重置：滚动区只画可见的卡片，列表里只应保留这一帧真的画出来的。
+    // 每帧重置：ScrollArea::show 会布局全部卡片（包括被裁剪的），这里记录全部已布局项，
+    // 不保证只含视口内可见的卡片。
     app.layout_rects.scene_cards.clear();
     for chunk in BUILTIN_SCENES.chunks(2) {
         ui.horizontal(|ui| {
@@ -187,7 +188,7 @@ fn scene_tab_contents(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Actio
         ui.add_space(2.0);
         widgets::hint(
             ui,
-            "来源分五组：6 个来自 David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包（Kevin 主页 Ports 栏链接的社区 OpenCL 移植，不是 Kevin 本人的声明）；9 个来自 Kevin Beason 的 extraScenes.txt（含 vista 的站点重建版与声明对照）；「smallpt 原版」才是 Kevin smallpt.cpp 自带的原始康奈尔盒；smallpaint 是 Károly Zsolnai-Fehér 的绘画感 bug 教学场景（MITNC-1.0）；最后的「平面康奈尔」是本项目用有限面积 Quad 拼出的原创示例。旧场景仍只有球体（墙、地板和天花板都是巨型球面）；Quad 目前只参与渲染，对象编辑器仍只支持球体。切换内置场景会重置编辑历史与采样。",
+            "来源分五组：6 个来自 David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包（Kevin 主页 Ports 栏链接的社区 OpenCL 移植，不是 Kevin 本人的声明）；9 个归入 Kevin Beason extraScenes 分组：8 个来自 extraScenes.txt 的声明（含 vista 的声明原版对照），另 1 个 vista 是按作者站点参考图重建的 22 球版；「smallpt 原版」才是 Kevin smallpt.cpp 自带的原始康奈尔盒；smallpaint 是 Károly Zsolnai-Fehér 的绘画感 bug 教学场景（MITNC-1.0）；最后的「平面康奈尔」是本项目用有限面积 Quad 拼出的原创示例。旧场景仍只有球体（墙、地板和天花板都是巨型球面）；Quad 目前只参与渲染，对象编辑器仍只支持球体。切换内置场景会重置编辑历史与采样。",
         );
     });
 }
@@ -239,7 +240,7 @@ fn scene_stats(app: &SmallptApp, ui: &mut Ui) {
 }
 
 // ============================================================================
-// 球体页签
+// 对象页签（按钮显示「球 N · 面 M」）
 // ============================================================================
 
 fn objects_tab(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {

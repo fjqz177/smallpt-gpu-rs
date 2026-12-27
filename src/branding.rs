@@ -16,7 +16,7 @@ pub fn window_icon() -> anyhow::Result<egui::IconData> {
         .context("内嵌应用图标 assets/app-icon.png 解码失败")
 }
 
-/// 把同一枚 PNG 上传为 egui 纹理，供顶栏绘制 28px 品牌标识。
+/// 把同一枚 PNG 上传为 egui 纹理，供顶栏绘制 28 逻辑点的品牌标识。
 ///
 /// egui 的 `include_image!` 需要额外安装图片加载器；项目只画这一枚位图，所以在创建
 /// 应用时直接 `load_texture`，不必为此引入 `egui_extras`。返回的 `TextureHandle`
@@ -43,8 +43,16 @@ mod tests {
         let icon = window_icon().expect("内嵌图标必须是有效的 PNG");
         assert_eq!((icon.width, icon.height), (512, 512));
         assert_eq!(icon.rgba.len(), 512 * 512 * 4);
-        assert_eq!(icon.rgba[3], 0, "圆角之外应透明");
-        let center_alpha = icon.rgba[(256 * 512 + 256) * 4 + 3];
+        let alpha_at = |x: usize, y: usize| icon.rgba[(y * 512 + x) * 4 + 3];
+        for (x, y, corner) in [
+            (0, 0, "左上角"),
+            (511, 0, "右上角"),
+            (0, 511, "左下角"),
+            (511, 511, "右下角"),
+        ] {
+            assert_eq!(alpha_at(x, y), 0, "{corner}圆角之外应透明");
+        }
+        let center_alpha = alpha_at(256, 256);
         assert_eq!(center_alpha, 255, "图标中心应不透明");
     }
 }

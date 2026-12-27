@@ -106,7 +106,7 @@ fn file_menu(app: &SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         if ui
             .add(egui::Button::new("导出线性 HDR…"))
-            .on_hover_text("Radiance .hdr：线性辐射亮度，不做色调映射，适合合成与重新曝光")
+            .on_hover_text("Radiance .hdr：线性显示值，与显示同口径（经典 smallpt 先逐子像素 clamp 再平均），未应用 EV/最终色调映射/Gamma；不承诺保留 >1 的动态范围")
             .clicked()
         {
             actions.push(Action::RequestSaveHdr);

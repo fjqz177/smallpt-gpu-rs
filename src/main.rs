@@ -2,18 +2,19 @@
 //!
 //! 真正的逻辑都在库 crate 里（便于测试），这里只做四件事：
 //! 1. 安装应用内日志器（不向命令行窗口输出）；
-//! 2. 安装 panic 报告器：无控制台的 release 版里，崩溃也要让用户看见；
+//! 2. 安装 panic 报告器：Windows GUI 子系统下没有控制台，崩溃也要让用户看见；
 //! 3. 配置窗口（标题、图标、按屏幕比例居中的初始几何、最小尺寸、强制 wgpu 后端）；
 //! 4. 启动 eframe 事件循环并创建 [`smallpt_gpu_rs::app::SmallptApp`]；
-//!    任何一步失败都弹出原生对话框并落盘，而不是悄悄退出。
+//!    导致启动/运行失败的错误会弹出原生对话框并落盘，而不是悄悄退出。
 //!
 //! # 为什么入口要这么“啰嗦”
 //!
-//! `windows_subsystem = "windows"` 让 release 版没有控制台，而应用日志又刻意只在
-//! 内存里。于是“窗口没起来”这种最需要信息的时刻，恰恰什么都看不见：用户双击
-//! exe，闪一下就没了。所以入口处的失败必须走 `report_fatal`——弹窗 + 写临时日志。
+//! `windows_subsystem = "windows"` 让 Windows 构建（包括开发构建）都没有控制台，
+//! 而应用日志又刻意只在内存里。于是“窗口没起来”这种最需要信息的时刻，恰恰什么都
+//! 看不见：用户双击 exe，闪一下就没了。所以入口处的失败必须走 `report_fatal`——
+//! 弹窗 + 写临时日志。
 
-// 发布版是一个独立的桌面 exe：以 Windows GUI 子系统启动，不再附带控制台窗口。
+// 在 Windows 目标上，所有构建（包括开发构建）都以 GUI 子系统启动，不再附带控制台窗口。
 // 日志仍会被采集，并展示在界面「帮助 → 运行日志…」里。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -66,7 +67,7 @@ fn main() -> anyhow::Result<()> {
         // 到这里窗口要么没创建、要么已经关了，界面日志帮不上忙。
         report_fatal(
             "Smallpt GPU 启动失败",
-            &format!("{error:#}\n\n请到「运行日志」或临时目录的错误日志里查看详情。"),
+            &format!("{error:#}\n\n请到临时目录的错误日志里查看详情。"),
         );
     }
     result.map_err(anyhow::Error::from)?;
@@ -81,8 +82,8 @@ fn main() -> anyhow::Result<()> {
 fn install_panic_reporter() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // 先弹窗再交给默认钩子：默认钩子写 stderr，在 GUI 子系统里没人看得见，
-        // 但保留它可以让带控制台的开发构建仍然在终端里看到完整回溯。
+        // 先弹窗再交给默认钩子：默认钩子写 stderr，在 GUI 子系统里通常没有终端可见，
+        // 保留它是为了调试器、重定向 stderr 或嵌入场景仍能拿到完整回溯。
         report_fatal("Smallpt GPU 发生内部错误", &info.to_string());
         default_hook(info);
     }));

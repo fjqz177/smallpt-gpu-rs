@@ -5,10 +5,12 @@
 //! 1. **坐标系**：世界空间右手系，`+Y` 朝上，相机默认看向 `-Z`。
 //! 2. **视场缩放**：原版 SmallptGPU 把「45° 换算成弧度」后**直接**当作成像平面的
 //!    缩放系数（而不是先取 `tan(半视角)`）。本项目为了保真沿用这个公式：
-//!    `平面半高 = fov_radians`，`平面半宽 = fov_radians * 宽 / 高`。
-//!    所以标称 45° 对应的实际垂直半视角约为 `atan(0.785/2) ≈ 21.4°`。
-//! 3. **起点前移**：原版把相机射线的起点沿方向前移 `0.1`，避免求交立刻撞到
-//!    相机所在位置的几何体。这个常量也保留在 [`CAMERA_RAY_START_OFFSET`]。
+//!    成像平面全高 = `fov_radians`（`kcx`/`kcy` 范围是 `[-0.5, 0.5]`，所以半高是
+//!    `fov_radians / 2`），全宽 = `fov_radians * 宽 / 高`。这里的 `fov_radians`
+//!    是缩放系数，不是平面半高。标称 45° 对应的实际垂直半视角约为
+//!    `atan(0.785/2) ≈ 21.4°`。
+//! 3. **起点前移**：原版把相机射线的起点沿归一化后的射线方向前移 `0.1`，避免求交
+//!    立刻撞到相机所在位置的几何体。这个常量也保留在 [`CAMERA_RAY_START_OFFSET`]。
 //!
 //! # 自由相机与场景兼容
 //!
@@ -29,9 +31,9 @@
 
 use crate::math::{Ray, Vec3};
 
-/// 原版 `.scn` 缺省 `fov` 的数值（度）。注意它是旧式平面缩放，不是实际视场角。
+/// 原版 `.scn` 缺省 `fov` 的数值（度）。注意它是旧式成像平面缩放系数，不是实际视场角。
 pub const DEFAULT_FOV_DEGREES: f32 = 45.0;
-/// 原版为了避免自相交，把相机射线起点沿方向前移的距离。
+/// 原版为了避免自相交，把相机射线起点沿归一化后的射线方向前移的距离。
 pub const CAMERA_RAY_START_OFFSET: f32 = 0.1;
 /// 相机俯仰角的上限：约 89°，避免「正对头顶」导致朝向信息丢失。
 pub const MAX_PITCH_DEGREES: f32 = 89.0;
@@ -52,13 +54,14 @@ pub struct Camera {
     yaw_degrees: f32,
     /// 俯仰角（度）：0 度水平，正数抬头；普通交互限制在 ±89 度。
     pitch_degrees: f32,
-    /// 原版成像平面缩放（弧度）：平面半高直接等于该值，保证旧场景出图不变。
+    /// 原版成像平面缩放系数（弧度）：`CameraBasis::up` 的长度直接等于该值；
+    /// 像素坐标的半范围对应平面半高为该值的一半。保留旧场景出图不变。
     plane_scale: f32,
-    /// 相机射线起点沿视线方向前移的距离；默认是原版的 `0.1`。
+    /// 相机射线起点沿归一化后的射线方向前移的距离；默认是原版的 `0.1`。
     ///
     /// 原版 smallpt 的相机把射线起点写成 `cam.o + d * 140`（`d` 是未归一化的成像平面
-    /// 方向），`extraScenes` 大多也依赖这个 140 的前移（例如 wada 的相机因此落在玻璃前球
-    /// 内部）。`.scn` 的 `offset <数>` 行可以改这里；overlap 按作者参考图仍用默认 0.1。
+    /// 方向），`extraScenes` 大多也依赖这个 140 的前移（例如 wada 的射线起点因此落在
+    /// 玻璃前球内部）。`.scn` 的 `offset <数>` 行可以改这里；overlap 按作者参考图仍用默认 0.1。
     pub ray_start_offset: f32,
 }
 
@@ -76,11 +79,13 @@ pub struct CameraBasis {
     pub origin: Vec3,
     /// 单位前向向量。
     pub forward: Vec3,
-    /// 已缩放的「右」向量：长度 = 原版平面缩放 * 宽 / 高。
+    /// 已缩放的「右」向量：长度 = 原版平面缩放系数 * 宽 / 高（成像平面全宽；
+    /// 半宽为该值的一半）。
     pub right: Vec3,
-    /// 已缩放的「上」向量：长度 = 原版平面缩放。
+    /// 已缩放的「上」向量：长度 = 原版平面缩放系数（成像平面全高；
+    /// 半高为该值的一半）。
     pub up: Vec3,
-    /// 射线起点沿成像平面方向前移的距离（见 [`Camera::ray_start_offset`]）。
+    /// 射线起点沿归一化后的相机射线方向前移的距离（见 [`Camera::ray_start_offset`]）。
     pub ray_start_offset: f32,
     /// 渲染目标宽度（像素）。
     pub width: u32,
@@ -221,7 +226,8 @@ impl Camera {
         let axes = self.axes();
 
         // 复刻原版：x = normalize(cross(dir, up)) * (width * fov / height)；
-        // y = normalize(cross(x, dir)) * fov。这里的 fov 是旧式弧度平面缩放。
+        // y = normalize(cross(x, dir)) * fov。这里的 fov 是旧式弧度缩放系数
+        // （对应成像平面全高），不是半高。
         let right = axes.right * (width as f32 * self.plane_scale / height as f32);
         let up = axes.up * self.plane_scale;
 
@@ -255,7 +261,7 @@ impl Camera {
         CameraAxes { forward, right, up }
     }
 
-    /// 同时平移相机位置和看向的方向锚点（保持朝向不变）。
+    /// 平移相机位置（保持朝向不变）。
     ///
     /// 自由相机没有持久注视点；这个函数只改变位置，保留为平移类操作的清晰名称。
     pub fn translate(&mut self, delta: Vec3) {

@@ -5,10 +5,12 @@
 //!
 //! - 场景最多几千个球，单份快照只有几十 KB，压 64 份也才几 MB，完全不必上复杂的增量 diff；
 //! - 撤销 / 重做只是交换两份快照，逻辑简单且不容易出 bug；
-//! - 拖动滑条时会连续产生很多小改动：450ms 内的连续改动会被**合并成一步**，
-//!   这样一次拖动只需按一次 Ctrl+Z 就能退回原状。
+//! - 拖动滑条时会连续产生很多小改动：相邻两次修改的间隔小于 450ms 会被**合并成一步**
+//!   （总时长不限），这样一次连续拖动只需按一次 Ctrl+Z 就能退回原状。
 //! - 鼠标拖拽相机、连续滚轮、按住键移动另有显式分组：整段手势只产生一步撤销；
 //!   中途右键取消时整组丢弃，不碰撤销/重做栈。
+//! - 切换分组、回到普通 `track`、撤销/重做都会先结束当前显式分组；结束时有改动才会
+//!   压入一步撤销并清空重做栈。
 
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ const MAX_UNDO_STEPS: usize = 64;
 /// 两次改动间隔小于此值且中间没有撤销/重做时，视为同一次连续编辑。
 const COALESCE_WINDOW: Duration = Duration::from_millis(450);
 
-/// 快照式撤销栈。`snapshot` 始终保存「上一帧确认过的场景」。
+/// 快照式撤销栈。`snapshot` 始终保存「最近一次确认过的场景」。
 pub struct EditHistory {
     undo: Vec<Scene>,
     redo: Vec<Scene>,
@@ -62,8 +64,11 @@ impl EditHistory {
 
     /// 与 [`Self::track`] 相同，但可以携带一个显式手势分组 ID。
     ///
-    /// 同一 `group` 内的所有变化只会在 [`Self::end_group`] 时压入一步撤销。进行中仍
-    /// 返回 `true` 让调用方刷新 GPU；结束前不修改重做栈，因此手势取消不会留下痕迹。
+    /// 同一 `group` 内的变化不会每次立刻压栈，而是在该组结束时合成一步撤销。组会在
+    /// [`Self::end_group`]、切换到另一个 `group`、回到普通 `track`、[`Self::undo`] /
+    /// [`Self::redo`] 时收尾；收尾时若有变化会清空重做栈并把合并窗口归零。组进行中
+    /// 仍返回 `true` 让调用方刷新 GPU；此时 `can_redo()` 暂时为 `false`。取消手势走
+    /// [`Self::cancel_group`]。
     pub fn track_grouped(&mut self, current: &Scene, now: Instant, group: Option<u64>) -> bool {
         if let Some(id) = group {
             if self.group.as_ref().is_some_and(|active| active.id != id) {
@@ -106,15 +111,19 @@ impl EditHistory {
         true
     }
 
-    /// 结束当前显式分组：若组内确实发生修改，把组前快照压成一步撤销。
+    /// 结束当前显式分组：若组内确实发生修改，把组前快照压成一步撤销、清空重做栈，
+    /// 并重置连续编辑的合并窗口。
     pub fn end_group(&mut self) {
         self.finish_group();
     }
 
-    /// 取消当前显式分组：丢弃组内修改对应的撤销步骤，并恢复到调用方提供的场景快照。
+    /// 取消当前显式分组：丢弃组内修改对应的撤销步骤，并把 `snapshot` 对齐到当前场景。
     ///
-    /// 返回此前是否已经确认过组内修改；调用方据此决定是否需要重新上传 GPU。
-    /// 返回后 `snapshot` 等于 `current`，下一次 `track` 不会把恢复动作误记成新编辑。
+    /// 本方法**不恢复** `Scene`，也不清空撤销 / 重做栈；调用方必须先自行把相机/场景恢复到
+    /// 组前状态，再把恢复后的 `current` 传进来（例如 `NavigationController::cancel_gesture`
+    /// 负责恢复相机）。返回此前是否已经确认过组内修改，调用方据此决定是否重新上传 GPU。
+    /// 返回后 `snapshot` 等于 `current`，并重置连续编辑窗口，下一次 `track` 不会把恢复
+    /// 动作误记成新编辑。
     pub fn cancel_group(&mut self, current: &Scene) -> bool {
         let Some(group) = self.group.take() else {
             return false;

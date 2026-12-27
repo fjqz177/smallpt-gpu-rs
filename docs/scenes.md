@@ -12,7 +12,7 @@
 | 来源分组（`BuiltinOrigin`） | 数量 | 作者 / 项目 | 内置 id |
 |---|---:|---|---|
 | `BeasonSmallpt` | 1 | Kevin Beason，`smallpt.cpp` 自带的原始 Cornell Box | `smallpt_cornell` |
-| `BeasonExtraScenes` | 9 | Kevin Beason，`extraScenes.txt`（8 个场景 + vista 两版） | `sky`, `nightsky`, `island`, `vista`, `overlap`, `wada`, `wada2`, `forest`, `vista_declaration` |
+| `BeasonExtraScenes` | 9 | Kevin Beason，`extraScenes.txt`：7 个按声明求值的场景、按站点图重建的 `vista`、vista 声明对照 `vista_declaration` | `sky`, `nightsky`, `island`, `vista`, `overlap`, `wada`, `wada2`, `forest`, `vista_declaration` |
 | `BucciarelliSmallptGpu` | 6 | David Bucciarelli，SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包 | `cornell`, `simple`, `caustic`, `caustic3`, `cornell_large`, `complex` |
 | `ZsolnaiSmallpaint` | 1 | Károly Zsolnai-Fehér，smallpaint 的 `smallpaint_painterly.cpp` | `smallpaint` |
 | `ProjectQuadDemo` | 1 | 本项目原创，演示 Quad 图元与矩形面光源 | `quad_cornell` |
@@ -45,7 +45,7 @@ Kevin 的主页 <http://www.kevinbeason.com/smallpt/> 提供两份「作者原�
 
 | id | 是什么 | 值/来源 |
 |---|---|---|
-| `vista` | 站点参考图的暮色版（22 球，无玻璃球） | 按 [vista.png](../references/kevin-beason/vista.png) 反推的较早版本重建：太阳发光 ×2、天空发光 ×1/3、草地 ×3、去掉玻璃球与灌木 |
+| `vista` | 站点参考图的暮色版（22 球，无前景玻璃装饰球；水面仍由折射材质球表示） | 按 [vista.png](../references/kevin-beason/vista.png) 反推的较早版本重建：太阳发光 ×2、天空发光 ×1/3、草地 ×3、去掉前景玻璃装饰球与灌木（水面仍是折射材质） |
 | `vista_declaration` | 当前 `extraScenes.txt` 的声明原版（24 球，蓝灰天空） | 逐字按声明求值 |
 
 两张卡都属于 `BeasonExtraScenes` 分组；这是两份 Kevin 官方材料互相矛盾留下的版本对照。

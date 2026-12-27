@@ -60,7 +60,7 @@
 - **追踪语义**：`Scene::tracing_mode` 选择显式 SmallptGPU、经典 smallpt 或 smallpaint 绘画感；`render::cpu` 与 `shader.wgsl` 各有一份对应实现，CPU 版还承担对拍、拾取和参考快照（§4.5、§4.6）。
 - **几何**：`scene` 同时保存 `Sphere` 与有限面积 `Quad`，两者一起参与求交、发光体索引和直接光采样，GPU 上传为 `GpuSphere` / `GpuQuad`；对象编辑器目前仍只编辑球体（§4.7）。
 - **相机与导航**：`camera.rs` 只存姿态与镜头；环顾、平移、推拉、环绕和按住键移动属于 `navigation.rs` 的 `NavigationController`，它经 CPU 求交取深度/支点，并通过显式分组把整段手势合并为一步撤销（§6.4、§6.5）。
-- **导出**：`app.rs` 从 GPU 读回像素，`export.rs` 在后台线程编码 8 位 PNG、16 位 PNG 或线性 Radiance `.hdr`，再以同目录临时文件 + rename 原子落盘（读回口径见 §5.5）。
+- **导出**：`app.rs` 从 GPU 读回像素，`export.rs` 在后台线程编码 8 位 PNG、16 位 PNG 或 Radiance `.hdr`（保存 `read_display_linear` 的线性显示值，未应用 EV、最终色调映射与 Gamma；经典模式已含子像素 clamp），再以同目录临时文件 + rename 原子落盘（读回口径见 §5.5）。
 
 | 层 | 文件 | 职责 | 不做什么 |
 |---|---|---|---|
@@ -103,9 +103,11 @@ ray.direction = normalize(dir)
 ray.origin = camera.origin + ray.direction * camera.ray_start_offset   // 默认 0.1；extraScenes 多为 140
 ```
 
-**原版视场公式的提醒**：`fov_rad` 被直接当作成像平面半宽缩放，而不是先取
-`tan(fov/2)`。这是 SmallptGPU 的历史写法，我们为了保真照搬。因此标称 45° 对应的实际
-垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。内部字段 `plane_scale` 仍保存这个旧式缩放；
+**原版视场公式的提醒**：`fov_rad` 被直接用作整个成像平面的高度缩放
+（`up.length() = plane_scale`），而不是先取 `tan(fov/2)` 计算半高。像素的平面坐标
+`kcx, kcy ∈ [-0.5, 0.5]`，因此成像平面全高为 `plane_scale`、半高为 `plane_scale / 2`；
+垂直 FOV 按 `2·atan(plane_scale / 2)` 换算。这是 SmallptGPU 的历史写法，我们为了保真照搬，
+标称 45° 对应的实际垂直视场是 `2·atan(0.7854/2) ≈ 42.9°`。内部字段 `plane_scale` 仍保存这个旧式缩放；
 `.scn` 的 `fov <度>` 仍换算成 `plane_scale = radians(fov)`。界面不再把它误叫实际 FOV：
 
 ```text
@@ -125,12 +127,12 @@ ray.origin = camera.origin + ray.direction * camera.ray_start_offset   // 默认
 `extraScenes` 的 `.scn` 用可选行 `fov 29.421383` 还原 `0.5135 rad`（f32 的 `to_radians`
 会精确回到 0.5135），用 `offset 140` 设置 `ray_start_offset`，原点仍是 `(50,52,295.6)`
 （`overlap` 例外：[作者主页的参考图](../references/kevin-beason/overlap.png) 对应默认 0.1；
-`offset 140` 会让射线从另一颗玻璃球内部出发）。
+`offset 140` 会让射线起点落入场景中唯一的玻璃球内部）。
 `CameraBasis::ray` 与 WGSL `camera_ray` 都先归一化 `dir`，再乘 offset：如果先乘未归一化的
 `dir`，画面顶部像素的起点会被推到 y≈81.95，越过 y≈81.6 的天花板，形成最上方约四行的
 白带（`smallpt_cornell_top_camera_rays_start_below_the_ceiling` 钉住这个回归）。
 该偏移打包进 `GpuCamera.origin.w`。
-其中 wada 依赖这个偏移把射线起点放进前端玻璃球内部；缺省的 0.1 保留给原六个场景。
+其中 wada 依赖这个偏移把射线起点放进前端玻璃球内部；原有的 6 个 SmallptGPU 场景与 `quad_cornell` 省略 `offset`，使用缺省 0.1（`overlap` 也显式写 0.1）。
 
 ## 4. 共享的路径追踪算法
 
@@ -203,13 +205,18 @@ radiance(ray, rng):
 5. 若 `is_occluded(hit_point, direction, distance - EPSILON)` 跳过；
 6. 否则贡献 `emission · (4π·radius² · wi · wo / distance²)`。
 
-`4πr²` 是整颗发光球的面积：在球面上按面积均匀取点，相当于对发光面积积分。余弦项和
-漫反射的 `albedo/π` 组合后 `π` 约掉，因此这里没有额外的 `1/π`，与原版一致。
+`4πr²` 是整颗发光球的面积，`sample_lights` 按均匀面积 PDF 取样并直接把该面积乘进贡献。
+严格按 Lambert BRDF `albedo/π` 与均匀面积 PDF 推导，在吞吐量已经乘入 `albedo` 之后，
+球灯的几何因子应为 `4r²`（即 `4πr²/π`）；当前实现沿用 SmallptGPU 原版保真写法，仍直接乘
+`4πr²` 而不再除以 `π`，因此相对该推导多一个 `π` 因子，并不是 `π` 抵消。这是有意保留的
+保真取舍，不要顺手改实现或系数。
 
 对发光 Quad（双面发光）：先消耗两次随机数 `(s, t)` 均匀取参数点
 `q = origin + s·u + t·v`（面积 PDF = `1/|u×v|`），再检查可见性，贡献
-`emission · |u×v| · wi · |dot(direction, unit_normal)| / distance²`。同样没有额外
-`1/π`；这里用 `abs` 是因为 Quad 两面都发光，具体实现见 §4.7。
+`emission · |u×v| · wi · |dot(direction, unit_normal)| / distance²`。严格按同一套
+Lambert BRDF 与面积 PDF 推导，吞吐量已经含 `albedo` 后，面积因子应为 `|u×v|/π`；这里同样
+沿用原版保真写法，直接乘整个面积 `|u×v|` 而没有除以 `π`，相对推导多一个 `π` 因子。
+这里用 `abs` 是因为 Quad 两面都发光，具体实现见 §4.7。
 
 ### 4.3 随机数与两条路径的「顺序契约」
 
@@ -263,7 +270,10 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 作者的 extraScenes 是为**原版 smallpt** 写的，因此 `.scn` 的可选头部行
 `tracer smallpt` 会选择另一条同构实现：CPU 的 `radiance_classic_smallpt` 与 WGSL 的
 `radiance_classic`。不写该行或写 `tracer gpu` 时，仍走上面 §4 的
-SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经典语义的区别：
+SmallptGPU 显式光采样语义。当前内置场景中，6 个 SmallptGPU 场景与 `quad_cornell`（共 7 个）
+使用这套默认显式模式；9 个 `BeasonExtraScenes` 条目（7 个按声明求值的场景、vista 声明对照
+`vista_declaration`、按站点图重建的 `vista`）与 `smallpt_cornell` 共 10 个使用 `tracer smallpt`，
+`smallpaint` 使用 `tracer smallpaint`。经典语义的区别：
 
 - 不做直接光采样（不调用 `sample_lights`，也不消耗它的随机数）；
 - 命中发光体后**不**按 `last_bounce_was_specular` 门控：`total += throughput * emission`
@@ -274,11 +284,14 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
   另有一个远高于正常路径的 `CLASSIC_MAX_DEPTH = 1024` 保险丝：玻璃 `color = 1` 时轮盘
   `p = 1` 永不失败，贴着临界角进入玻璃球的折射光若被数值误差判成 `cos2t < 0`（全内反射），
   会在球内沿对称弦无限反弹；CPU 与 WGSL 都在 `depth >= 1024` 时返回当前累计值。
-- 玻璃仍用 `GLASS_IOR = 1.5` 与同一套 Snell / 菲涅耳公式。原版在 `depth ≤ 2` 时同时求反射、
-  透射两条分支并加权；这里不用递归或分支栈，仍抽一次随机数选一条，但用真实菲涅耳反射率
-  `Re` 作为反射概率、两分支权重均为 1。期望不变，同时消除原版 `P = 0.25 + 0.5·Re`
-  在 `overlap` 中反复乘以透射权重造成的萤火虫（原因与实测见 §4.5.4）。显式 SmallptGPU
-  语义的 `radiance` 仍保留原来的 `P` 公式与除法权重。
+- 玻璃仍用 `GLASS_IOR = 1.5` 与同一套 Snell / 菲涅耳公式。上游 `smallpt.cpp` 在 `depth ≤ 2`
+  时同时求反射、透射两条分支，按 `Re`、`Tr = 1 - Re` 加权相加；`depth > 2` 时才以
+  `P = 0.25 + 0.5·F` 抽一次随机数选择，并分别乘 `Re/P`、`Tr/(1-P)`。本项目 `ClassicSmallpt`
+  不用递归或分支栈，在**所有深度**都抽一次以 `clamp(F, 0, 1)`（`F` 即真实菲涅耳反射率）
+  为反射概率的单分支，两分支权重均为 1。每个深度上的期望都与上游一致，但浅层也从双分支
+  加权改成重要性采样、深层更换了采样概率，方差不同；这一统一写法消除了原版深层 `P`
+  分支在 `overlap` 中反复乘以透射权重造成的萤火虫（原因与实测见 §4.5.4）。
+  `ExplicitLights` 才在所有深度沿用 `P` 选分支，并按概率做除法权重补偿。
 
 随机数顺序在 CPU 与 WGSL 之间仍逐项一致：经典模式先用两次随机数做 §4.5.6 的 tent
 抖动（`r = 2u; dx = r<1 ? √r−1 : 1−√(2−r)`；y 同理），再进入 `radiance_classic`；
@@ -287,7 +300,7 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
 relative L1 ≈ 3.9e-4、相关 0.999979；wada2 那种全镜面万花筒对浮点舍入极敏感，
 对拍刻意选了稳定的 overlap（见 §7）。
 
-`.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
+`.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt|smallpaint`（缺省 gpu；`smallpaint` 同时选择原生小画家约定）、`offset <距离>`
 （缺省 0.1），均可按任意顺序写在 `camera` 与 `size` 之间；不写这些行的文件语义完全不变。
 `size n` 后还可跟一行 `quads m`（缺省 0），随后写 `n` 行 `sphere` 与 `m` 行 `quad`（见 §4.7）。
 
@@ -332,7 +345,7 @@ NVIDIA 上实测与 CPU 的 IEEE 除法差 1 ULP，用一次 FMA 残差修正把
 当前 CPU/GPU 对拍（64×48×4）：overlap `relative_l1 ≈ 3.88e-4`、相关 0.999979；
 sky `relative_l1 ≈ 4.00e-4`、相关 0.999999；96 spp 的 vista 云层平均约 0.050/255。
 
-**只有经典 smallpt 语义用 float-float**：显式 SmallptGPU 模式（默认 6 个场景）仍是原版
+**只有经典 smallpt 语义用 float-float**：显式 SmallptGPU 模式（上述 7 个内置场景）仍是原版
 OpenCL 的 f32 语义，便于教学对照，并保留 `EPSILON = 0.01`。经典模式恢复原版
 `smallpt.cpp` 的 `CLASSIC_EPSILON = 1e-4`，但只对普通球使用；从上一命中点出发时，
 对上一颗球单独保留 0.01 自交保护（见 §4.5.6）。直接全局改成 1e-4 会让巨型球的
@@ -342,11 +355,12 @@ f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不�
 #### 4.5.2 官方 vista 图与 extraScenes.txt 声明互相矛盾
 
 [Kevin 主页的 vista.png](http://www.kevinbeason.com/smallpt/vista.png)
-（[本地副本](../references/kevin-beason/vista.png)）是暮色粉天空、没有玻璃球和灌木；
+（[本地副本](../references/kevin-beason/vista.png)）是暮色粉天空、没有前景玻璃装饰球和灌木；
 而 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt) 里的 vista 声明
 （蓝灰天空、含一颗半径 30 的透明球）渲染出来是另一个画面。逐项试算可复现官网图：
-太阳发光 ×2、天空发光 ×1/3、草地颜色 ×3，并去掉玻璃球与灌木（256 spp 下与官方图平均
-绝对误差约 1.9/255，只剩采样噪声；相同声明的 Rust 结果与独立 C++ double 基准一致）。
+太阳发光 ×2、天空发光 ×1/3、草地颜色 ×3，并去掉半径 30 的前景玻璃装饰球与半径 8 的灌木；
+重建版的水面仍由折射材质球表示。256 spp 下与官方图平均绝对误差约 1.9/255，只剩采样噪声；
+相同声明的 Rust 结果与独立 C++ double 基准一致。
 这说明站点图来自更早的一版场景，两份官方材料本身有冲突。本节与 §4.5.4 用到的原作者成图
 统一保存在 [`references/kevin-beason/`](../references/README.md)，来源、SHA-256 与使用边界
 见 [references/README.md](../references/README.md)。
@@ -363,7 +377,7 @@ f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不�
 | 分组 | 数量 | 来源 |
 |---|---:|---|
 | `BeasonSmallpt` | 1 | `smallpt_cornell`：Kevin Beason `smallpt.cpp` 的 `spheres[]` 原文（灯半径 600、`.999` 镜面、`fov 0.5135 rad`、`offset 140`） |
-| `BeasonExtraScenes` | 9 | `sky`…`forest` 等 8 个 `extraScenes.txt` 声明，外加 `vista_declaration` 声明对照（`vista` 本身按站点参考图重建） |
+| `BeasonExtraScenes` | 9 | 7 个按 `extraScenes.txt` 声明求值的场景、vista 声明对照 `vista_declaration`，以及按站点参考图重建的 `vista` |
 | `BucciarelliSmallptGpu` | 6 | `cornell`、`simple`、`caustic`、`caustic3`、`cornell_large`、`complex`——David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包自带 `.scn` |
 | `ZsolnaiSmallpaint` | 1 | `smallpaint`——Károly Zsolnai-Fehér 的 smallpaint 绘画感场景（2010；2026-12-20 官方 GitHub 归档，MITNC-1.0） |
 | `ProjectQuadDemo` | 1 | `quad_cornell`——本项目原创的 Quad 有限平面示例：8 块墙面/地面/天花板边框 + 1 块齐平的矩形面光源 + 2 个球，不属于任何原作者材料 |
@@ -386,19 +400,22 @@ GitHub 仓库后新增了第 17 个内置场景 `smallpaint`（见 §4.6），�
 #### 4.5.4 overlap 的持久噪点：玻璃分支权重与萤火虫
 
 `overlap` 的相机在半径 300 的镜面球内，半径 150 的玻璃球里又包着一颗半径 28 的发光球。
-经典语义不做直接光采样，光只能靠随机路径反复穿过玻璃、经镜面球反弹后撞到灯。若玻璃分支
-沿原版用 `P_reflect = 0.25 + 0.5·Re` 并除以概率，近法线入射（`Re ≈ 0.04`）的两条分支
-权重是反射 `0.148`、透射 `1.315`。一条路径在镜面球与玻璃球之间来回反弹时会反复取到
-透射分支，使 throughput 乘上多个 `1.315`；超过 5 次命中后俄罗斯轮盘又用
+经典语义不做直接光采样，光只能靠随机路径反复穿过玻璃、经镜面球反弹后撞到灯。上游在
+`depth ≤ 2` 时同时求反射、透射，按 `Re`/`Tr` 加权，没有 `P` 的除法权重；到 `depth > 2`
+才用 `P_reflect = 0.25 + 0.5·Re` 选分支并除以所选概率。正是这条深层随机分支在近法线入射
+（`Re ≈ 0.04`）时产生反射 `0.148`、透射 `1.315` 两个权重。一条路径在镜面球与玻璃球之间
+来回反弹时会反复取到透射分支，使 throughput 乘上多个 `1.315`；超过 5 次命中后俄罗斯轮盘又用
 `p = max(color) = 0.93`，存活时 `color / p ≈ 1`，不再用 `0.93` 的反照率衰减来压住权重。
 结果是大片像素几乎全为 0、极少数样本值达到 10~50 的重尾：修复前 128×96×32768 spp 的
 两个独立种子渲染，显示像素 RMSE 仍有 13.74/255，8.78% 的像素最大通道差大于 32。
 
-经典 smallpt 语义因此改用标准重要性采样：以 `clamp(Re, 0, 1)` 为反射概率，反射/透射
-分支权重都为 1。期望值与原来完全相同（仍是无偏蒙特卡洛估计），但玻璃分支不再贡献
-额外权重方差；同样的 32768 spp 测试降到 RMSE 1.70/255，最大通道差大于 32 的像素为 0。
-修复后多用 8 倍样本时 RMSE 从 4.77 降到 1.70（约 2.8×，符合 `1/√N`）。显式
-SmallptGPU 模式的 `radiance` 仍保留原版 `P` 公式，`overlap` 使用的只是 `radiance_classic`。
+本项目 `ClassicSmallpt` 因统一为单分支迭代，在所有深度都以 `clamp(Re, 0, 1)` 为反射概率，
+反射/透射分支权重都为 1。它在深层与上游 `P` 估计器期望相同，但改用 `F` 作采样概率、方差
+不同；在浅层则把上游的双分支加权和改成同样无偏的随机重要性采样，方差也与上游不同。
+相对修复前本项目全深度沿用 `P` 的版本，期望仍相同（仍是无偏蒙特卡洛估计），但玻璃分支不再贡献 `P` 的除法权重方差；
+同样的 32768 spp 测试降到 RMSE 1.70/255，最大通道差大于 32 的像素为 0。修复后多用 8 倍
+样本时 RMSE 从 4.77 降到 1.70（约 2.8×，符合 `1/√N`）。显式 SmallptGPU 模式的 `radiance`
+才在所有深度保留原版 `P` 公式，`overlap` 使用的只是 `radiance_classic`。
 
 #### 4.5.5 `normalize` 的 1 ulp 与山湖云层暗带
 
@@ -802,9 +819,12 @@ next_batch  = round(next_batch * scale).clamp(1, 512)
   `gpu.size()` 比较决定是否重新注册。
 - `read_accumulation()` 把所有子像素槽合并后返回逐像素 `Vec<[f32;4]>`（xyz 总和、
   w 仍等于总 `sample_count()`），是**未做 2×2 子像素 clamp** 的原始总和，用于对拍与
-  教学观察。`read_display_linear()` 返回和 `present` 同一口径的逐像素线性颜色：
-  显式模式直接平均，经典模式先逐子像素均值 clamp 到 [0,1] 再按计数加权平均；
-  16 位 PNG / HDR 导出使用后者，所以与 8 位显示纹理在同一条显示曲线上。
+  教学观察。`read_display_linear()` 返回和 `present` 同一口径的逐像素线性显示值：
+  显式与 smallpaint 的单槽模式直接平均、保留未截断值；经典模式先逐子像素均值 clamp 到 [0,1]
+  再按计数加权平均。两条路径都尚未应用 EV、最终色调映射与 Gamma。16 位 PNG 使用这组值再走
+  与屏幕一致的显示编码；HDR 直接保存这组线性显示值，未应用 EV、最终色调映射与 Gamma。
+  因此它们不是未截断的 scene-linear 辐射亮度；若需要 scene-linear 数据，应另从累积缓冲读回
+  原始总和与计数（`read_accumulation`），或新增专用读回接口。
 - `read_display_rgba8()` 从显示纹理拷贝到缓冲。`copy_texture_to_buffer` 要求
   `bytes_per_row` 是 256 的倍数，所以先按 256 对齐读回带填充的行，再剥掉行尾填充得到紧致的
   RGBA8 字节，交给 `export::save_rgba_png` 写 PNG。17×13 的测试专门覆盖了行填充。
@@ -880,9 +900,10 @@ sequenceDiagram
 新的编辑清空重做栈。`undo/redo` 用 `mem::replace` 交换当前场景并把另一份压入相反栈。
 `sync_after_ui` 会把撤销后的场景当作普通改动同步给 GPU。
 
-相机拖拽、连续滚轮与按住键移动不用时间窗口猜边界，而是带 `NavigationController` 的
-显式分组 ID 调用 `track_grouped`：组内只把快照更新到当前场景供 GPU 同步，不立即动
-撤销/重做栈；`end_group` 在整段手势结束时压入组前快照，`cancel_group` 则丢弃整组
+相机拖拽与按住键移动由明确的开始/结束驱动，连续滚轮则靠同一显式分组在空闲阈值后请求收尾；
+它们都通过 `NavigationController` 的分组 ID 调用 `track_grouped`，而不是靠 450 ms 编辑合并窗口
+猜边界：组内只把快照更新到当前场景供 GPU 同步，不立即动撤销/重做栈；
+`end_group` 在整段手势结束时压入组前快照，`cancel_group` 则丢弃整组
 （右键取消不会留下撤销步骤，也不会清掉已有重做分支）。手势结束后的普通编辑与组
 不会因为间隔短而被误合并；`undo/redo` 遇到未结束的分组会先收尾再交换快照。
 
@@ -912,8 +933,10 @@ sequenceDiagram
 
 **手势与撤销分组：** 拖动类型在按下时锁定（`Alt > Shift > Ctrl > 无`），之后即便按住/松开
 其它修饰键也不会切换到另一动作；平移到深度、推拉锚点、环绕支点在整次手势中固定。
-中键拖动中按右键会恢复按下前的整台相机并取消该组撤销；长拖动、连续滚轮（空闲 0.35 s
-收尾）和按住键移动各自通过 `NavigationController::history_group()` 合并为一步撤销。
+中键拖动中按右键会恢复按下前的整台相机并取消该组撤销；长拖动、连续滚轮和按住键移动各自通过
+`NavigationController::history_group()` 合并为一步撤销。连续滚轮的空闲阈值 0.35 s 只在后续
+`handle_shortcuts` 的 `navigation.tick` 帧中累计，再由 `sync_after_ui` 提交收尾；暂停且界面
+没有重绘时，收尾会推迟到下一次输入或帧再处理，并非后台自动结束。
 `EditHistory::track_grouped` 在组内只确认当前快照、不立刻写撤销/重做栈；`end_group`
 才压入一步，`cancel_group` 丢弃整组。没有显式分组的滑条编辑继续用 450 ms 合并窗口。
 
@@ -923,7 +946,7 @@ sequenceDiagram
 导航偏好只影响操作，不进入 `Scene`、不触发重采样。
 
 左侧拾取、右键菜单（`FocusSelected` 等走 `Action`）、`Home`/`F`、弹窗与文件快捷键保持
-原职责；`F` 用 `Camera::look_at` 一次性朝向球心并把位置放到 3.2R 外，不会留下目标点。
+原职责；`F` 用 `Camera::look_at` 一次性朝向球心，并把位置放到球心沿当前观察方向、距球心 `clamp(3.2R, 3.0, 800.0)` 处，不会留下目标点。
 若 `ctx.egui_wants_keyboard_input()`（正在文字输入）、有弹窗或按住 `Ctrl/Alt`，键盘导航
 让路并释放按住键组。`handle_shortcuts` 每帧先 `tick` 并在焦点离开时释放按键，避免卡键。
 焦点切换快捷键特意选了 `Ctrl+B` 而不是 `Tab`——`Tab` 会被 egui 用于控件焦点导航，
@@ -931,9 +954,13 @@ sequenceDiagram
 
 ### 6.6 主题、字体与小部件
 
-- 色板、`Visuals`、字号、间距集中在 `ui/theme.rs`；各面板只引用语义常量（`ACCENT`、`TEXT_MUTED` 等）。
-  字号只用 `theme::font` 的六档（CAPTION 11 / SMALL 12 / BODY 13 / EMPHASIS 14 / TITLE 18 /
-  DISPLAY 22），`install()` 登记的 `TextStyle` 用同一组数字。
+- 色板、`Visuals`、字号、间距集中在 `ui/theme.rs`；各面板主要引用语义常量（`ACCENT`、`TEXT_MUTED` 等）。
+  主字号使用 `theme::font` 的六档（CAPTION 11 / SMALL 12 / BODY 13 / EMPHASIS 14 / TITLE 18 /
+  DISPLAY 22），但并非所有控件只使用这六档：等宽 `TextStyle::Monospace` 为 12.5，chip 为 12.0，
+  keycap 与日志行使用等宽 11.5 等专用例外。`install()` 中 `Heading` 映射到 DISPLAY，`Body` 与
+  `Button` 映射到 EMPHASIS，`Small` 映射到 CAPTION，`Monospace` 映射到 12.5；而显式正文与小字
+  常用 BODY(13) 与 SMALL(12)，因此默认 `TextStyle` 与显式标注并非逐档对齐。角色上
+  `section_title` 使用 EMPHASIS，普通页面/弹窗标题常用 TITLE，关于窗口的大标题使用 DISPLAY。
 - 中文字体不打包：`main.rs` 设置 `system_font_fallback: true`，eframe 通过
   DirectWrite / CoreText / fontconfig 按缺字回退加载系统字体；拉丁字符仍用 egui 自带字体。
 - `ui/widgets.rs` 提供 `section_title`、`pill`、`card`、`paint_chip`、`primary_button`、`keycap`、
@@ -989,7 +1016,7 @@ sequenceDiagram
   `radiance` / `sample_pixel_radiance` / `render_reference` / `render_reference_parallel` /
   `render_reference_display` / `render_reference_parallel_display`。前两个 `render_reference*`
   返回未做子像素 clamp 的原始平均；后两个是显示口径（经典模式先逐子像素 clamp 再平均）。
-- 界面用它做**画面拾取**：把点击位置换成像素中心射线，调用 `intersect_scene` 找最近球。
+- 界面用它做**画面拾取**：把点击位置换成像素中心射线，调用 `intersect_scene` 取最近图元；若为球体则选中并切到对象页，若为 Quad 则清除选择并提示对象编辑器只支持球体，空处则清除选择。
   这是选中球体的唯一依据，与 GPU 渲染解耦。
 - `render_reference(scene, w, h, samples, seed)` 返回逐像素**平均线性辐射亮度**；
   先样本后像素的循环顺序与 GPU 每次 dispatch 的样本编号一致。
@@ -1002,7 +1029,7 @@ sequenceDiagram
   - 断言阈值放宽为 `relative_l1 < 0.02` 且 `corr > 0.99`，为不同 GPU 的超越函数实现留余量。
 - 其他 GPU 测试：同种子两次渲染的累积缓冲逐元素相等、换种子后变化、增加样本时累积 xyz
   非减且 w 递增、清空后全 0 且显示纯黑、`set_tone_mapping` 不改累积、17×13 非对齐显示
-  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十七个内置场景逐个冒烟渲染；overlap 的经典语义
+  读回与 CPU `encode_rgb8` 差 ≤2、空场景、十八个内置场景逐个冒烟渲染；overlap 的经典语义
   CPU/GPU 对拍（本机 64×48×4：relative L1 ≈ 3.88e-4、相关 0.999979）；sky 的巨型球经典对拍
   （relative L1 ≈ 4.00e-4、相关 0.999999，同时验证 WGSL 的 `Df`、`df_guard` 与逐球自交保护）；
   `smallpt_cornell` 的经典显示口径对拍（32×24×8：GPU `read_display_linear`、CPU
@@ -1030,8 +1057,8 @@ sequenceDiagram
 | `renderdevice.h/.cpp`（context/queue/kernel/buffers/thread/barriers） | `render/gpu.rs` | wgpu 设备由 eframe 提供；主线程同步提交 |
 | `displayfunc.h/.cpp`（GLUT 窗口/HUD/键盘） | `src/ui/*` + `app::handle_shortcuts` | 全新布局与交互 |
 | `displayfunc` 的多设备负载可视化（`k`/`n`/`m`/`v`/`b`/`l`） | — | 选型明确不做；可在架构上扩展 |
-| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → 主线程 `read_display_rgba8` → 工作线程 `export::encode_png` + `write_atomically`，每帧 `poll_png_save` 轮询 | 写出当前显示画面 RGBA8；编码不卡 UI，先写 `.x.png.tmp` 再 rename，不留截断文件 |
-| `scenes/*.scn` | `scenes/*.scn` + `scene/library.rs` | 文件逐字节一致；`include_str!` 内嵌 |
+| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → 主线程 `read_display_rgba8` → 工作线程 `export::encode_png` + `write_atomically`，每帧 `poll_png_save` 轮询 | 写出当前显示画面 RGBA8；编码不卡 UI，先在同目录写 `.<目标文件名>.tmp` 再 rename：失败时目标保持原样、不产生截断文件，rename 失败会清理临时文件，写临时文件本身失败时可能残留隐藏的 `.tmp` |
+| `scenes/*.scn` | `scenes/*.scn` + `scene/library.rs` | 仅 SmallptGPU 自带的 6 个 `.scn` 与分发包逐字节一致；其余 12 个为改写、重建或新增，来源见 §4.5.3 与 scenes.md；全部经 `include_str!` 内嵌 |
 | `README.txt` 里的键位 | `ui/dialogs.rs` 帮助表 + README | 重新设计，见 6.5 / README |
 
 ### 8.1 原版里值得在课堂上点出来的几处
@@ -1070,10 +1097,13 @@ sequenceDiagram
 1. 把 `.scn` 放进 `scenes/`（格式：`camera`、可选的 `fov` / `tracer` / `offset`、`size n`、
     可选的 `quads m`、`n` 行 `sphere` 与 `m` 行 `quad`）。不写可选行时就是原来的
     45°、显式光采样与 0.1 起点前移；
-2. 在 `scene/library.rs` 的 `BUILTIN_SCENES` 加一项（`id`、`title`、`short_title`、`blurb`、
-   `include_str!`）；
-3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
-   可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
+2. 在 `scene/library.rs` 的 `BUILTIN_SCENES` 加一项（`id`、`title`、`short_title`、`origin`、
+   `blurb`、`include_str!`），并为它填写合适的 `BuiltinOrigin`；
+3. 跑测试并同步固定数量与来源断言：把 `BUILTIN_SCENES` 的数组长度从 18 改为新总数，向
+   `EXPECTED` 增一行，更新 `builtin_origins_keep_author_and_community_projects_apart` 的分组期望，
+   并同步界面/文档中的场景计数；`library.rs` 会检查它可解析。`render/cpu.rs` 的亮度和
+   有限性测试是手工列表，可按场景类型把新 id 加进对应测试
+   （如 `glass_and_complex_scenes_render_finite_values`）；
    `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
 4. 界面场景网格按 2 列布局自动排列（当前 18 个排成 9 行；场景页有滚动区）；
 
@@ -1094,6 +1124,8 @@ sequenceDiagram
 - 想观察统计数字可跑 `cargo test gpu_benchmark_probe --release -- --ignored --nocapture`。
 - 界面改动后重跑 `gui_qa`：脚本的点击位置从上一帧的布局矩形推导（视口图片矩形、
   「场景」页签、场景卡片都记在 `SmallptApp::layout_rects`，由 ui 层每帧写入），镜面球按
-  `CameraBasis::project` 投影到球心，不需要同步维护坐标；每步注入后用 `qa_snapshot`
-  断言状态，失败会 panic。窗口仍固定 1480×920 逻辑尺寸并关闭 `clamp_size_to_monitor_size`，
-  以免截图随显示器漂移。新增控件时把它记进 `LayoutRects`，新增步骤时补一条断言。
+  `CameraBasis::project` 投影到球心，不需要同步维护坐标。脚本在关键状态节点用 `qa_snapshot`
+  断言状态，失败会 panic；但并非每次注入都有断言，部分步骤仅靠截图人工核对（如打开右键菜单、
+  切换显式光采样），保存、打开、撤销等交互尚未纳入自动 QA。窗口仍固定 1480×920 逻辑尺寸并关闭
+  `clamp_size_to_monitor_size`，以免截图随显示器漂移。新增控件时把它记进 `LayoutRects`，
+  新增交互步骤时补一条断言并重跑，同时人工核对截图。

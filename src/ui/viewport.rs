@@ -5,8 +5,9 @@
 //! 画面上的 HUD 小标签、手势胶囊、临时环绕支点与选中球体的瞄准圈也可以画在同一个
 //! 坐标空间里。
 //!
-//! 本文件只负责「看到什么、把什么意图交给 [`crate::navigation`]」以及画 HUD；
-//! 手势的数学、深度/锚点/支点、撤销分组全部在 `NavigationController` 里，便于单测。
+//! 本文件负责视口绘制、鼠标拾取/菜单/HUD，并把拖拽与滚轮意图交给 [`crate::navigation`]；
+//! 拖拽手势的数学、深度/锚点/支点与分组生命周期主要在 `NavigationController` 里，
+//! 滚轮推拉倍率与 Shift 分量换算在这里完成，历史组的实际提交在 app 的同步阶段。
 
 use eframe::egui::{
     self, Color32, CursorIcon, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -261,7 +262,7 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         chip_bg,
     );
 
-    // 目标进度条：贴在图片最底部的一条 3px 细线。
+    // 目标进度条：贴在图片最底部的一条 3 逻辑点细线。
     if app.target_samples > 0 {
         let ratio = (app.gpu.sample_count() as f32 / app.target_samples as f32).clamp(0.0, 1.0);
         let full = Rect::from_min_max(

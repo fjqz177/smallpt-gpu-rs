@@ -2,7 +2,8 @@
 # 来源：http://www.kevinbeason.com/smallpt/extraScenes.txt
 # 原 C++ 表达式已按 double 求值后写入 f32。fov 与 tracer 是本项目的可选扩展：
 #   fov 29.421383 还原 smallpt 原版 0.5135 rad 视口缩放；tracer smallpt 选用 Kevin Beason 原版 smallpt 的路径追踪语义。
-# R=120 的蓝调镜厅与巨大的玻璃前球。原版 smallpt 相机 (50, 52, 295.6) 与 0.5135 rad 视口缩放。
+# R=120 的蓝调镜厅与巨大的镜面前球（本场景五颗球全是镜面材质 1，
+# 没有折射/玻璃球）。原版 smallpt 相机 (50, 52, 295.6) 与 0.5135 rad 视口缩放。
 camera 50 52 295.6  50 51.957388 294.6
 fov 29.421383
 tracer smallpt

@@ -4,7 +4,8 @@
 //!
 //! - `ui` 模块只负责「画」和收集用户操作，不直接管理 GPU 生命周期；
 //! - `app` 负责「做什么」：切场景、撤销、保存 PNG、根据脏状态重建 GPU 资源；
-//! - 渲染器 `render::gpu` 什么都不知道，只接受场景、相机、分辨率与种子。
+//! - 渲染器 `render::gpu` 不依赖界面或历史，只接受渲染所需输入：场景（含相机与追踪
+//!   语义）、分辨率、种子、显示参数（色调映射 / 曝光 / Gamma）、样本数与读回请求。
 //!
 //! # 一次界面刷新的完整流程
 //!
@@ -45,7 +46,7 @@ pub(crate) const INITIAL_HEIGHT: u32 = 720;
 pub(crate) const MIN_UI_DIMENSION: u32 = 160;
 /// 界面允许的最大渲染边长（GpuRenderer 本身支持到 8192）。
 pub(crate) const MAX_UI_DIMENSION: u32 = 2048;
-/// 每个样本大致占用的 GPU 帧预算（毫秒）的默认值。
+/// 每帧自适应批处理（每批若干样本）的目标 GPU 耗时预算（毫秒）默认值。
 pub const DEFAULT_FRAME_BUDGET_MS: f32 = 12.0;
 
 /// 分辨率快捷预设（宽、高、说明）。
@@ -64,7 +65,7 @@ pub(crate) const RESOLUTION_PRESETS: &[(u32, u32, &str)] = &[
 pub(crate) enum LeftTab {
     /// 场景库：内置场景卡片、简介、统计与还原。
     Scene,
-    /// 球体：筛选列表与选中球体的属性编辑器。
+    /// 对象页（按钮显示「球 N · 面 M」）：球体筛选列表与选中球体的属性编辑器。
     Objects,
 }
 
@@ -153,15 +154,16 @@ pub(crate) struct CpuPreview {
     pub elapsed: Duration,
 }
 
-/// 上一帧各关键控件的矩形，由 ui 层每帧写入；自动验收脚本靠它在下一帧算点击位置，
-/// 这样脚本不再依赖硬编码坐标。生产渲染路径不读它。
+/// 上一帧各关键控件的矩形，由 ui 层在绘制对应面板时写入；自动验收脚本靠它在下一帧
+/// 算点击位置。未绘制的面板字段可能保留更早一帧的值（例如专注模式下的左右栏），
+/// 使用方不要假设每帧都会刷新。生产渲染路径不读它。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LayoutRects {
     /// 中央视口里等比缩放后的图片矩形。
     pub viewport_image: Option<egui::Rect>,
     /// 左栏「场景」页签按钮的矩形。
     pub scene_tab_button: Option<egui::Rect>,
-    /// 这一帧真的画出来的场景卡片 `(id, 矩形)`；滚动区外的卡片不在其中。
+    /// 这一帧已布局的全部场景卡片 `(id, 矩形)`（包括被滚动区裁剪的项，不保证只含可见项）。
     pub scene_cards: Vec<(&'static str, egui::Rect)>,
     /// 右侧「路径追踪器」三个选项按钮的矩形（每帧重写）。
     pub tracing_mode_buttons: Vec<(TracingMode, egui::Rect)>,
@@ -190,7 +192,7 @@ pub struct QaLayout {
     pub smallpaint_context_button: Option<egui::Rect>,
 }
 
-/// 给自动验收脚本用的状态快照：每一步注入事件后用它断言结果。
+/// 给自动验收脚本用的状态快照：在关键状态节点后用它断言结果（并非每一步都有断言）。
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct QaSnapshot {
@@ -235,7 +237,8 @@ pub(crate) enum ExportKind {
     Png8,
     /// 16 位 RGB PNG：同样的显示编码，但保留 16 位精度。
     Png16,
-    /// Radiance `.hdr`：线性辐射亮度，不做色调映射。
+    /// Radiance `.hdr`：线性显示值，走与显示相同的口径（经典 smallpt 先逐子像素
+    /// clamp 再平均），未应用 EV/最终色调映射/Gamma；不承诺保留 >1 的动态范围。
     Hdr,
 }
 
@@ -244,7 +247,9 @@ impl ExportKind {
         match self {
             ExportKind::Png8 => "保存渲染结果（PNG）",
             ExportKind::Png16 => "导出 16 位 PNG（显示编码，16 位精度）",
-            ExportKind::Hdr => "导出线性 HDR（Radiance .hdr，无色调映射）",
+            ExportKind::Hdr => {
+                "导出线性 HDR（Radiance .hdr，线性显示值，不含 EV/最终色调映射/Gamma）"
+            }
         }
     }
 
@@ -287,8 +292,9 @@ enum ExportPixels {
 
 /// 界面通过按钮/菜单/快捷键发出的「动作」请求。
 ///
-/// 数值编辑直接改字段；凡是需要复合操作（读写文件、切换场景、重置累积）
-/// 都走这里，统一在 `apply_action` 里处理。
+/// 数值编辑直接改字段；读写文件、切换场景、重置累积等复合操作走这里，统一在
+/// `apply_action` 里处理。右侧栏切换路径追踪器与「适配亮度」是直接调用应用方法的
+/// 显式例外（`set_tracing_mode` / `fit_smallpaint_compat_scale`），不经过本枚举。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     LoadBuiltin(&'static str),
@@ -343,7 +349,7 @@ pub struct SmallptApp {
     pub(crate) pending_scene_upload: bool,
     /// 下一次自动批处理期望采样几个样本；会根据实测耗时调整。
     pub(crate) next_batch: u32,
-    /// GPU 实际渲染耗时的累计（不含界面绘制与等待用户的时间）。
+    /// 各批次墙钟耗时的累计（含 GPU 提交与同步等待，不含界面绘制和用户暂停/等待时间）。
     pub(crate) render_time: Duration,
     /// 最近一批样本的 GPU+同步耗时（毫秒）。
     pub(crate) last_batch_ms: f32,
@@ -358,7 +364,7 @@ pub struct SmallptApp {
     /// 调整分辨率时换下了旧贴图；旧 TextureId 延迟到下一帧才释放，
     /// 因为当前帧的绘制指令可能还引用着它。
     pub(crate) deferred_texture_frees: Vec<egui::TextureId>,
-    /// 顶栏 28px 品牌图标；与运行时窗口图标共用 `assets/app-icon.png`。
+    /// 顶栏 28 逻辑点品牌图标；与运行时窗口图标共用 `assets/app-icon.png`。
     pub(crate) brand_icon: egui::TextureHandle,
     pub(crate) applied_size: (u32, u32),
     pub(crate) applied_seed: u32,
@@ -377,9 +383,10 @@ pub struct SmallptApp {
     pub(crate) toast: Option<Toast>,
     pub(crate) error: Option<UiError>,
     pub(crate) cpu_preview: Option<CpuPreview>,
-    /// 有 PNG 正在后台编码时为 `Some`；同一时间只允许一个保存任务。
+    /// 有图像导出任务（8 位 PNG / 16 位 PNG / 线性 HDR）正在后台编码时为 `Some`；
+    /// 同一时间只允许一个保存任务。
     pub(crate) pending_png_save: Option<PngSave>,
-    /// 上一帧的关键控件矩形（见 [`LayoutRects]`）。
+    /// 上一帧的关键控件矩形（见 [`LayoutRects`]）。
     pub(crate) layout_rects: LayoutRects,
 }
 
@@ -538,7 +545,9 @@ impl SmallptApp {
             .position(|sphere| sphere.material == scene::Material::Specular)
     }
 
-    /// 当前画面中心射线命中的球体下标（QA 用来断言相机是否缩到了房间外壳之外）。
+    /// 当前画面中心射线命中的统一图元下标（先球体后 Quad；QA 用来断言相机是否缩到了
+    /// 房间外壳之外）。仅当命中的是球体时它才是球体列表下标；命中 Quad 时返回
+    /// `spheres.len() + Quad 下标`。
     #[doc(hidden)]
     pub fn qa_center_hit_index(&self) -> Option<usize> {
         let (width, height) = self.gpu.size();
@@ -598,12 +607,13 @@ impl SmallptApp {
         self.scene != self.pristine
     }
 
-    /// 界面切换路径追踪语义的唯一入口。
+    /// 界面切换路径追踪语义的唯一入口（由右侧栏按钮直接调用，不经 `Action`）。
     ///
-    /// 普通 smallpt 场景（`smallpaint_native == false`）第一次切到 smallpaint 时，
+    /// 普通 smallpt 场景（`smallpaint_native == false`）每次切入 smallpaint 绘画感时，
     /// 需要重新标定亮度：原版 smallpaint 把材质颜色当 0–255 用、漫反射带 0.1 魔法
     /// 系数并且最后 ÷255；普通 smallpt 的颜色在 0–1、光也按显式光采样标定。
     /// 这里先用低分辨率 CPU 预采样估算一个倍率写回 `Scene`，之后 CPU 与 GPU 都乘它。
+    /// 这一步是同步 CPU 计算，结果会参与撤销；再次从其他语义切回 painterly 会重算。
     pub(crate) fn set_tracing_mode(&mut self, mode: TracingMode) {
         if self.scene.tracing_mode == mode {
             return;
@@ -624,6 +634,9 @@ impl SmallptApp {
     }
 
     /// 为当前普通场景估算 smallpaint 通用绘画感的亮度倍率。
+    ///
+    /// 由 `set_tracing_mode` 在普通场景切入 painterly 时调用，也可由右侧栏「适配亮度」
+    /// 按钮直接调用；这条 UI 快捷路径同样不经 `Action`。
     ///
     /// 只用 current-scene 的一次低分辨率 CPU 预采样（不碰 GPU 累积）。目标是把
     /// 「Clamp + 当前 Gamma」下的平均显示亮度对齐到约 0.45，接近原版 smallpaint
@@ -869,10 +882,11 @@ impl SmallptApp {
         )
     }
 
-    /// 从累积缓冲读回与显示口径一致的逐像素**线性平均**亮度。
+    /// 从累积缓冲读回与显示同口径的逐像素**线性显示值**。
     ///
-    /// 经典 smallpt 模式已包含 2×2 子像素先 clamp 再平均的原版语义；尚未做 EV、
-    /// 色调映射和伽马。16 位 PNG 与 HDR 导出用；8 位 PNG 走显示纹理，不经过这里。
+    /// 经典 smallpt 模式先对 2×2 子像素均值逐通道 clamp 到 `[0, 1]` 再平均；这里
+    /// 尚未应用 EV、最终色调映射和 Gamma，因此不承诺保留 >1 的动态范围。
+    /// 16 位 PNG 与 HDR 导出用；8 位 PNG 走显示纹理，不经过这里。
     fn read_linear_image(&self) -> Vec<Vec3> {
         self.gpu.read_display_linear()
     }
@@ -987,9 +1001,9 @@ impl SmallptApp {
                 );
             }
             Err(message) => {
-                log::error!("无法保存 PNG {}：{message}", job.path.display());
+                log::error!("无法保存图像 {}：{message}", job.path.display());
                 self.error = Some(UiError {
-                    title: "无法保存 PNG".to_owned(),
+                    title: "无法保存图像".to_owned(),
                     detail: message,
                 });
             }
@@ -1074,9 +1088,10 @@ impl SmallptApp {
         self.reveal_selected = true;
     }
 
-    /// 把相机拉到选中球体正前方（保持当前观察方向，距离取半径的 3.2 倍）。
+    /// 把相机拉到选中球体正前方（保持当前观察方向；距离为 `半径 × 3.2`，
+    /// 再夹到 `3.0..=800.0`）。
     ///
-    /// 房间墙壁这种半径上万的「巨型球」不适合当聚焦对象，会给出提示并保持不动。
+    /// 半径大于 500 的球（如房间墙壁用的巨型球）不适合当聚焦对象，会给出提示并保持不动。
     fn focus_selected(&mut self, ctx: &egui::Context) {
         let Some(index) = self.selected_sphere else {
             self.set_toast("先在画面里点选一个球体，或按 [ / ] 选择", ToastTone::Info);
@@ -1121,9 +1136,10 @@ impl SmallptApp {
 
     /// 用 CPU 参考实现渲染一张低分辨率小图，放进「CPU 参考对照」弹窗。
     ///
-    /// 分辨率会自动缩小（球多的场景更小），避免教学对照按钮把界面卡住太久：
+    /// 分辨率会自动缩小（图元多的场景更小），避免教学对照按钮把界面卡住太久：
     /// 普通场景约 240×180 / 4 spp，复杂场景约 144×108 / 1 spp。
-    /// 渲染走 `render_reference_parallel`（与单线程版逐位相同的按行分片）。
+    /// 渲染走 `render_reference_parallel_display`（显示口径版，与单线程显示版逐位相同的
+    /// 按行分片）。
     fn build_cpu_preview(&mut self, ctx: &egui::Context) {
         let heavy_scene = self.scene.primitive_count() > 100;
         let max_side = if heavy_scene { 144.0 } else { 240.0 };
@@ -1133,7 +1149,7 @@ impl SmallptApp {
         let samples = if heavy_scene { 1 } else { 4 };
 
         let started = Instant::now();
-        // 并行版与单线程版逐位相同，只是按行分片到各线程；复杂场景的快照不再卡界面。
+        // display 并行版与单线程显示版逐位相同，只是按行分片到各线程；复杂场景的快照不再卡界面。
         // 用 display 版让经典 smallpt 的 2×2 子像素 clamp 与 GPU 显示一致。
         let linear = crate::render::cpu::render_reference_parallel_display(
             &self.scene,
