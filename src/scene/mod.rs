@@ -290,6 +290,18 @@ impl Scene {
         }
     }
 
+    /// 当前场景是否可以使用 `mode` 这套路径追踪语义。
+    ///
+    /// 原生 smallpaint 场景（`tracer smallpaint`）把材质颜色写成 0–255、光源是半径
+    /// 0.0001 的点光源，这些约定只和 [`TracingMode::SmallpaintPainterly`] 配套。
+    /// 若强行走显式/经典 smallpt：材质色大于 1 会让经典模式超过 5 次弹射后的俄罗斯
+    /// 轮盘概率 `p = max(color)` 恒大于 1，路径几乎必然走到 1024 层保险丝；而经典模式
+    /// 又不采样光源，几乎不可能随机撞中那颗点光源，结果既慢又全黑。因此界面必须用
+    /// 本方法拦截，而不是把三种模式无条件开放给所有场景。
+    pub fn supports_tracing_mode(&self, mode: TracingMode) -> bool {
+        !self.smallpaint_native || mode == TracingMode::SmallpaintPainterly
+    }
+
     /// 球体数量。
     #[inline]
     pub fn sphere_count(&self) -> usize {
@@ -416,6 +428,30 @@ mod tests {
             vec![unlit(0.0)],
         );
         assert!(dark.emissive_indices().is_empty());
+    }
+
+    #[test]
+    fn native_smallpaint_scene_only_supports_smallpaint_tracer() {
+        let native = library::find_builtin("smallpaint")
+            .expect("smallpaint 内置场景应存在")
+            .load();
+        assert!(native.smallpaint_native);
+        for mode in TracingMode::ALL {
+            assert_eq!(
+                native.supports_tracing_mode(mode),
+                mode == TracingMode::SmallpaintPainterly,
+                "原生 smallpaint 场景（0–255 量纲 + 0.0001 半径点光源）只适配 smallpaint 语义：{mode:?}"
+            );
+        }
+
+        let regular = library::default_scene().load();
+        assert!(!regular.smallpaint_native);
+        for mode in TracingMode::ALL {
+            assert!(
+                regular.supports_tracing_mode(mode),
+                "普通 smallpt 场景应可在三种追踪语义间切换：{mode:?}"
+            );
+        }
     }
 
     #[test]

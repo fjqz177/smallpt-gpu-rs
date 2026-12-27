@@ -51,13 +51,23 @@ fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
                 TracingMode::ClassicSmallpt => "原版 smallpt",
                 TracingMode::SmallpaintPainterly => "smallpaint",
             };
+            let available = app.scene.supports_tracing_mode(mode);
             let response = ui
-                .add_sized(
-                    [width, 27.0],
-                    egui::Button::new(RichText::new(short_label).size(font::CAPTION))
-                        .selected(app.scene.tracing_mode == mode),
+                .add_enabled_ui(available, |ui| {
+                    ui.add_sized(
+                        [width, 27.0],
+                        egui::Button::new(RichText::new(short_label).size(font::CAPTION))
+                            .selected(app.scene.tracing_mode == mode),
+                    )
+                })
+                .inner;
+            let response = if available {
+                response.on_hover_text(mode.description())
+            } else {
+                response.on_disabled_hover_text(
+                    "原生 smallpaint 场景使用 0–255 材质与 0.0001 半径点光源，只适配 smallpaint 追踪器；要对比其他模式，请先载入普通 smallpt 场景。",
                 )
-                .on_hover_text(mode.description());
+            };
             app.layout_rects
                 .tracing_mode_buttons
                 .push((mode, response.rect));
@@ -66,9 +76,16 @@ fn tracing_section(app: &mut SmallptApp, ui: &mut Ui, actions: &mut Vec<Action>)
             }
         }
     });
-    widgets::hint(ui, app.scene.tracing_mode.description());
+    if app.scene.smallpaint_native {
+        widgets::hint(
+            ui,
+            "这是原版 smallpaint 的原生场景（0–255 材质 + 0.0001 半径点光源），只适配 smallpaint 追踪器；切到显式光采样或原版 smallpt 会几乎全黑且极慢。要对比，请先选择普通 smallpt 场景。",
+        );
+    } else {
+        widgets::hint(ui, app.scene.tracing_mode.description());
+    }
 
-    if app.scene.tracing_mode == TracingMode::SmallpaintPainterly {
+    if app.scene.tracing_mode == TracingMode::SmallpaintPainterly || app.scene.smallpaint_native {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             let load_scene = ui

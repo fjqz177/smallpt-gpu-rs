@@ -608,6 +608,15 @@ impl SmallptApp {
         if self.scene.tracing_mode == mode {
             return;
         }
+        if !self.scene.supports_tracing_mode(mode) {
+            let message = format!(
+                "当前是 smallpaint 原生场景，只适配 smallpaint 追踪器；切到「{}」会几乎全黑并把路径拖到 1024 层上限。请先载入普通 smallpt 场景。",
+                mode.label()
+            );
+            log::warn!("{message}");
+            self.set_toast(message, ToastTone::Warn);
+            return;
+        }
         self.scene.tracing_mode = mode;
         if mode == TracingMode::SmallpaintPainterly && !self.scene.smallpaint_native {
             self.fit_smallpaint_compat_scale();

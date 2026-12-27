@@ -342,6 +342,14 @@ impl eframe::App for QaApp {
                 frame,
                 "点击「原作显示」应把 Gamma 设为 1.0（原作直接写 0–255）",
             ),
+            672 => check(
+                snapshot.scene_id == Some("smallpaint")
+                    && snapshot.tracing_mode == TracingMode::SmallpaintPainterly
+                    && snapshot.smallpaint_native
+                    && (snapshot.gamma - 1.0).abs() < 1.0e-6,
+                frame,
+                "点击被禁用的「原版 smallpt」不得离开 smallpaint 原生场景的绘画感模式",
+            ),
             764 => check(
                 snapshot.scene_id == Some("smallpaint")
                     && snapshot.tracing_mode == TracingMode::SmallpaintPainterly
@@ -545,6 +553,15 @@ impl eframe::App for QaApp {
         }
         if let Some(rect) = layout.smallpaint_context_button {
             click_at(events, frame, 658, rect.center());
+        }
+        // 原生 smallpaint 场景切到经典 smallpt 会把 0–255 材质当成反照率并让路径走到
+        // 1024 层上限，同时几乎撞不到 0.0001 半径点光源。按钮应禁用，点击后状态不变。
+        if let Some((_, rect)) = layout
+            .tracing_mode_buttons
+            .iter()
+            .find(|(mode, _)| *mode == TracingMode::ClassicSmallpt)
+        {
+            click_at(events, frame, 666, rect.center());
         }
         // ---------- smallpaint 通用绘画感（普通 smallpt 场景） ----------
         if let Some((_, card)) = layout.scene_cards.iter().find(|(id, _)| *id == "cornell") {

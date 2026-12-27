@@ -567,6 +567,32 @@ relative L1 ≈ 2.2e-2、相关 0.985（均值 1.37118 对 1.37257）——阈�
 场景在自动倍率后都有限且均值对齐到目标。**这是实验性兼容**：玻璃/镜面配置（例如
 wada 镜厅）与 smallpaint 的折射规则并不匹配，观感和稳定性会因场景而异。
 
+#### 4.6.5 原生 smallpaint 场景只允许 smallpaint 语义
+
+`smallpaint_native == true` 的场景（内置 `smallpaint` 与任何 `tracer smallpaint` 的
+`.scn`）只适配 [`TracingMode::SmallpaintPainterly`]，不能把三种追踪器当成对任意场景都
+可互换的选项。以 `scenes/smallpaint.scn` 为例，材质颜色是 4–12、发光 120、点光源半径
+0.0001；把它切到 [`TracingMode::ClassicSmallpt`] 后：
+
+- 经典模式用 `p = max(color)` 做俄罗斯轮盘。这些颜色让 `p > 1` 恒成立，轮盘不会终止，
+  几乎每条路径都走到 `CLASSIC_MAX_DEPTH = 1024` 保险丝；原本约十次表面命中的小场景
+  因此慢了约两个数量级。
+- 经典模式不做直接光采样，而随机弹射几乎不可能命中半径 0.0001 的点光源，画面均值
+  接近或等于 0；切到显式光采样虽会在 7 次命中内结束，但同样因点光源面积与 0–255
+  量纲不匹配而几乎全黑。
+
+实测（RTX 4060 Laptop / Vulkan，960×720，每像素 1 样本，同种子）：原版 smallpt 约
+496 ms、显示均值 0/255；smallpaint 约 2 ms、均值 118/255。因此把原生 smallpaint
+场景切到另外两种模式不是可用的教学对比。
+
+`Scene::supports_tracing_mode(mode)` 是这条规则的唯一判定：原生 smallpaint 场景只返回
+`SmallpaintPainterly` 可用，普通场景三者均可用。右侧按钮按它禁用；即使有代码绕过界面
+调用 `SmallptApp::set_tracing_mode`，也会被同一判定拦截并给出 Toast 与日志，不会改
+追踪模式或清空累积。想体验显式光采样/原版 smallpt，请先载入普通 smallpt 场景
+（它们仍可随时切到 smallpaint 通用绘画感）。回归测试
+`native_smallpaint_scene_only_supports_smallpaint_tracer` 钉住判定，真实窗口 QA 在
+smallpaint 原生场景点击被禁用的「原版 smallpt」并断言追踪器与 Gamma 均未变化。
+
 ### 4.7 有限面积平面（Quad）与矩形面光源
 
 `Scene.quads: Vec<Quad>` 与球体并存。一个 Quad 用 `origin` 和两条边向量
