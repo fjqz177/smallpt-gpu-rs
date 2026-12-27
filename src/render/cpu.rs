@@ -58,7 +58,7 @@ use crate::sampling::{
     radical_inverse_base2, sample_cosine_hemisphere, sample_uniform_sphere,
     smallpaint_correlated_hemisphere,
 };
-use crate::scene::{Material, Scene, Sphere, TracingMode};
+use crate::scene::{Material, Quad, Scene, Sphere, TracingMode};
 
 /// 光线与表面相交时允许的最近距离，沿用原版的 `EPSILON 0.01`。
 ///
@@ -71,6 +71,15 @@ pub const EPSILON: f32 = 0.01;
 /// 0.01 以下（实测约 0.008），用显式模式的 `EPSILON = 0.01` 会把真正的下一面墙当成
 /// 自交丢掉，射线随后穿出房间命中室外灯球，在天花板与墙的交线上留下一条白缝。
 pub const CLASSIC_EPSILON: f32 = 1.0e-4;
+
+/// 经典 smallpt 的保险丝深度上限。
+///
+/// 经典语义没有原版 `MAX_DEPTH = 6` 硬上限，靠俄罗斯轮盘终止；但玻璃的
+/// `color = 1` 时 `p = max(color) = 1`，轮盘永远不会失败。数值上贴着临界角的
+/// 折射光一旦在玻璃球内部被算成 `cos2t < 0`（全内反射），就会沿对称弦无限
+/// 反弹，CPU 卡死、GPU 触发设备丢失。这个上限远高于正常路径的深度，只在
+/// 这类失控路径上截断并返回当前累计值；CPU 与 WGSL 用同一个值。
+pub const CLASSIC_MAX_DEPTH: u32 = 1024;
 
 /// 经典 smallpt 的每像素子像素数：原版是 2×2，共 4 个各自独立累积的 tent 采样层。
 pub const CLASSIC_SUBPIXEL_COUNT: usize = 4;
@@ -90,7 +99,7 @@ pub const SMALLPAINT_IOR: f32 = 1.9;
 pub const SMALLPAINT_EPSILON: f32 = 1.0e-4;
 /// 半径不小于这个值的球体在 smallpaint 模式里按「房间平面」处理。
 ///
-/// smallpaint 原作的墙是六个平面；本项目的场景格式只有球体，所以内置
+/// smallpaint 原作的墙是六个平面；内置
 /// `scenes/smallpaint.scn` 用半径 10000 的巨型球近似它们。若沿用原版「假设方向是
 /// 单位向量」的球面求交，巨型球并不会等价于平面（未归一化的方向会得到完全不同
 /// 的判别式）。因此 smallpaint 内核把半径 ≥ 1000 的球换成它的切平面来求交与取法线，
@@ -106,13 +115,76 @@ pub const SMALLPAINT_DIFFUSE_SCALE: f32 = 0.1;
 /// 的舍入方式（本项目 +0.5，原版直接截断，通常 ≤1 级）。
 pub const SMALLPAINT_DISPLAY_DIVISOR: f32 = 255.0;
 
-/// 「光线打到了哪个球、距离多远」。
+/// 「光线打到了哪个图元、距离多远」。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
     /// 沿射线方向的距离参数 `t`。
     pub t: f32,
-    /// 被命中球体在 `scene.spheres` 中的下标。
+    /// 统一图元下标：`[0, spheres.len())` 是球体，之后是 `scene.quads`。
+    ///
+    /// 先球后 Quad 的顺序让旧场景（没有 Quad）的下标完全不变，也方便界面判断
+    /// 一次拾取命中的是不是可编辑的球体。
     pub index: usize,
+}
+
+/// CPU 路径追踪里对「命中图元」的轻量引用，统一取材质/发光/法线。
+#[derive(Clone, Copy, Debug)]
+enum SurfaceRef<'a> {
+    Sphere(&'a Sphere),
+    Quad(&'a Quad),
+}
+
+impl<'a> SurfaceRef<'a> {
+    #[inline]
+    fn from_hit(scene: &'a Scene, index: usize) -> Self {
+        let sphere_count = scene.spheres.len();
+        if index < sphere_count {
+            Self::Sphere(&scene.spheres[index])
+        } else {
+            Self::Quad(&scene.quads[index - sphere_count])
+        }
+    }
+
+    #[inline]
+    fn emission(self) -> Vec3 {
+        match self {
+            Self::Sphere(sphere) => sphere.emission,
+            Self::Quad(quad) => quad.emission,
+        }
+    }
+
+    #[inline]
+    fn color(self) -> Vec3 {
+        match self {
+            Self::Sphere(sphere) => sphere.color,
+            Self::Quad(quad) => quad.color,
+        }
+    }
+
+    #[inline]
+    fn material(self) -> Material {
+        match self {
+            Self::Sphere(sphere) => sphere.material,
+            Self::Quad(quad) => quad.material,
+        }
+    }
+
+    #[inline]
+    fn is_emissive(self) -> bool {
+        match self {
+            Self::Sphere(sphere) => sphere.is_emissive(),
+            Self::Quad(quad) => quad.is_emissive(),
+        }
+    }
+
+    /// 单位几何法线；球面法线由球心指向命中点，Quad 法线恒定。
+    #[inline]
+    fn normal(self, hit_point: Vec3) -> Vec3 {
+        match self {
+            Self::Sphere(sphere) => (hit_point - sphere.center).normalize(),
+            Self::Quad(quad) => quad.normal(),
+        }
+    }
 }
 
 /// 求一条射线与单个球面的最近正交点（射线方程见函数体注释）。
@@ -155,6 +227,49 @@ pub fn intersect_sphere(sphere: &Sphere, ray: &Ray) -> Option<f32> {
     }
     let t_far = (b + root) / direction_len_sq;
     if t_far > EPSILON { Some(t_far) } else { None }
+}
+
+/// 求一条射线与有限面积平行四边形的最近正交点。
+///
+/// 设四边形 `P(s, t) = origin + s·u + t·v`（`s, t ∈ [0, 1]`），平面法线
+/// `N = u × v`（长度就是面积）。先求射线与无限平面的交点，再解 Gram 方程
+/// 得到局部坐标 `(s, t)` 并检查边界。四边形是双面的，`N` 朝哪一侧都能命中。
+/// 与 WGSL 的 `intersect_quad` 逐句对应，`epsilon` 是最近交点下限。
+#[inline]
+fn intersect_quad_with_epsilon(quad: &Quad, ray: &Ray, epsilon: f32) -> Option<f32> {
+    let normal_area = quad.normal_area();
+    let denominator = normal_area.dot(ray.direction);
+    if denominator == 0.0 {
+        return None;
+    }
+    let t = normal_area.dot(quad.origin - ray.origin) / denominator;
+    if t.is_nan() || t <= epsilon {
+        return None;
+    }
+
+    let point = ray.at(t);
+    let relative = point - quad.origin;
+    let uu = quad.edge_u.length_sq();
+    let uv = quad.edge_u.dot(quad.edge_v);
+    let vv = quad.edge_v.length_sq();
+    let determinant = uu * vv - uv * uv;
+    if determinant.is_nan() || determinant <= 0.0 {
+        return None;
+    }
+    let ru = relative.dot(quad.edge_u);
+    let rv = relative.dot(quad.edge_v);
+    let s = (vv * ru - uv * rv) / determinant;
+    let local_v = (uu * rv - uv * ru) / determinant;
+    if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&local_v) {
+        return None;
+    }
+    Some(t)
+}
+
+/// 显式 / SmallptGPU 语义下的 Quad 求交（最近交点下限为 [`EPSILON`]）。
+#[inline]
+pub fn intersect_quad(quad: &Quad, ray: &Ray) -> Option<f32> {
+    intersect_quad_with_epsilon(quad, ray, EPSILON)
 }
 
 /// 用两个 `f32` 表示一个更宽尾数的小数（float-float / double-float）。
@@ -302,12 +417,15 @@ pub fn intersect_scene_precise(scene: &Scene, ray: &Ray) -> Option<Hit> {
     intersect_scene_precise_guarded(scene, ray, None)
 }
 
-/// 经典 smallpt 的最近命中；`previous_hit` 是当前射线出发时刚离开的那颗球。
+/// 经典 smallpt 的最近命中；`previous_hit` 是当前射线出发时刚离开的图元统一下标。
 ///
 /// 巨型墙球以 f32 坐标表示时，命中点 `ray.at(t)` 的坐标量化误差可达 0.004；若对所有球
 /// 都用原版的 1e-4，下一跳可能因这一点误差再次“命中”同一颗球（CPU 与 GPU 的舍入
 /// 方向还不同，会破坏对拍）。这里只对 `previous_hit` 保留显式模式的 0.01 自交保护，
 /// 其他球（例如接缝另一侧只隔着 0.008 的相邻墙）仍按原版 1e-4 正常命中。
+///
+/// 叠加 Quad 后仍按统一图元下标从大到小检查（先 Quad、后球体），严格 `<` 才替换，
+/// 与 GPU 的遍历顺序保持一致；没有 Quad 的旧场景行为逐位不变。
 fn intersect_scene_precise_guarded(
     scene: &Scene,
     ray: &Ray,
@@ -315,6 +433,22 @@ fn intersect_scene_precise_guarded(
 ) -> Option<Hit> {
     let mut best_t = 1.0e20_f32;
     let mut best_index = None;
+
+    let sphere_count = scene.spheres.len();
+    for (index, quad) in scene.quads.iter().enumerate().rev() {
+        let unified = sphere_count + index;
+        let epsilon = if previous_hit == Some(unified) {
+            EPSILON
+        } else {
+            CLASSIC_EPSILON
+        };
+        if let Some(t) = intersect_quad_with_epsilon(quad, ray, epsilon)
+            && t < best_t
+        {
+            best_t = t;
+            best_index = Some(unified);
+        }
+    }
 
     for (index, sphere) in scene.spheres.iter().enumerate().rev() {
         let epsilon = if previous_hit == Some(index) {
@@ -333,13 +467,24 @@ fn intersect_scene_precise_guarded(
     best_index.map(|index| Hit { t: best_t, index })
 }
 
-/// 在场景所有球体中找最近的命中。
+/// 在场景所有球体与 Quad 中找最近的命中。
 ///
 /// 按原版习惯**从后往前**遍历，只有严格更近（`t < best_t`）才替换；
-/// 因而两个球距离完全相同时会选下标更大的那个。结果与遍历方向无关的直觉场景不受影响。
+/// 统一图元下标先球后 Quad，因此这里先倒序检查 Quad、再倒序检查球体：距离完全相同时
+/// 会选统一下标更大的那个。没有 Quad 的旧场景与原来的球体倒序遍历完全一致。
 pub fn intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
     let mut best_t = 1.0e20_f32; // 与原版相同的「很远很远」初始值
     let mut best_index = None;
+
+    let sphere_count = scene.spheres.len();
+    for (index, quad) in scene.quads.iter().enumerate().rev() {
+        if let Some(t) = intersect_quad(quad, ray)
+            && t < best_t
+        {
+            best_t = t;
+            best_index = Some(sphere_count + index);
+        }
+    }
 
     for (index, sphere) in scene.spheres.iter().enumerate().rev() {
         if let Some(t) = intersect_sphere(sphere, ray)
@@ -353,18 +498,25 @@ pub fn intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
     best_index.map(|index| Hit { t: best_t, index })
 }
 
-/// 阴影射线检测：从 `ray.origin` 沿 `ray.direction` 走 `max_t` 距离之内有没有球？
+/// 阴影射线检测：从 `ray.origin` 沿 `ray.direction` 走 `max_t` 距离之内有没有几何体？
 ///
 /// 只要有任意交点距离 `d < max_t` 就返回 `true`。调用方传入的 `max_t` 通常是
 /// 「到光源的距离减去 `EPSILON`」，避免把光源自己算成遮挡物。
 pub fn is_occluded(scene: &Scene, ray: &Ray, max_t: f32) -> bool {
+    let quad_blocks = scene
+        .quads
+        .iter()
+        .any(|quad| matches!(intersect_quad(quad, ray), Some(d) if d < max_t));
+    if quad_blocks {
+        return true;
+    }
     scene
         .spheres
         .iter()
         .any(|sphere| matches!(intersect_sphere(sphere, ray), Some(d) if d < max_t))
 }
 
-/// 直接光采样：在漫反射命中点 `hit_point` 处，对所有发光球体做一次蒙特卡洛估计。
+/// 直接光采样：在漫反射命中点 `hit_point` 处，对所有发光图元做一次蒙特卡洛估计。
 ///
 /// 对每盏球形灯：
 ///
@@ -382,9 +534,17 @@ pub fn is_occluded(scene: &Scene, ray: &Ray, max_t: f32) -> bool {
 /// 这个估计量与漫反射的 BRDF（`albedo/π`）和余弦项组合后，`π` 恰好被约掉，
 /// 所以这里不需要额外乘 `1/π`——和原版的做法一致。
 ///
+/// 对每盏发光 Quad（双面发光）：
+///
+/// 1. 消耗两次 `[0, 1)` 随机数 `(s, t)`，在参数平面上均匀取出点
+///    `origin + s·u + t·v`；面积 PDF 为 `1 / |u × v|`；
+/// 2. `wo = |direction · unit_normal|`（双面都发光），`wi = direction · normal`；
+/// 3. 可见时贡献 `Le · area · wi · wo / distance²`，`π` 同样与 BRDF 约掉。
+///
 /// # 随机数顺序
 ///
-/// 每一盏发光球**无论之后是否被遮挡**都会先消耗两次随机数（取灯面点）。
+/// 每一盏发光图元**无论之后是否被遮挡**都会先消耗两次随机数（取灯面点）。
+/// 发光列表先球体、后 Quad，与 [`Scene::emissive_indices`] 的 GPU 顺序一致。
 /// WGSL 版本必须按完全相同的顺序调用，否则两条路径的采样序列会对不上。
 pub fn sample_lights(scene: &Scene, hit_point: Vec3, normal: Vec3, rng: &mut Rng) -> Vec3 {
     let mut result = Vec3::ZERO;
@@ -424,6 +584,45 @@ pub fn sample_lights(scene: &Scene, hit_point: Vec3, normal: Vec3, rng: &mut Rng
         }
 
         let scale = 4.0 * PI * light.radius * light.radius * wi * wo / (distance * distance);
+        result += light.emission * scale;
+    }
+
+    for light in &scene.quads {
+        if !light.is_emissive() {
+            continue;
+        }
+
+        let s = rng.next_f32();
+        let t = rng.next_f32();
+        let light_point = light.origin + light.edge_u * s + light.edge_v * t;
+        let normal_area = light.normal_area();
+        let area = normal_area.length();
+        if area.is_nan() || area <= 0.0 {
+            continue;
+        }
+        let light_normal = normal_area * (1.0 / area);
+        let mut direction = light_point - hit_point;
+        let distance = direction.length();
+        if distance <= 0.0 {
+            continue;
+        }
+        direction *= 1.0 / distance;
+
+        let wo = direction.dot(light_normal).abs();
+        if wo <= 0.0 {
+            continue;
+        }
+        let wi = direction.dot(normal);
+        if wi <= 0.0 {
+            continue;
+        }
+
+        let shadow_ray = Ray::new(hit_point, direction);
+        if is_occluded(scene, &shadow_ray, distance - EPSILON) {
+            continue;
+        }
+
+        let scale = area * wi * wo / (distance * distance);
         result += light.emission * scale;
     }
 
@@ -471,10 +670,9 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
             // 没有几何体就返回黑色（原版 simple/caustic 的「天空」就是黑背景）。
             return total;
         };
-        let object = &scene.spheres[hit.index];
-
         let hit_point = ray.at(hit.t);
-        let normal = (hit_point - object.center).normalize();
+        let surface = SurfaceRef::from_hit(scene, hit.index);
+        let normal = surface.normal(hit_point);
 
         // 原版：dp = dot(normal, ray.d)；nl = -sign(dp) * normal。
         // 我们改用 if 避免 dp == 0 时 sign 返回 0 把法线变成零向量（等价于更稳健的实现）。
@@ -482,20 +680,20 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
         let nl = if cos_in < 0.0 { normal } else { -normal };
 
         // ---------- 发光体：只把它「看见」的情况计入画面 ----------
-        if object.is_emissive() {
+        if surface.is_emissive() {
             if last_bounce_was_specular {
-                total += throughput * object.emission * cos_in.abs();
+                total += throughput * surface.emission() * cos_in.abs();
             }
             return total;
         }
 
-        match object.material {
+        match surface.material() {
             // ---------- 漫反射 DIFF ----------
             Material::Diffuse => {
                 last_bounce_was_specular = false;
 
                 // 光线能量乘上表面颜色；之后不管直接光还是间接光都用新的吞吐量。
-                throughput *= object.color;
+                throughput *= surface.color();
 
                 // 1) 直接光采样：连向所有发光球，降低「等随机弹射恰好撞到灯」的噪声。
                 let direct = sample_lights(scene, hit_point, nl, rng);
@@ -509,7 +707,7 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
             // ---------- 镜面反射 SPEC ----------
             Material::Specular => {
                 last_bounce_was_specular = true;
-                throughput *= object.color;
+                throughput *= surface.color();
 
                 // 反射公式：d' = d - 2(d·n)n
                 let new_direction = ray.direction - normal * (2.0 * normal.dot(ray.direction));
@@ -530,7 +728,7 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
 
                 if cos2t < 0.0 {
                     // 全内反射：没有透射解，只能反射。不额外乘概率权重。
-                    throughput *= object.color;
+                    throughput *= surface.color();
                     ray = Ray::new(hit_point, reflected);
                 } else {
                     // 斯涅尔定律求透射方向。推导细节与原版一致。
@@ -552,10 +750,10 @@ fn radiance_explicit_lights(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
                     let transmit_weight = transmittance / (1.0 - p_reflect);
 
                     if rng.next_f32() < p_reflect {
-                        throughput *= object.color * reflect_weight;
+                        throughput *= surface.color() * reflect_weight;
                         ray = Ray::new(hit_point, reflected);
                     } else {
-                        throughput *= object.color * transmit_weight;
+                        throughput *= surface.color() * transmit_weight;
                         ray = Ray::new(hit_point, transmitted);
                     }
                 }
@@ -594,32 +792,35 @@ fn radiance_classic_smallpt(scene: &Scene, start_ray: Ray, rng: &mut Rng) -> Vec
     let mut previous_hit: Option<usize> = None;
 
     loop {
+        if depth >= CLASSIC_MAX_DEPTH {
+            return total;
+        }
         let Some(hit) = intersect_scene_precise_guarded(scene, &ray, previous_hit) else {
             return total;
         };
         previous_hit = Some(hit.index);
-        let object = &scene.spheres[hit.index];
         let hit_point = ray.at(hit.t);
-        let normal = (hit_point - object.center).normalize();
+        let surface = SurfaceRef::from_hit(scene, hit.index);
+        let normal = surface.normal(hit_point);
         let cos_in = normal.dot(ray.direction);
         let nl = if cos_in < 0.0 { normal } else { -normal };
 
         // 原版：f=obj.c；p=max(f)；if (++depth>5) 用 p 做俄罗斯轮盘。
-        let mut f = object.color;
+        let mut f = surface.color();
         let p = f.x.max(f.y).max(f.z);
         depth += 1;
         if depth > 5 {
             if rng.next_f32() < p {
                 f *= 1.0 / p;
             } else {
-                return total + throughput * object.emission;
+                return total + throughput * surface.emission();
             }
         }
 
         // 原版的 DIFF / SPEC / REFR 三个分支都以 obj.e 开头；没有余弦，也没有门控。
-        total += throughput * object.emission;
+        total += throughput * surface.emission();
 
-        match object.material {
+        match surface.material() {
             Material::Diffuse => {
                 throughput *= f;
                 let new_direction = sample_cosine_hemisphere(nl, rng);
@@ -697,28 +898,34 @@ fn radiance_smallpaint_painterly(scene: &Scene, start_ray: Ray, rng: &mut Rng) -
         let Some(hit) = smallpaint_intersect_scene(scene, &ray) else {
             break;
         };
-        let object = &scene.spheres[hit.index];
         let hit_point = ray.at(hit.t);
+        let surface = SurfaceRef::from_hit(scene, hit.index);
         // 原版的 Sphere::normal 是 (p - c) / r，不归一化；未归一化方向导致的「假命中」
         // 处 hit_point 根本不在球面上，normal 的长度也就不是 1。这里必须忠实保留。
-        let normal = if scene.smallpaint_native {
-            if object.radius >= SMALLPAINT_PLANE_RADIUS {
-                (-object.center).normalize()
-            } else {
-                (hit_point - object.center) / object.radius
+        // Quad 没有对应的原版实现：这里使用标准单位法线，不做「假命中」修正。
+        let normal = match surface {
+            SurfaceRef::Sphere(object) => {
+                if scene.smallpaint_native {
+                    if object.radius >= SMALLPAINT_PLANE_RADIUS {
+                        (-object.center).normalize()
+                    } else {
+                        (hit_point - object.center) / object.radius
+                    }
+                } else {
+                    // 兼容模式只保留「假命中」，但不让假命中点的非单位法线把权重推爆；
+                    // 球面几何法线统一归一化，折射分支仍要靠它的符号区分进入/离开介质。
+                    ((hit_point - object.center) / object.radius).normalized_or_zero()
+                }
             }
-        } else {
-            // 兼容模式只保留「假命中」，但不让假命中点的非单位法线把权重推爆；
-            // 球面几何法线统一归一化，折射分支仍要靠它的符号区分进入/离开介质。
-            ((hit_point - object.center) / object.radius).normalized_or_zero()
+            SurfaceRef::Quad(_) => surface.normal(hit_point),
         };
 
         // 原版在进入任何材质分支之前都执行：clr += Vec(emission) * 2。
         // 这里用 weight 表达「祖先的漫反射权重」：原版递归在回溯时才乘这些权重，
         // 迭代写法在当前层把同一份权重乘给 emission 即可。
-        total += weight * object.emission * SMALLPAINT_EMISSION_SCALE;
+        total += weight * surface.emission() * SMALLPAINT_EMISSION_SCALE;
 
-        match object.material {
+        match surface.material() {
             Material::Diffuse => {
                 halton_index = halton_index.wrapping_add(1);
                 let u = radical_inverse_base2(halton_index);
@@ -739,7 +946,7 @@ fn radiance_smallpaint_painterly(scene: &Scene, start_ray: Ray, rng: &mut Rng) -
                 } else {
                     1.0
                 };
-                weight *= object.color * (cost * diffuse_scale);
+                weight *= surface.color() * (cost * diffuse_scale);
                 ray = Ray::new(hit_point, new_direction);
             }
             Material::Specular => {
@@ -828,7 +1035,8 @@ fn smallpaint_intersect_plane(sphere: &Sphere, ray: &Ray) -> Option<f32> {
 }
 
 /// smallpaint 版的最近命中：**从前往后**遍历（原版 `for x=0..size` + 严格小于，tie 取小下标），
-/// 大球用平面近似、小球用原版那套单位方向的球面求交。
+/// 大球用平面近似、小球用原版那套单位方向的球面求交。随后再正序检查 Quad（统一图元
+/// 下标更大），使用标准射线-平行四边形求交；旧场景没有 Quad 时顺序完全不变。
 fn smallpaint_intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
     let mut best_t = 1.0e20_f32;
     let mut best_index = None;
@@ -849,6 +1057,15 @@ fn smallpaint_intersect_scene(scene: &Scene, ray: &Ray) -> Option<Hit> {
         {
             best_t = t;
             best_index = Some(index);
+        }
+    }
+    let sphere_count = scene.spheres.len();
+    for (offset, quad) in scene.quads.iter().enumerate() {
+        if let Some(t) = intersect_quad_with_epsilon(quad, ray, SMALLPAINT_EPSILON)
+            && t < best_t
+        {
+            best_t = t;
+            best_index = Some(sphere_count + offset);
         }
     }
     best_index.map(|index| Hit { t: best_t, index })
@@ -1154,8 +1371,8 @@ fn render_rows(
 mod tests {
     use super::*;
     use crate::math::Vec3;
-    use crate::scene::Sphere;
     use crate::scene::library::default_scene;
+    use crate::scene::{Quad, Sphere};
 
     fn assert_near(actual: f32, expected: f32, tolerance: f32) {
         assert!(
@@ -1260,6 +1477,103 @@ mod tests {
         );
         let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
         assert_eq!(intersect_scene(&scene, &ray).unwrap().index, 1);
+    }
+
+    fn unit_quad_z0() -> Quad {
+        // z=0 上的 2×2 正方形，覆盖 x、y ∈ [-1, 1]，法线 +Z。
+        Quad::new(
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::ONE,
+            Material::Diffuse,
+        )
+    }
+
+    #[test]
+    fn quad_intersection_is_bounded_two_sided_and_rejects_misses() {
+        let quad = unit_quad_z0();
+        assert_eq!(quad.area(), 4.0);
+        assert_eq!(quad.normal(), Vec3::Z);
+
+        // 正面垂直命中。
+        let front = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_quad(&quad, &front), Some(5.0));
+        // 背面同样命中（双面平面）。
+        let back = Ray::new(Vec3::new(0.0, 0.0, -5.0), Vec3::new(0.0, 0.0, 1.0));
+        assert_eq!(intersect_quad(&quad, &back), Some(5.0));
+        // 擦到边界也算命中。
+        let edge = Ray::new(Vec3::new(1.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_quad(&quad, &edge), Some(5.0));
+        // 平面内但超出有限边界：不算命中。
+        let outside = Ray::new(Vec3::new(1.5, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_quad(&quad, &outside), None);
+        // 与平面平行：不算命中。
+        let parallel = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::X);
+        assert_eq!(intersect_quad(&quad, &parallel), None);
+        // 交点在 EPSILON 之内：按显式语义忽略。
+        let too_close = Ray::new(Vec3::new(0.0, 0.0, 0.005), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(intersect_quad(&quad, &too_close), None);
+    }
+
+    #[test]
+    fn scene_intersection_uses_unified_ids_for_spheres_and_quads() {
+        let sphere = unit_sphere(Vec3::ZERO);
+        let mut scene = Scene::new(default_scene().load().camera, vec![sphere]);
+        let mut quad = unit_quad_z0();
+        // 把 Quad 放在 z=2，让它比 z=0 的单位球更靠近相机（z=5）。
+        quad.origin.z = 2.0;
+        scene.quads.push(quad);
+
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        let hit = intersect_scene(&scene, &ray).unwrap();
+        assert_eq!(hit.t, 3.0);
+        assert_eq!(hit.index, 1, "Quad 的统一图元下标 = 球数 + Quad 下标");
+        let precise = intersect_scene_precise(&scene, &ray).unwrap();
+        assert_eq!((precise.index, precise.t), (1, 3.0));
+        // 反过来把球放得离相机更近，命中的仍是统一图元下标 0。
+        scene.quads[0].origin.z = -2.0;
+        let hit = intersect_scene(&scene, &ray).unwrap();
+        assert_eq!(hit.index, 0);
+        assert_eq!(hit.t, 4.0);
+    }
+
+    #[test]
+    fn quad_blocks_shadow_rays_and_emits_via_area_sampling() {
+        let mut scene = Scene::new(default_scene().load().camera, Vec::new());
+        scene.quads.push(unit_quad_z0());
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert!(is_occluded(&scene, &ray, 6.0));
+        assert!(!is_occluded(&scene, &ray, 4.0));
+
+        // 一块朝下的 1×1 发光 Quad，位于 y=1；下面原点处的法线朝上。
+        let mut light_quad = Quad::new(
+            Vec3::new(-0.5, 1.0, -0.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::ZERO,
+            Material::Diffuse,
+        );
+        light_quad.emission = Vec3::splat(10.0);
+        let mut lighting_scene = Scene::new(default_scene().load().camera, Vec::new());
+        lighting_scene.quads.push(light_quad);
+
+        let seed = 1234;
+        let mut rng = Rng::new(seed);
+        let sampled = sample_lights(&lighting_scene, Vec3::ZERO, Vec3::Y, &mut rng);
+        // 用同一颗种子重新掷出 (s, t)，按文档里的解析公式独立计算期望值。
+        let mut expected_rng = Rng::new(seed);
+        let s = expected_rng.next_f32();
+        let t = expected_rng.next_f32();
+        let dx = (s - 0.5) as f64;
+        let dy = 1.0;
+        let dz = (t - 0.5) as f64;
+        let distance_sq = dx * dx + dy * dy + dz * dz;
+        let wi_wo = dy * dy / distance_sq;
+        let expected = 10.0 * wi_wo / distance_sq;
+        assert_near(sampled.x, expected as f32, 1.0e-4);
+        assert_eq!(sampled.x, sampled.y);
+        assert_eq!(sampled.y, sampled.z);
     }
 
     /// 独立的 f64 参考：用与 [`intersect_sphere`] 相同的几何约定求最近正根。
@@ -1732,6 +2046,26 @@ mod tests {
         let classic = radiance(&scene, ray, &mut Rng::new(7));
         assert_eq!(explicit, Vec3::ZERO, "显式模式不应给内向天空球直接光");
         assert_eq!(classic, Vec3::new(0.125, 0.125, 0.125));
+    }
+
+    #[test]
+    fn classic_mode_depth_cap_stops_glass_tir_trap() {
+        // 玻璃球 color=1 时经典模式的俄罗斯轮盘 p=1 永远不会停。相机在球内贴着
+        // 上表面沿 +X 射入：入射角约 82°（超过临界角 41.8°），内部发生全内反射，
+        // 反射光沿对称弦再次以同一角度命中球面——没有保险丝就会无限循环。
+        let glass = Sphere::new(Vec3::ZERO, 10.0, Vec3::ONE, Material::Refractive);
+        let mut scene = Scene::new(
+            crate::camera::Camera::new(Vec3::new(0.0, 0.0, 9.9), Vec3::new(6.0, 0.0, 9.9)),
+            vec![glass],
+        );
+        scene.tracing_mode = TracingMode::ClassicSmallpt;
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 9.9), Vec3::X);
+        let hit = intersect_scene_precise(&scene, &ray).expect("射线应命中玻璃球内壁");
+        assert_eq!(hit.index, 0);
+
+        let color = radiance(&scene, ray, &mut Rng::new(7));
+        assert_eq!(color, Vec3::ZERO, "无发光体时被困路径的累计值仍应为 0");
+        assert!(color.is_finite(), "深度上限必须把全内反射陷阱截断");
     }
 
     #[test]

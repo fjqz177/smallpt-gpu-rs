@@ -1,8 +1,12 @@
-//! 场景数据模型：一台相机 + 一组球体。
+//! 场景数据模型：一台相机 + 一组球体 + 一组有限面积平面（Quad）。
 //!
 //! 原版 SmallptGPU 的世界里只有一种几何体——**球**。房间的墙、地板、天花板其实是
 //! 半径一万的巨型球面：对相机来说，它们和平面几乎没区别。这种「万物皆球」的设定
 //! 让求交代码短到可以放进教学演示里，同时仍能渲染出经典 picture。
+//!
+//! 本版额外支持有限面积的平行四边形 [`Quad`]：用起点和两条边向量表示，
+//! 可以拼出房间、方块与矩形面光源。旧场景不写 `quads` 行时仍然只有球体，
+//! 原有场景和渲染语义完全不变。
 //!
 //! 本模块只描述「场景是什么」；解析文本在 [`parser`]，内置场景表在
 //! [`library`]，求交和着色属于 `render` 与 CPU 参考实现。
@@ -177,14 +181,84 @@ impl Sphere {
     }
 }
 
-/// 场景 = 相机 + 球体列表。
+/// 一个有限面积的平行四边形（Quad）。
 ///
-/// 场景文件 `*.scn` 里的 `camera` 与 `sphere` 信息都会装进这里。
+/// 几何由 `origin` 与两条边向量 `edge_u`、`edge_v` 定义：
+///
+/// ```text
+/// P(s, t) = origin + s·edge_u + t·edge_v,  s, t ∈ [0, 1]
+/// ```
+///
+/// 法线是 `edge_u × edge_v` 的方向，面积为 `|edge_u × edge_v|`。四边形是**双面**的：
+/// 两面都能反射、折射或发光，着色时法线会翻向入射光线。材质字段与 [`Sphere`] 共用
+/// [`Material`]，但 `.scn` 解析器拒绝给 Quad 指定折射材质（无限薄平面没有明确的内外）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quad {
+    /// 参数平面上的原点 `(s, t) = (0, 0)`。
+    pub origin: Vec3,
+    /// 第一条边向量：`s` 从 0 到 1。
+    pub edge_u: Vec3,
+    /// 第二条边向量：`t` 从 0 到 1。
+    pub edge_v: Vec3,
+    /// 自发光 RGB（任一分量 > 0 即视作面光源）。
+    pub emission: Vec3,
+    /// 反照率 / 镜面染色 RGB。
+    pub color: Vec3,
+    /// 表面散射材质（解析场景里只会是漫反射或镜面）。
+    pub material: Material,
+}
+
+impl Quad {
+    /// 创建一个不发光的 Quad。
+    pub fn new(origin: Vec3, edge_u: Vec3, edge_v: Vec3, color: Vec3, material: Material) -> Self {
+        Self {
+            origin,
+            edge_u,
+            edge_v,
+            emission: Vec3::ZERO,
+            color,
+            material,
+        }
+    }
+
+    /// 未归一化的面积法线 `edge_u × edge_v`；长度就是四边形面积。
+    #[inline]
+    pub fn normal_area(&self) -> Vec3 {
+        self.edge_u.cross(self.edge_v)
+    }
+
+    /// 四边形面积 `|edge_u × edge_v|`。
+    #[inline]
+    pub fn area(&self) -> f32 {
+        self.normal_area().length()
+    }
+
+    /// 单位法线。仅对非退化 Quad 有意义；没有朝向约定，渲染时总是翻向入射光线。
+    #[inline]
+    pub fn normal(&self) -> Vec3 {
+        self.normal_area().normalize()
+    }
+
+    /// 这个 Quad 是否发光。
+    #[inline]
+    pub fn is_emissive(&self) -> bool {
+        self.emission.x > 0.0 || self.emission.y > 0.0 || self.emission.z > 0.0
+    }
+}
+
+/// 场景 = 相机 + 球体列表 + Quad 列表。
+///
+/// 场景文件 `*.scn` 里的 `camera`、`sphere` 与 `quad` 信息都会装进这里。
 /// 界面上的「场景编辑」改的就是这份数据（在提交前会先克隆一份用于撤销）。
+///
+/// 求交时两类图元共享一套「统一图元下标」：先是 `[0, spheres.len())` 的球体，
+/// 再是 `[spheres.len(), spheres.len() + quads.len())` 的 Quad。光源索引、
+/// 最近命中与拾取都用这个下标，保证 CPU 与 GPU 的顺序契约一致。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub camera: Camera,
     pub spheres: Vec<Sphere>,
+    pub quads: Vec<Quad>,
     /// 这个场景应该用哪一套路径追踪语义（见 [`TracingMode`]）。
     pub tracing_mode: TracingMode,
     /// 该场景是否使用原版 smallpaint 的「原生」约定：把巨型墙球当切平面、漫反射
@@ -209,6 +283,7 @@ impl Scene {
         Self {
             camera,
             spheres,
+            quads: Vec::new(),
             tracing_mode: TracingMode::default(),
             smallpaint_native: false,
             smallpaint_compat_scale: 1.0,
@@ -221,27 +296,50 @@ impl Scene {
         self.spheres.len()
     }
 
-    /// 发光球体的数量。
-    pub fn emissive_count(&self) -> usize {
-        self.spheres
-            .iter()
-            .filter(|sphere| sphere.is_emissive())
-            .count()
+    /// Quad 数量。
+    #[inline]
+    pub fn quad_count(&self) -> usize {
+        self.quads.len()
     }
 
-    /// 所有发光球在 `spheres` 里的下标，**按升序**排列。
+    /// 几何图元总数（球体 + Quad）。
+    #[inline]
+    pub fn primitive_count(&self) -> usize {
+        self.spheres.len() + self.quads.len()
+    }
+
+    /// 发光图元（球体 + Quad）的数量。
+    pub fn emissive_count(&self) -> usize {
+        let spheres = self
+            .spheres
+            .iter()
+            .filter(|sphere| sphere.is_emissive())
+            .count();
+        let quads = self.quads.iter().filter(|quad| quad.is_emissive()).count();
+        spheres + quads
+    }
+
+    /// 所有发光图元的统一图元下标，**按升序**排列：先球体，再 Quad。
     ///
     /// GPU 上传场景时把它写进 `light_indices` 存储缓冲，直接光采样只遍历这些下标，
-    /// 不必每条漫反射弹射都扫一遍全部球找灯（complex.scn 有 783 个球、1 盏灯）。
+    /// 不必每条漫反射弹射都扫一遍全部几何找灯（complex.scn 有 783 个球、1 盏灯）。
     /// 升序是为了和 CPU 参考实现「从头遍历、跳过不发光的」消耗随机数的顺序完全一致，
     /// 这样两边第 k 盏灯拿到的仍是同一对随机数，对拍不受影响。
     pub fn emissive_indices(&self) -> Vec<u32> {
-        self.spheres
+        let quad_offset = self.spheres.len();
+        let sphere_lights = self
+            .spheres
             .iter()
             .enumerate()
             .filter(|(_, sphere)| sphere.is_emissive())
-            .map(|(index, _)| index as u32)
-            .collect()
+            .map(|(index, _)| index as u32);
+        let quad_lights = self
+            .quads
+            .iter()
+            .enumerate()
+            .filter(|(_, quad)| quad.is_emissive())
+            .map(|(index, _)| (quad_offset + index) as u32);
+        sphere_lights.chain(quad_lights).collect()
     }
 }
 
@@ -318,5 +416,54 @@ mod tests {
             vec![unlit(0.0)],
         );
         assert!(dark.emissive_indices().is_empty());
+    }
+
+    #[test]
+    fn quad_geometry_and_emission_helpers_work() {
+        let mut quad = Quad::new(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::new(0.5, 0.6, 0.7),
+            Material::Diffuse,
+        );
+        assert_eq!(quad.normal_area(), Vec3::new(0.0, 0.0, 12.0));
+        assert_eq!(quad.area(), 12.0);
+        assert_eq!(quad.normal(), Vec3::Z);
+        assert!(!quad.is_emissive());
+
+        quad.emission = Vec3::new(0.0, 0.0, 3.0);
+        assert!(quad.is_emissive(), "Quad 的发光检查也覆盖三个通道");
+    }
+
+    #[test]
+    fn emissive_indices_list_sphere_lights_before_quad_lights() {
+        let mut scene = Scene::new(
+            Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO),
+            vec![
+                Sphere::new(Vec3::ZERO, 1.0, Vec3::ONE, Material::Diffuse),
+                Sphere {
+                    emission: Vec3::ONE,
+                    ..Sphere::new(Vec3::X, 1.0, Vec3::ZERO, Material::Diffuse)
+                },
+            ],
+        );
+        let mut dark_quad = Quad::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE, Material::Diffuse);
+        let mut lit_quad = dark_quad.clone();
+        lit_quad.emission = Vec3::splat(2.0);
+        scene.quads.push(dark_quad.clone());
+        scene.quads.push(lit_quad);
+        dark_quad.emission = Vec3::splat(3.0);
+        scene.quads.push(dark_quad);
+
+        assert_eq!(scene.sphere_count(), 2);
+        assert_eq!(scene.quad_count(), 3);
+        assert_eq!(scene.primitive_count(), 5);
+        assert_eq!(scene.emissive_count(), 3);
+        assert_eq!(
+            scene.emissive_indices(),
+            vec![1, 3, 4],
+            "先球体后 Quad：发光球 1；Quad 统一偏移 2，发光 Quad 下标 1、2 → 3、4"
+        );
     }
 }

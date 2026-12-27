@@ -8,12 +8,18 @@
 //! tracer  gpu | smallpt | smallpaint （可选；省略时为 gpu）
 //! offset  distance             （可选；射线起点前移距离，省略时为 0.1）
 //! size    n
+//! quads   m                    （可选；省略时为 0，必须紧跟在 size 行后）
 //! sphere  rad  px py pz  er eg eb  cr cg cb  material
 //! ...重复 n 行...
+//! quad    ox oy oz  ux uy uz  vx vy vz  er eg eb  cr cg cb  material
+//! ...重复 m 行...
 //! ```
 //!
 //! 其中 `camera` 是起点与注视点，`sphere` 依次是：
 //! 半径 → 球心 → 自发光 → 颜色 → 材质编号（0 漫反射 / 1 镜面 / 2 折射）。
+//! `quad` 是有限面积的平行四边形：起点 → 两条边向量 `u`、`v` → 自发光 → 颜色
+//! → 材质编号。四边形的参数范围是 `s, t ∈ [0, 1]`，两条边不能共线；它不支持
+//! 折射材质（无限薄平面没有明确的内外），只能写 0 或 1。
 //! `fov` 是本项目新增的可选行，用度数给出相机平面缩放；原版 SmallptGPU 的场景缺省
 //! 45°，Kevin Beason 的 extraScenes 则沿用 smallpt 原版的 0.5135 rad ≈ 29.421383°。
 //! `tracer` 也是可选扩展：`gpu` 是默认的 SmallptGPU 显式光采样语义；`smallpt` 复刻
@@ -35,7 +41,7 @@ use std::path::{Path, PathBuf};
 use crate::camera::Camera;
 use crate::math::Vec3;
 
-use super::{Material, Scene, Sphere, TracingMode};
+use super::{Material, Quad, Scene, Sphere, TracingMode};
 
 /// 场景文本格式错误，带出错行号（从 1 开始；与某一行无关时为 `None`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +120,8 @@ impl std::error::Error for SceneLoadError {
 
 /// 允许的最大球体数量，防止畸形文件里的巨大 `size` 导致一次分配巨量内存。
 pub const MAX_SPHERES: usize = 1_000_000;
+/// 允许的最大 Quad 数量。
+pub const MAX_QUADS: usize = 1_000_000;
 
 /// 解析 `.scn` 文本，返回 [`Scene`]。
 ///
@@ -296,7 +304,38 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
         ));
     }
 
-    // ---------- 4. sphere × n ----------
+    // ---------- 4. 可选的 quads m（紧跟在 size 后） ----------
+    let mut quad_count = 0_usize;
+    if let Some(&(quads_line, quads_text)) = lines.peek() {
+        let mut tokens = quads_text.split_whitespace();
+        if tokens.next() == Some("quads") {
+            lines.next();
+            let args: Vec<&str> = tokens.collect();
+            if args.len() != 1 {
+                return Err(SceneParseError::at(
+                    quads_line,
+                    format!(
+                        "quads 需要且只能有 1 个整数参数（Quad 数量），实际有 {} 个",
+                        args.len()
+                    ),
+                ));
+            }
+            quad_count = args[0].parse().map_err(|_| {
+                SceneParseError::at(
+                    quads_line,
+                    format!("Quad 数量不是合法的非负整数：`{}`", args[0]),
+                )
+            })?;
+            if quad_count > MAX_QUADS {
+                return Err(SceneParseError::at(
+                    quads_line,
+                    format!("Quad 数量 {quad_count} 超过安全上限 {MAX_QUADS}"),
+                ));
+            }
+        }
+    }
+
+    // ---------- 5. sphere × n ----------
     let mut spheres = Vec::with_capacity(sphere_count);
     for sphere_index in 0..sphere_count {
         let Some((line_no, text)) = lines.next() else {
@@ -360,21 +399,120 @@ pub fn parse_scene(source: &str) -> Result<Scene, SceneParseError> {
         });
     }
 
-    // ---------- 5. 多余的尾随内容 ----------
+    // ---------- 6. quad × m ----------
+    let mut quads = Vec::with_capacity(quad_count);
+    for quad_index in 0..quad_count {
+        let Some((line_no, text)) = lines.next() else {
+            return Err(SceneParseError::at(
+                size_line,
+                format!("声明了 {quad_count} 个 Quad，但后面只找到 {quad_index} 行 quad 数据"),
+            ));
+        };
+
+        let mut tokens = text.split_whitespace();
+        if tokens.next() != Some("quad") {
+            return Err(SceneParseError::at(
+                line_no,
+                format!("第 {} 个 Quad 所在行应该以 `quad` 开头", quad_index + 1),
+            ));
+        }
+        let args: Vec<&str> = tokens.collect();
+        if args.len() != 16 {
+            return Err(SceneParseError::at(
+                line_no,
+                format!(
+                    "quad 需要 16 个数字（起点 3 + 边向量 u 3 + 边向量 v 3 + 发光 3 + 颜色 3 + 材质 1），实际有 {} 个",
+                    args.len()
+                ),
+            ));
+        }
+
+        let origin = Vec3::new(
+            parse_f32(args[0], line_no, "起点 X")?,
+            parse_f32(args[1], line_no, "起点 Y")?,
+            parse_f32(args[2], line_no, "起点 Z")?,
+        );
+        let edge_u = Vec3::new(
+            parse_f32(args[3], line_no, "边向量 u 的 X")?,
+            parse_f32(args[4], line_no, "边向量 u 的 Y")?,
+            parse_f32(args[5], line_no, "边向量 u 的 Z")?,
+        );
+        let edge_v = Vec3::new(
+            parse_f32(args[6], line_no, "边向量 v 的 X")?,
+            parse_f32(args[7], line_no, "边向量 v 的 Y")?,
+            parse_f32(args[8], line_no, "边向量 v 的 Z")?,
+        );
+        if !quad_edges_are_valid(edge_u, edge_v) {
+            return Err(SceneParseError::at(
+                line_no,
+                "Quad 的两条边向量不能是零向量或共线（会退化成零面积）",
+            ));
+        }
+        let emission = Vec3::new(
+            parse_f32(args[9], line_no, "发光 R")?,
+            parse_f32(args[10], line_no, "发光 G")?,
+            parse_f32(args[11], line_no, "发光 B")?,
+        );
+        let color = Vec3::new(
+            parse_f32(args[12], line_no, "颜色 R")?,
+            parse_f32(args[13], line_no, "颜色 G")?,
+            parse_f32(args[14], line_no, "颜色 B")?,
+        );
+        let material = parse_material(args[15], line_no)?;
+        if material == Material::Refractive {
+            return Err(SceneParseError::at(
+                line_no,
+                "Quad 是没有厚度的有限平面，不支持折射材质 2；请改用封闭的玻璃球体",
+            ));
+        }
+        quads.push(Quad {
+            origin,
+            edge_u,
+            edge_v,
+            emission,
+            color,
+            material,
+        });
+    }
+
+    // ---------- 7. 多余的尾随内容 ----------
     if let Some((line_no, text)) = lines.next() {
         let preview: String = text.chars().take(48).collect();
         return Err(SceneParseError::at(
             line_no,
-            format!("声明的 {sphere_count} 个球体已经读完，这里却还有多余内容：`{preview}`"),
+            format!(
+                "声明的 {sphere_count} 个球体与 {quad_count} 个 Quad 已经读完，这里却还有多余内容：`{preview}`"
+            ),
         ));
     }
 
     let mut scene = Scene::new(camera, spheres);
+    scene.quads = quads;
     scene.tracing_mode = tracing_mode;
     // `tracer smallpaint` 的 .scn 采用原版 smallpaint 的原生约定（切平面墙 + 0.1 权重）。
     // 从界面把普通 smallpt 场景临时切到 smallpaint 时不会经过这里，兼容规则见架构文档。
     scene.smallpaint_native = tracing_mode == TracingMode::SmallpaintPainterly;
     Ok(scene)
+}
+
+/// 用 f64 检查两条边向量是否张成非退化平行四边形。
+///
+/// 比较 `|u × v|² > 1e-12 · |u|² · |v|²`，等价于两条边的夹角不能小到
+/// 约 1e-6 rad，同时不受 f32 平方溢出的影响。
+fn quad_edges_are_valid(edge_u: Vec3, edge_v: Vec3) -> bool {
+    let ux = f64::from(edge_u.x);
+    let uy = f64::from(edge_u.y);
+    let uz = f64::from(edge_u.z);
+    let vx = f64::from(edge_v.x);
+    let vy = f64::from(edge_v.y);
+    let vz = f64::from(edge_v.z);
+    let cx = uy * vz - uz * vy;
+    let cy = uz * vx - ux * vz;
+    let cz = ux * vy - uy * vx;
+    let cross_sq = cx * cx + cy * cy + cz * cz;
+    let u_sq = ux * ux + uy * uy + uz * uz;
+    let v_sq = vx * vx + vy * vy + vz * vz;
+    cross_sq > 0.0 && cross_sq > 1.0e-12 * u_sq * v_sq
 }
 
 /// 解析一个十进制浮点数，并拒绝 NaN / Inf（它们会让求交和累积悄悄失效）。
@@ -721,5 +859,103 @@ mod tests {
             parse_scene("camera 0 0 5 0 0 0\nsize 0\nsphere 1 0 0 0 0 0 0 1 1 1 0\n").unwrap_err();
         assert_eq!(error.line, Some(3));
         assert!(error.message.contains("多余内容"));
+    }
+
+    #[test]
+    fn parses_spheres_and_finite_quads_together() {
+        let source = "camera 0 0 5 0 0 0\nsize 1\nquads 1\n\
+            sphere 1 0 0 0 0 0 0 1 1 1 0\n\
+            quad 0 0 0 2 0 0 0 2 0 5 5 5 0.8 0.2 0.2 1\n";
+        let scene = parse_scene(source).unwrap();
+        assert_eq!(scene.spheres.len(), 1);
+        assert_eq!(scene.quads.len(), 1);
+        let quad = &scene.quads[0];
+        assert_eq!(quad.origin, Vec3::ZERO);
+        assert_eq!(quad.edge_u, Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(quad.edge_v, Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(quad.normal(), Vec3::Z);
+        assert_eq!(quad.area(), 4.0);
+        assert_eq!(quad.emission, Vec3::splat(5.0));
+        assert_eq!(quad.color, Vec3::new(0.8, 0.2, 0.2));
+        assert_eq!(quad.material, Material::Specular);
+        assert!(quad.is_emissive());
+        assert_eq!(scene.emissive_count(), 1);
+        assert_eq!(
+            scene.emissive_indices(),
+            vec![1],
+            "发光 Quad 用球数偏移后的统一下标"
+        );
+    }
+
+    #[test]
+    fn quad_only_scene_is_allowed_and_omitted_quads_default_to_zero() {
+        let source = "camera 0 0 5 0 0 0\nsize 0\nquads 1\n\
+            quad -1 -1 0 2 0 0 0 2 0 0 0 0 1 1 1 0\n";
+        let scene = parse_scene(source).unwrap();
+        assert!(scene.spheres.is_empty());
+        assert_eq!(scene.quads.len(), 1);
+
+        let legacy = parse_scene("camera 0 0 5 0 0 0\nsize 0\n").unwrap();
+        assert!(legacy.quads.is_empty());
+        assert_eq!(legacy.primitive_count(), 0);
+    }
+
+    #[test]
+    fn degenerate_and_refractive_quads_are_rejected() {
+        for (edges, message) in [
+            ("0 0 0 0 2 0", "不能是零向量或共线"),
+            ("0 0 0 0 0 0", "不能是零向量或共线"),
+            ("1 0 0 2 0 0", "不能是零向量或共线"),
+        ] {
+            let source =
+                format!("camera 0 0 5 0 0 0\nsize 0\nquads 1\nquad 0 0 0 {edges} 0 0 0 1 1 1 0\n");
+            let error = parse_scene(&source).unwrap_err();
+            assert_eq!(error.line, Some(4));
+            assert!(error.message.contains(message), "{}", error.message);
+        }
+
+        let refractive = "camera 0 0 5 0 0 0\nsize 0\nquads 1\n\
+            quad 0 0 0 1 0 0 0 1 0 0 0 0 1 1 1 2\n";
+        let error = parse_scene(refractive).unwrap_err();
+        assert_eq!(error.line, Some(4));
+        assert!(error.message.contains("不支持折射材质 2"));
+    }
+
+    #[test]
+    fn malformed_quad_counts_and_lines_report_useful_errors() {
+        let bad_count = parse_scene("camera 0 0 5 0 0 0\nsize 0\nquads many\n").unwrap_err();
+        assert_eq!(bad_count.line, Some(3));
+        assert!(bad_count.message.contains("不是合法的非负整数"));
+
+        let extra_count_token = parse_scene("camera 0 0 5 0 0 0\nsize 0\nquads 1 2\n").unwrap_err();
+        assert!(
+            extra_count_token
+                .message
+                .contains("需要且只能有 1 个整数参数")
+        );
+
+        let missing = parse_scene(
+            "camera 0 0 5 0 0 0\nsize 0\nquads 2\n\
+            quad 0 0 0 1 0 0 0 1 0 0 0 0 1 1 1 0\n",
+        )
+        .unwrap_err();
+        assert_eq!(missing.line, Some(2));
+        assert!(missing.message.contains("只找到 1 行"));
+
+        let wrong_arity = parse_scene(
+            "camera 0 0 5 0 0 0\nsize 0\nquads 1\n\
+            quad 0 0 0 1 0 0 0 1 0\n",
+        )
+        .unwrap_err();
+        assert_eq!(wrong_arity.line, Some(4));
+        assert!(wrong_arity.message.contains("需要 16 个数字"));
+
+        let wrong_keyword = parse_scene(
+            "camera 0 0 5 0 0 0\nsize 0\nquads 1\n\
+            sphere 0 0 0 0 0 0 0 1 1 1 0\n",
+        )
+        .unwrap_err();
+        assert_eq!(wrong_keyword.line, Some(4));
+        assert!(wrong_keyword.message.contains("应该以 `quad` 开头"));
     }
 }

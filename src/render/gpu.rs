@@ -36,7 +36,7 @@ use crate::camera::CameraBasis;
 use crate::math::Vec3;
 use crate::render::cpu::CLASSIC_SUBPIXEL_COUNT;
 use crate::render::tonemap::{DEFAULT_EXPOSURE_EV, DEFAULT_GAMMA, ToneMap};
-use crate::scene::{Scene, Sphere};
+use crate::scene::{Quad, Scene, Sphere};
 
 /// 计算着色器的工作组边长：`@workgroup_size(8, 8, 1)`。
 ///
@@ -83,6 +83,48 @@ impl From<&Sphere> for GpuSphere {
             material: sphere.material.code(),
             color: sphere.color,
             _pad: 0.0,
+        }
+    }
+}
+
+/// GPU 版本的有限面积平行四边形。与 WGSL 的 `GpuQuad` 必须**逐字节**一致。
+///
+/// `P(s, t) = origin + s·edge_u + t·edge_v`，`s, t ∈ [0, 1]`。每个 `vec3` 后面
+/// 跟一个标量填满 16 字节对齐空位，五个 `vec3` 共 80 字节。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuQuad {
+    /// 参数平面原点。
+    pub origin: Vec3,
+    pub _pad0: f32,
+    /// 第一条边向量。
+    pub edge_u: Vec3,
+    /// 材质编号：0 漫反射，1 镜面（解析场景禁止 Quad 使用 2）。
+    pub material: u32,
+    /// 第二条边向量。
+    pub edge_v: Vec3,
+    pub _pad1: f32,
+    /// 自发光 RGB。
+    pub emission: Vec3,
+    pub _pad2: f32,
+    /// 反照率 / 染色 RGB。
+    pub color: Vec3,
+    pub _pad3: f32,
+}
+
+impl From<&Quad> for GpuQuad {
+    fn from(quad: &Quad) -> Self {
+        Self {
+            origin: quad.origin,
+            _pad0: 0.0,
+            edge_u: quad.edge_u,
+            material: quad.material.code(),
+            edge_v: quad.edge_v,
+            _pad1: 0.0,
+            emission: quad.emission,
+            _pad2: 0.0,
+            color: quad.color,
+            _pad3: 0.0,
         }
     }
 }
@@ -145,16 +187,16 @@ pub struct GpuGlobals {
     pub gamma: f32,
     /// 路径追踪语义编号（[`crate::scene::TracingMode::code`]）。
     pub tracing_mode: u32,
-    /// `light_indices` 缓冲里的条目数（发光球个数）。
+    /// `light_indices` 缓冲里的条目数（发光图元个数：球体 + Quad）。
     pub light_count: u32,
     /// smallpaint 原生场景标志：1 = 原版 smallpaint 的切平面墙 + 0.1 系数 + ÷255；
     /// 0 = 给普通 smallpt 场景用的通用绘画感兼容规则。
     pub smallpaint_native: u32,
     /// 通用绘画感模式的亮度倍率（原生模式不使用）。
     pub smallpaint_compat_scale: f32,
-    /// 把 uniform 结构对齐到 64 字节（WGSL 的 vec4 对齐）。原先用于 `df_guard` 的
-    /// 编译期未知零已迁到独立只读存储槽，这三个字段恒写 0。
-    pub _pad3: u32,
+    /// 逻辑 Quad 数量。
+    pub quad_count: u32,
+    /// 余下的对齐留白（WGSL 的 vec4 对齐），恒写 0。
     pub _pad4: u32,
     pub _pad5: u32,
 }
@@ -162,6 +204,7 @@ pub struct GpuGlobals {
 // 编译期确认三个结构体的大小与 WGSL 约定一致。
 const _: () = {
     assert!(size_of::<GpuSphere>() == 48);
+    assert!(size_of::<GpuQuad>() == 80);
     assert!(size_of::<GpuCamera>() == 64);
     assert!(size_of::<GpuGlobals>() == 64);
 };
@@ -193,7 +236,10 @@ pub struct GpuRenderer {
     camera_buffer: wgpu::Buffer,
     sphere_buffer: wgpu::Buffer,
     sphere_capacity: usize,
-    /// 发光球下标（升序）的只读存储缓冲；`accumulate` 的直接光采样只遍历它。
+    quad_buffer: wgpu::Buffer,
+    quad_capacity: usize,
+    /// 发光图元统一图元下标（升序：先球体，再 Quad）的只读存储缓冲；
+    /// `accumulate` 的直接光采样只遍历它。
     light_index_buffer: wgpu::Buffer,
     light_index_capacity: usize,
     light_count: u32,
@@ -209,6 +255,7 @@ pub struct GpuRenderer {
     width: u32,
     height: u32,
     sphere_count: u32,
+    quad_count: u32,
     seed: u32,
     tone_map: ToneMap,
     exposure_ev: f32,
@@ -311,6 +358,16 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -356,6 +413,12 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smallpt quads"),
+            size: size_of::<GpuQuad>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         // 存储缓冲不能是 0 字节：没有灯的场景也占 1 个 u32。
         let light_index_buffer = create_light_index_buffer(&device, 1);
         let df_zero_buffer = create_df_zero_buffer(&device);
@@ -368,6 +431,7 @@ impl GpuRenderer {
             &globals_buffer,
             &camera_buffer,
             &sphere_buffer,
+            &quad_buffer,
             &light_index_buffer,
             &accumulation_buffer,
             &display_view,
@@ -384,6 +448,8 @@ impl GpuRenderer {
             camera_buffer,
             sphere_buffer,
             sphere_capacity: 1,
+            quad_buffer,
+            quad_capacity: 1,
             light_index_buffer,
             light_index_capacity: 1,
             light_count: 0,
@@ -395,6 +461,7 @@ impl GpuRenderer {
             width,
             height,
             sphere_count: 0,
+            quad_count: 0,
             seed: DEFAULT_SEED,
             tone_map: ToneMap::Clamp,
             exposure_ev: DEFAULT_EXPOSURE_EV,
@@ -462,6 +529,7 @@ impl GpuRenderer {
     /// [`Self::set_scene`]（或先 `upload_scene`）让 GPU 拿到新基向量。
     pub fn upload_scene(&mut self, scene: &Scene) {
         let gpu_spheres: Vec<GpuSphere> = scene.spheres.iter().map(GpuSphere::from).collect();
+        let gpu_quads: Vec<GpuQuad> = scene.quads.iter().map(GpuQuad::from).collect();
         let next_tracing_mode = scene.tracing_mode.code();
         self.smallpaint_native = u32::from(scene.smallpaint_native);
         self.smallpaint_compat_scale = if scene.smallpaint_compat_scale.is_finite() {
@@ -501,6 +569,21 @@ impl GpuRenderer {
             self.queue
                 .write_buffer(&self.sphere_buffer, 0, bytemuck::cast_slice(&gpu_spheres));
         }
+        if gpu_quads.len() > self.quad_capacity {
+            self.quad_capacity = gpu_quads.len();
+            let size = (self.quad_capacity as u64) * size_of::<GpuQuad>() as u64;
+            self.quad_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smallpt quads"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.rebuild_bind_group();
+        }
+        if !gpu_quads.is_empty() {
+            self.queue
+                .write_buffer(&self.quad_buffer, 0, bytemuck::cast_slice(&gpu_quads));
+        }
         self.upload_light_indices(&scene.emissive_indices());
 
         let basis = scene.camera.basis(self.width, self.height);
@@ -508,6 +591,7 @@ impl GpuRenderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&gpu_camera));
         self.sphere_count = gpu_spheres.len() as u32;
+        self.quad_count = gpu_quads.len() as u32;
 
         self.clear_accumulation();
     }
@@ -764,6 +848,7 @@ impl GpuRenderer {
             &self.globals_buffer,
             &self.camera_buffer,
             &self.sphere_buffer,
+            &self.quad_buffer,
             &self.light_index_buffer,
             &self.accumulation_buffer,
             &self.display_view,
@@ -801,7 +886,7 @@ impl GpuRenderer {
             light_count: self.light_count,
             smallpaint_native: self.smallpaint_native,
             smallpaint_compat_scale: self.smallpaint_compat_scale,
-            _pad3: 0,
+            quad_count: self.quad_count,
             _pad4: 0,
             _pad5: 0,
         };
@@ -945,6 +1030,7 @@ fn create_bind_group(
     globals: &wgpu::Buffer,
     camera: &wgpu::Buffer,
     spheres: &wgpu::Buffer,
+    quads: &wgpu::Buffer,
     light_indices: &wgpu::Buffer,
     accumulation: &wgpu::Buffer,
     display_view: &wgpu::TextureView,
@@ -981,6 +1067,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: df_zero.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: quads.as_entire_binding(),
             },
         ],
     })
@@ -1041,6 +1131,18 @@ mod tests {
         assert_eq!(offset_of!(GpuSphere, color), 32);
         assert_eq!(offset_of!(GpuSphere, _pad), 44);
 
+        assert_eq!(size_of::<GpuQuad>(), 80);
+        assert_eq!(offset_of!(GpuQuad, origin), 0);
+        assert_eq!(offset_of!(GpuQuad, _pad0), 12);
+        assert_eq!(offset_of!(GpuQuad, edge_u), 16);
+        assert_eq!(offset_of!(GpuQuad, material), 28);
+        assert_eq!(offset_of!(GpuQuad, edge_v), 32);
+        assert_eq!(offset_of!(GpuQuad, _pad1), 44);
+        assert_eq!(offset_of!(GpuQuad, emission), 48);
+        assert_eq!(offset_of!(GpuQuad, _pad2), 60);
+        assert_eq!(offset_of!(GpuQuad, color), 64);
+        assert_eq!(offset_of!(GpuQuad, _pad3), 76);
+
         assert_eq!(size_of::<GpuCamera>(), 64);
         assert_eq!(offset_of!(GpuCamera, origin), 0);
         assert_eq!(offset_of!(GpuCamera, forward), 16);
@@ -1061,7 +1163,7 @@ mod tests {
         assert_eq!(offset_of!(GpuGlobals, light_count), 40);
         assert_eq!(offset_of!(GpuGlobals, smallpaint_native), 44);
         assert_eq!(offset_of!(GpuGlobals, smallpaint_compat_scale), 48);
-        assert_eq!(offset_of!(GpuGlobals, _pad3), 52);
+        assert_eq!(offset_of!(GpuGlobals, quad_count), 52);
         assert_eq!(offset_of!(GpuGlobals, _pad4), 56);
         assert_eq!(offset_of!(GpuGlobals, _pad5), 60);
     }
@@ -1080,6 +1182,30 @@ mod tests {
             assert_eq!(gpu.material, source.material.code());
             assert_eq!(gpu.color, source.color);
             assert_eq!(gpu._pad, 0.0);
+        }
+    }
+
+    #[test]
+    fn gpu_quad_conversion_preserves_every_scene_field() {
+        let scene = crate::scene::library::find_builtin("quad_cornell")
+            .expect("Quad 示例场景应存在")
+            .load();
+        assert_eq!(scene.quads.len(), 9);
+        for (source, gpu) in scene
+            .quads
+            .iter()
+            .zip(scene.quads.iter().map(GpuQuad::from))
+        {
+            assert_eq!(gpu.origin, source.origin);
+            assert_eq!(gpu.edge_u, source.edge_u);
+            assert_eq!(gpu.edge_v, source.edge_v);
+            assert_eq!(gpu.emission, source.emission);
+            assert_eq!(gpu.material, source.material.code());
+            assert_eq!(gpu.color, source.color);
+            assert_eq!(
+                (gpu._pad0, gpu._pad1, gpu._pad2, gpu._pad3),
+                (0.0, 0.0, 0.0, 0.0)
+            );
         }
     }
 
@@ -1154,6 +1280,228 @@ mod tests {
         let gpu = renderer.read_accumulation();
         let cpu = render_reference(&scene, width, height, samples, seed);
         assert_parity("gpu classic parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_quad_cornell_statistically() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU Quad 对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let scene = crate::scene::library::find_builtin("quad_cornell")
+            .expect("Quad 示例场景应存在")
+            .load();
+        assert_eq!(scene.quads.len(), 9, "测试必须覆盖 Quad 求交与矩形面光源");
+        assert_eq!(
+            scene.emissive_indices(),
+            vec![10],
+            "唯一光源是统一下标 2 + 8 = 10 的发光 Quad"
+        );
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        assert_parity("gpu quad cornell parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_classic_quad_cornell_statistically() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU Quad 经典模式对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let mut scene = crate::scene::library::find_builtin("quad_cornell")
+            .expect("Quad 示例场景应存在")
+            .load();
+        scene.tracing_mode = crate::scene::TracingMode::ClassicSmallpt;
+        scene.smallpaint_native = false;
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        assert_parity("gpu classic quad cornell parity", &gpu, &cpu, samples);
+    }
+
+    #[test]
+    fn gpu_classic_depth_cap_stops_glass_tir_trap() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 经典深度上限测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        // 相机位于玻璃球内部，经典语义下所有光线都在球内全内反射；没有深度上限的
+        // 旧实现会让 GPU 无限循环到设备丢失。固定上限 CPU/GPU 必须都返回有限 0。
+        let mut scene = Scene::new(
+            crate::camera::Camera::new(Vec3::new(0.0, 0.0, 9.9), Vec3::new(6.0, 0.0, 9.9)),
+            vec![Sphere::new(
+                Vec3::ZERO,
+                10.0,
+                Vec3::ONE,
+                crate::scene::Material::Refractive,
+            )],
+        );
+        scene.tracing_mode = crate::scene::TracingMode::ClassicSmallpt;
+
+        let (width, height, samples, seed) = (16u32, 16u32, 1u32, 7u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "像素 {index} 的样本计数不对");
+            assert!(
+                g[0].is_finite() && g[1].is_finite() && g[2].is_finite(),
+                "像素 {index} 出现非有限值"
+            );
+            assert!(
+                g[0].abs() < 1.0e-6 && g[1].abs() < 1.0e-6 && g[2].abs() < 1.0e-6,
+                "像素 {index} 应被深度上限截断为 0，实际 {g:?}"
+            );
+            assert!(
+                c.is_finite() && c.length() < 1.0e-6,
+                "像素 {index} 的 CPU 结果不对：{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_for_smallpaint_compat_on_quads() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU Quad 绘画感对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let mut scene = crate::scene::library::find_builtin("quad_cornell")
+            .expect("Quad 示例场景应存在")
+            .load();
+        scene.tracing_mode = crate::scene::TracingMode::SmallpaintPainterly;
+        scene.smallpaint_native = false;
+        scene.smallpaint_compat_scale = 0.1;
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 2u32;
+        let seed = 2026u32;
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        // smallpaint 绘画感本身把非单位方向与假命中当作风格的一部分，f32 舍入差异
+        // 会被指数放大成个别重尾像素（与 cornell 兼容模式对拍一样）。这里使用
+        // 与 gpu_and_cpu_agree_for_smallpaint_compat_on_cornell 相同的宽松统计阈值。
+        let inv = 1.0 / samples as f32;
+        let mut absolute_sum = 0.0_f64;
+        let mut reference_sum = 0.0_f64;
+        let mut gpu_luma = Vec::with_capacity(gpu.len());
+        let mut cpu_luma = Vec::with_capacity(cpu.len());
+        for (index, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(g[3], samples as f32, "像素 {index} 的样本计数不对");
+            let g = Vec3::new(g[0] * inv, g[1] * inv, g[2] * inv);
+            assert!(
+                g.is_finite() && c.is_finite() && g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0,
+                "像素 {index} 的兼容模式颜色非法：GPU {g:?} / CPU {c:?}"
+            );
+            absolute_sum += (g - *c).length() as f64;
+            reference_sum += c.length().max(1.0e-4) as f64;
+            gpu_luma.push(g.x + g.y + g.z);
+            cpu_luma.push(c.x + c.y + c.z);
+        }
+        let mean_gpu = gpu_luma.iter().sum::<f32>() / gpu_luma.len() as f32;
+        let mean_cpu = cpu_luma.iter().sum::<f32>() / cpu_luma.len() as f32;
+        let mut covariance = 0.0_f64;
+        let mut var_gpu = 0.0_f64;
+        let mut var_cpu = 0.0_f64;
+        for (&g, &c) in gpu_luma.iter().zip(cpu_luma.iter()) {
+            let dg = f64::from(g - mean_gpu);
+            let dc = f64::from(c - mean_cpu);
+            covariance += dg * dc;
+            var_gpu += dg * dg;
+            var_cpu += dc * dc;
+        }
+        let correlation = covariance / (var_gpu * var_cpu).sqrt();
+        let relative_l1 = absolute_sum / reference_sum.max(f64::MIN_POSITIVE);
+        eprintln!(
+            "[gpu smallpaint quad parity] relative_l1={relative_l1:.6e}, corr={correlation:.6}, mean_gpu={mean_gpu:.5}, mean_cpu={mean_cpu:.5}"
+        );
+        assert!(
+            relative_l1 < 0.05,
+            "smallpaint Quad 兼容模式 GPU/CPU 平均相对误差过大：{relative_l1}"
+        );
+        assert!(
+            correlation > 0.95,
+            "smallpaint Quad 兼容模式 GPU/CPU 图像相关性过低：{correlation}"
+        );
+    }
+
+    #[test]
+    fn gpu_and_cpu_agree_when_sphere_and_quad_lights_are_mixed() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 混合光源对照测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        let mut scene = crate::scene::library::find_builtin("quad_cornell")
+            .expect("Quad 示例场景应存在")
+            .load();
+        // 在房间里再放一颗发光球，让直接光采样同时遍历球灯与矩形灯：
+        // 球灯统一下标 2，Quad 灯偏移 3 个球后是 3 + 8 = 11。
+        scene.spheres.push(Sphere {
+            center: Vec3::new(-40.0, 85.0, 20.0),
+            radius: 3.0,
+            emission: Vec3::splat(8.0),
+            color: Vec3::ZERO,
+            material: crate::scene::Material::Diffuse,
+        });
+        assert_eq!(scene.emissive_indices(), vec![2, 11]);
+
+        let (width, height) = (64u32, 48u32);
+        let samples = 4u32;
+        let seed = 2026u32;
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        let gpu = renderer.read_accumulation();
+        let cpu = render_reference(&scene, width, height, samples, seed);
+        assert_parity("gpu mixed sphere/quad light parity", &gpu, &cpu, samples);
     }
 
     #[test]

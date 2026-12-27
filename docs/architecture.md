@@ -56,7 +56,7 @@
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
 | 相机 | `camera.rs` | `Camera`、`CameraBasis`、像素→射线、`look/orbit/pan/fly/dolly/zoom` | 不拥有像素缓冲 |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
-| 场景 | `scene/{mod,parser,library}.rs` | 球体/材质/相机数据、`.scn` 解析、17 个内置场景与三种追踪语义 | 不做求交、不接触 GPU |
+| 场景 | `scene/{mod,parser,library}.rs` | 球体/Quad/材质/相机数据、`.scn` 解析、18 个内置场景与三种追踪语义 | 不做求交、不接触 GPU |
 | 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
 | 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、撤销、PNG 导出 | 不写布局代码 |
 | 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
@@ -157,6 +157,7 @@ radiance(ray, rng):
 |---|---|---|
 | `EPSILON` | `0.01` | SmallptGPU 显式模式的最近根下限、阴影射线 `len - EPSILON` |
 | `CLASSIC_EPSILON` | `1e-4` | 原版 `smallpt.cpp` 的 `Sphere::intersect` 阈值；普通球的经典求交用，见 §4.5.6 |
+| `CLASSIC_MAX_DEPTH` | `1024` | 经典 smallpt 的安全深度上限；只在失控路径上截断，防止玻璃全内反射无限循环拖垮 CPU/GPU |
 | `MAX_DEPTH` | `6` | 原版 `if depth > 6 return`；`depth=0..=6` → 最多 7 次命中 |
 | 玻璃折射率 | 1.5（外部 1.0） | 原版写死 |
 | Gamma | 2.2 | 默认值；界面上可调 |
@@ -167,7 +168,7 @@ radiance(ray, rng):
 
 ### 4.2 直接光采样（`sample_lights`）
 
-对每个发光球（`emission` 任一通道 > 0）：
+对每个发光图元（`emission` 任一通道 > 0；先球体，后 Quad）：
 
 1. 用 `sample_uniform_sphere(rng)` 在单位球面均匀取方向 `unit`（两次 `rng_next_f32`）；
 2. 灯面点 `q = center + radius·unit`，`to_light = q - hit_point`，`distance = |to_light|`；
@@ -178,6 +179,11 @@ radiance(ray, rng):
 
 `4πr²` 是整颗发光球的面积：在球面上按面积均匀取点，相当于对发光面积积分。余弦项和
 漫反射的 `albedo/π` 组合后 `π` 约掉，因此这里没有额外的 `1/π`，与原版一致。
+
+对发光 Quad（双面发光）：先消耗两次随机数 `(s, t)` 均匀取参数点
+`q = origin + s·u + t·v`（面积 PDF = `1/|u×v|`），再检查可见性，贡献
+`emission · |u×v| · wi · |dot(direction, unit_normal)| / distance²`。同样没有额外
+`1/π`；这里用 `abs` 是因为 Quad 两面都发光，具体实现见 §4.7。
 
 ### 4.3 随机数与两条路径的「顺序契约」
 
@@ -199,7 +205,8 @@ Rng.next_f32: (next_u32() >> 8) as f32 * 2^-24        // [0, 1)
 
 1. 显式模式：每个样本先 `next_signed()` 两次 → `(jitter_x, jitter_y)`；
 2. 进入 `radiance`；
-3. `sample_lights` 对每个球只检查是否发光（不消耗），发光球各消耗 2 次（`sample_uniform_sphere`）；
+3. `sample_lights` 只遍历发光图元（先球体后 Quad）；每盏球灯消耗 2 次
+   （`sample_uniform_sphere`），每盏 Quad 灯消耗 2 次（`next_f32` 各一次）；
 4. DIFF 的余弦半球采样消耗 2 次；
 5. REFR 仅在 `cos2t >= 0` 时消耗 1 次（选择反射/透射）；全内反射不消耗随机数；
 6. `SPEC` 不消耗随机数。
@@ -238,6 +245,9 @@ SmallptGPU 显式光采样语义（默认，原有 6 个场景都用它）。经
 - 漫反射仍按余弦半球采样；
 - 没有 `MAX_DEPTH = 6` 硬上限：每次命中先 `depth += 1`，超过 5 后以 `p = max(color)` 做
   俄罗斯轮盘——存活时 `throughput *= color / p` 继续，失败时返回 `throughput * emission`；
+  另有一个远高于正常路径的 `CLASSIC_MAX_DEPTH = 1024` 保险丝：玻璃 `color = 1` 时轮盘
+  `p = 1` 永不失败，贴着临界角进入玻璃球的折射光若被数值误差判成 `cos2t < 0`（全内反射），
+  会在球内沿对称弦无限反弹；CPU 与 WGSL 都在 `depth >= 1024` 时返回当前累计值。
 - 玻璃仍用 `GLASS_IOR = 1.5` 与同一套 Snell / 菲涅耳公式。原版在 `depth ≤ 2` 时同时求反射、
   透射两条分支并加权；这里不用递归或分支栈，仍抽一次随机数选一条，但用真实菲涅耳反射率
   `Re` 作为反射概率、两分支权重均为 1。期望不变，同时消除原版 `P = 0.25 + 0.5·Re`
@@ -253,6 +263,7 @@ relative L1 ≈ 3.9e-4、相关 0.999979；wada2 那种全镜面万花筒对浮�
 
 `.scn` 还有可选行 `fov <度>`（缺省 45）、`tracer gpu|smallpt`（缺省 gpu）、`offset <距离>`
 （缺省 0.1），均可按任意顺序写在 `camera` 与 `size` 之间；不写这些行的文件语义完全不变。
+`size n` 后还可跟一行 `quads m`（缺省 0），随后写 `n` 行 `sphere` 与 `m` 行 `quad`（见 §4.7）。
 
 #### 4.5.1 对齐原版 double 的 float-float 求交
 
@@ -320,7 +331,7 @@ f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不�
 
 #### 4.5.3 内置场景的作者/来源分组（`BuiltinOrigin`）
 
-17 个内置场景分为四组，`BuiltinScene.origin` 是唯一数据源，界面标题下、卡片悬停
+18 个内置场景分为五组，`BuiltinScene.origin` 是唯一数据源，界面标题下、卡片悬停
 和文档都用它（详细证据与逐项表见 [scenes.md](scenes.md)）：
 
 | 分组 | 数量 | 来源 |
@@ -329,6 +340,7 @@ f32 命中点量化误差重新变成自交环，且 CPU/GPU 的舍入方向不�
 | `BeasonExtraScenes` | 9 | `sky`…`forest` 等 8 个 `extraScenes.txt` 声明，外加 `vista_declaration` 声明对照（`vista` 本身按站点参考图重建） |
 | `BucciarelliSmallptGpu` | 6 | `cornell`、`simple`、`caustic`、`caustic3`、`cornell_large`、`complex`——David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包自带 `.scn` |
 | `ZsolnaiSmallpaint` | 1 | `smallpaint`——Károly Zsolnai-Fehér 的 smallpaint 绘画感场景（2010；2026-12-20 官方 GitHub 归档，MITNC-1.0） |
+| `ProjectQuadDemo` | 1 | `quad_cornell`——本项目原创的 Quad 有限平面示例：8 块墙面/地面/天花板边框 + 1 块齐平的矩形面光源 + 2 个球，不属于任何原作者材料 |
 
 **SmallptGPU/SmallptGPU2 不是 Kevin 的声明**：它们由 David Bucciarelli 编写，是基于
 smallpt 的社区 OpenCL 移植，Kevin 的 smallpt 主页在 Ports 栏链接它们。两个官方分发包
@@ -341,7 +353,9 @@ smallpt 的社区 OpenCL 移植，Kevin 的 smallpt 主页在 Ports 栏链接它
 `smallptGPU-Py`（旧文档写 smallpt-gpu-py）是本仓库作者 fjqz177 的 Python/OpenCL 移植版，
 用于行为参照，既不是 Kevin 的原文也不属于 Ports 栏；作者页上的 tokaspt、BSGP、
 JavaScript/Haskell/Swift 移植没有内置场景进入本软件。smallpaint 自 2026-12-20 有官方
-GitHub 仓库后新增了第 17 个内置场景 `smallpaint`（见 §4.6），它不是 smallpt 的移植。
+GitHub 仓库后新增了第 17 个内置场景 `smallpaint`（见 §4.6），它不是 smallpt 的移植；
+第 18 个 `quad_cornell` 是本项目为演示 Quad 与矩形面光源原创的示例（来源标注为
+`ProjectQuadDemo`，与原作者材料分开）。
 
 #### 4.5.4 overlap 的持久噪点：玻璃分支权重与萤火虫
 
@@ -539,6 +553,38 @@ relative L1 ≈ 2.2e-2、相关 0.985（均值 1.37118 对 1.37257）——阈�
 场景在自动倍率后都有限且均值对齐到目标。**这是实验性兼容**：玻璃/镜面配置（例如
 wada 镜厅）与 smallpaint 的折射规则并不匹配，观感和稳定性会因场景而异。
 
+### 4.7 有限面积平面（Quad）与矩形面光源
+
+`Scene.quads: Vec<Quad>` 与球体并存。一个 Quad 用 `origin` 和两条边向量
+`edge_u`、`edge_v` 定义：`P(s,t) = origin + s·edge_u + t·edge_v`，`s,t ∈ [0,1]`。
+法线 `N = edge_u × edge_v`（长度就是面积），渲染时总是翻向入射光，所以是**双面**
+图元；可以拼出房间、方块或矩形面光源。`.scn` 在 `size n` 后允许一行可选的
+`quads m`（缺省 0），随后写 `n` 行 `sphere` 与 `m` 行
+`quad ox oy oz ux uy uz vx vy vz er eg eb cr cg cb material`。解析器用 f64 检查两条边
+不共线，并拒绝给 Quad 指定折射材质 2（无限薄平面没有明确的内外）；Manhattan 场景
+的反射/折射球完全不受影响。
+
+**统一图元下标。** 球体是 `0..sphere_count`，Quad 是
+`sphere_count..sphere_count + quad_count`；`Hit.index`、`Scene::emissive_indices()` 与
+GPU 的 `light_indices` 都使用这一套编号。显式与经典语义按统一 id 从大到小检查
+（先倒序 Quad、再倒序球体），严格 `<` 才替换，因此同距离时统一 id 大者胜出；旧场景
+没有 Quad 时遍历顺序与原来逐位一致。smallpaint 语义保持「球体正序、Quad 正序」，同距离
+取小 id。经典模式的 `previous_hit` 同样用统一下标：射线刚离开的图元用 0.01 自交保护，
+其余用 `1e-4`。
+
+**求交。** 射线先与无限平面求交，再把命中点相对 `origin` 投影到两条边向量上，解
+Gram 方程得到 `(s,t)` 并检查 `[0,1]` 边界；`s,t` 恰好落在边上也算命中。CPU 的
+`intersect_quad_with_epsilon` 与 WGSL 的 `intersect_quad` 逐句对应（同样的除法与边界
+判断，显式模式 `EPSILON=0.01`、经典 `CLASSIC_EPSILON`、smallpaint `1e-4`）。Quad 没有
+原版 smallpaint 的「单位方向假设」球面公式，三种语义都用标准求交与单位法线；smallpaint
+的绘画感 bug 仍作用在漫反射采样与权重上。
+
+**直接光采样。** 发光 Quad 与发光球共用 §4.2 的 `sample_lights`：按 `emissive_indices()`
+的顺序（球先、Quad 后）遍历，每盏灯各消耗两次随机数；Quad 用两次 `next_f32` 取 `(s,t)`，
+面积 PDF 为 `1/area`，估计量是 `Le · area · wi · |wo| / distance²`。显式语义下命中发光
+Quad 仍遵循 `last_bounce_was_specular` 门控；经典语义照旧不门控、不乘余弦；smallpaint
+照旧累计 `emission × 2`。
+
 ## 5. GPU 后端（wgpu 30 + WGSL）
 
 `src/render/gpu.rs` 里的 `GpuRenderer` 拥有全部 GPU 资源和同步逻辑。
@@ -552,14 +598,15 @@ wada 镜厅）与 smallpaint 的折射规则并不匹配，观感和稳定性会
 | 2 | `spheres: array<GpuSphere>` | storage buffer（只读） | 48 B × N（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
 | 3 | `accumulation: array<vec4<f32>>` | storage buffer（读写） | 显式与 smallpaint 16 B × W×H；经典 64 B × W×H（2×2 四槽） | `STORAGE \| COPY_SRC \| COPY_DST` |
 | 4 | `display_texture` | storage texture | `rgba8unorm`，W×H，`write` | `STORAGE_BINDING \| TEXTURE_BINDING \| COPY_SRC` |
-| 5 | `light_indices: array<u32>` | storage buffer（只读） | 4 B × L（发光球下标，升序；至少 1 个占位） | `STORAGE \| COPY_DST` |
+| 5 | `light_indices: array<u32>` | storage buffer（只读） | 4 B × L（发光图元的统一下标，升序；至少 1 个占位） | `STORAGE \| COPY_DST` |
 | 6 | `df_zero_source: array<u32>` | storage buffer（只读） | 1 个 u32，创建后写 0 | `STORAGE \| COPY_DST` |
+| 7 | `quads: array<GpuQuad>` | storage buffer（只读） | 80 B × Q（至少分配 1 个占位） | `STORAGE \| COPY_DST` |
 
 工作组分片固定为 `@workgroup_size(8, 8, 1)`，主机派发
 `(ceil(W/8), ceil(H/8), 1)`；边界线程直接 `return`。两条 compute pipeline
 （`accumulate`、`present`）共用同一份 `BindGroupLayout` 与同一个 `BindGroup`。
 `light_indices` 由 `Scene::emissive_indices()` 在上传场景时算好：直接光采样只遍历这些
-下标，不必每条漫反射弹射都扫一遍全部球找灯（complex.scn 是 783 个球、1 盏灯）。
+下标，不必每条漫反射弹射都扫一遍全部几何找灯（complex.scn 是 783 个球、1 盏灯）。
 下标升序与 CPU「遍历全部球、跳过不发光的」消耗随机数的顺序一致，所以对拍不受影响。
 `upload_scene` 发现 `tracing_mode` 变化时会重建 `accumulation_buffer`（单槽 ↔ 四槽）；
 分辨率变化时 `resize` 也按当前模式分配，切场景不会把旧布局的计数当成新布局来读。
@@ -581,6 +628,21 @@ wada 镜厅）与 smallpaint 的折射规则并不匹配，观感和稳定性会
 `origin.w` 是 `ray_start_offset`（默认 0.1，extraScenes 多为 140）；其余 `w` 不用。`right` / `up`
 已按 3 节的平面公式缩放好，向量本身不是单位长度。
 
+**`GpuQuad` = 80 B**（五个 `vec3<f32>`，每个后面的标量填满对齐空位）：
+
+| 偏移 | Rust 字段 | WGSL 字段 |
+|---:|---|---|
+| 0 | `origin: Vec3` | `origin: vec3<f32>` |
+| 12 | `_pad0: f32` | `_pad0: f32` |
+| 16 | `edge_u: Vec3` | `edge_u: vec3<f32>` |
+| 28 | `material: u32` | `material: u32`（0/1） |
+| 32 | `edge_v: Vec3` | `edge_v: vec3<f32>` |
+| 44 | `_pad1: f32` | `_pad1: f32` |
+| 48 | `emission: Vec3` | `emission: vec3<f32>` |
+| 60 | `_pad2: f32` | `_pad2: f32` |
+| 64 | `color: Vec3` | `color: vec3<f32>` |
+| 76 | `_pad3: f32` | `_pad3: f32` |
+
 **`GpuGlobals` = 64 B**：
 
 | 偏移 | 字段 | 含义 |
@@ -595,10 +657,10 @@ wada 镜厅）与 smallpaint 的折射规则并不匹配，观感和稳定性会
 | 28 | `exposure_ev: f32` | 曝光（EV） |
 | 32 | `gamma: f32` | Gamma（≥ 0.05） |
 | 36 | `tracing_mode: u32` | 0 SmallptGPU 显式光采样 / 1 原版 smallpt 语义 / 2 smallpaint 绘画感 |
-| 40 | `light_count: u32` | `light_indices` 里的条目数（发光球个数） |
+| 40 | `light_count: u32` | `light_indices` 里的条目数（发光图元个数） |
 | 44 | `smallpaint_native: u32` | 1 = 原生 smallpaint（切平面墙、0.1 倍率、÷255）；0 = 通用绘画感兼容 |
 | 48 | `smallpaint_compat_scale: f32` | 兼容模式的亮度倍率（见 §4.6.4；原生模式忽略） |
-| 52 | `_pad3: u32` | 对齐留白，恒写 0 |
+| 52 | `quad_count: u32` | 逻辑 Quad 数（≤ 缓冲容量） |
 | 56 | `_pad4: u32` | 对齐留白，恒写 0 |
 | 60 | `_pad5: u32` | 对齐留白，恒写 0；结构总共 64 B（WGSL vec4 对齐） |
 
@@ -936,9 +998,9 @@ egui 临时数据里）。
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
 | 相机 | `camera.rs` | `basis_matches_original_fov_and_aspect_scaling`、`pitch_is_clamped_before_flipping_overhead` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
-| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、17 个内置场景的球数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值 |
-| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays`、`smallpaint_compat_mode_on_cornell_is_lit_after_scale_fit` |
-| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_and_cpu_agree_for_smallpaint_compat_on_cornell`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
+| 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、18 个内置场景的球数/Quad 数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值、Quad 退化与折射拒绝 |
+| CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`quad_intersection_is_bounded_two_sided_and_rejects_misses`、`quad_blocks_shadow_rays_and_emits_via_area_sampling`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays`、`smallpaint_compat_mode_on_cornell_is_lit_after_scale_fit` |
+| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_quad_cornell_statistically`、`gpu_and_cpu_agree_for_classic_quad_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_and_cpu_agree_for_smallpaint_compat_on_cornell`、`gpu_classic_depth_cap_stops_glass_tir_trap`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
 | 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step` |
 | 真实窗口验收 | `examples/gui_qa.rs` | 18 个状态的注入事件 + 截图（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
@@ -946,22 +1008,23 @@ egui 临时数据里）。
 
 ### 9.1 添加一个内置场景
 
-1. 把 `.scn` 放进 `scenes/`（格式：`camera`、可选的 `fov` / `tracer` / `offset`、`size`、
-   若干 `sphere` 行）。不写可选行时就是原来的 45°、显式光采样与 0.1 起点前移；
+1. 把 `.scn` 放进 `scenes/`（格式：`camera`、可选的 `fov` / `tracer` / `offset`、`size n`、
+    可选的 `quads m`、`n` 行 `sphere` 与 `m` 行 `quad`）。不写可选行时就是原来的
+    45°、显式光采样与 0.1 起点前移；
 2. 在 `scene/library.rs` 的 `BUILTIN_SCENES` 加一项（`id`、`title`、`short_title`、`blurb`、
    `include_str!`）；
 3. 跑测试：`library.rs` 会检查它可解析；`render/cpu.rs` 的亮度和有限性测试手工列了几个场景，
    可以把新 id 加进 `glass_and_complex_scenes_render_finite_values`；
    `gpu.rs` 的全场景冒烟测试会自动覆盖所有 `BUILTIN_SCENES`；
-4. 界面场景网格按 2 列布局自动排列（当前 17 个排成 9 行；场景页有滚动区）；
+4. 界面场景网格按 2 列布局自动排列（当前 18 个排成 9 行；场景页有滚动区）；
 
 ### 9.2 添加一种材质 / 改算法
 
 改一个材质至少需要同步四处：`Material` 枚举与 `.scn` 代码、`render/cpu.rs` 的 `match`、
 `shader.wgsl` 的 `material` 分支、以及一个覆盖它的 CPU/GPU 对拍场景。随机数**调用顺序**
 必须两边一致（见 4.3）；新增消耗随机数的分支记得先写进注释与对拍测试。
-若要加图元（三角形/网格、BVH），需要同时改 `GpuSphere` 存储布局、CPU/GPU 求交、
-`.scn` 格式与解析器——这是一项独立的大改动，不是本教学版当前的范围。
+已支持的图元是球体与有限面积 Quad。若要继续加三角形/任意网格与 BVH，需要再增加
+存储布局、CPU/GPU 求交、`.scn` 格式与解析器；可参照 Quad 这条路径扩展。
 
 ### 9.3 调试建议
 

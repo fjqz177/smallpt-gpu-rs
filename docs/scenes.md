@@ -1,10 +1,11 @@
 # 内置场景来源
 
 这份文档回答一个容易被界面里的「原版」二字搞混的问题：**每个内置场景到底是谁写的？**
-结论是：17 个内置场景里，10 个来自 Kevin Beason 本人的材料（`smallpt.cpp` 的 1 个 +
+结论是：18 个内置场景里，10 个来自 Kevin Beason 本人的材料（`smallpt.cpp` 的 1 个 +
 `extraScenes.txt` 的 8 个场景 + vista 的声明对照 1 个），另外 6 个来自 David Bucciarelli
 的 SmallptGPU / SmallptGPU2——那是 Kevin 主页 Ports 栏里链接的**社区 OpenCL 移植项目**；
-最后 1 个是 Károly Zsolnai-Fehér 的 **smallpaint 绘画感场景**（2026-12-20 官方公开仓库）。
+接着 1 个是 Károly Zsolnai-Fehér 的 **smallpaint 绘画感场景**（2026-12-20 官方公开仓库）；
+最后 1 个是本项目为演示 **Quad 有限平面与矩形面光源**原创的示例。
 
 ## 总览
 
@@ -14,6 +15,7 @@
 | `BeasonExtraScenes` | 9 | Kevin Beason，`extraScenes.txt`（8 个场景 + vista 两版） | `sky`, `nightsky`, `island`, `vista`, `overlap`, `wada`, `wada2`, `forest`, `vista_declaration` |
 | `BucciarelliSmallptGpu` | 6 | David Bucciarelli，SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包 | `cornell`, `simple`, `caustic`, `caustic3`, `cornell_large`, `complex` |
 | `ZsolnaiSmallpaint` | 1 | Károly Zsolnai-Fehér，smallpaint 的 `smallpaint_painterly.cpp` | `smallpaint` |
+| `ProjectQuadDemo` | 1 | 本项目原创，演示 Quad 图元与矩形面光源 | `quad_cornell` |
 
 界面上，当前场景标题下、场景卡片的悬停提示里都会显示对应分组（如
 「Kevin Beason · extraScenes.txt」或「David Bucciarelli · SmallptGPU（社区移植）」）。
@@ -99,7 +101,7 @@ implementations based on smallpt.”——它属于开源社区衍生项目，�
 后的版本，本版没有引入它。
 
 原场景由 3 颗小球（镜面、玻璃、漫反射）、6 个平面（红/绿侧墙与白色房间）、1 颗半径
-0.0001 的点光源组成，相机在原点看向 −Z。本项目只有球体格式，所以：
+0.0001 的点光源组成，相机在原点看向 −Z。移植这个场景时本项目还用球体近似平面，所以：
 
 - 颜色、半径、相机与材质照抄 `smallpaint_painterly.cpp`；
 - 原版平面换成切平面相同的半径 10000 巨型球（中心在房间外、法线朝房间里）；
@@ -119,6 +121,24 @@ implementations based on smallpt.”——它属于开源社区衍生项目，�
 
 许可是 **MITNC-1.0（MIT + NO CLAUDE）**，不是纯 MIT；全文与覆盖文件见
 [`LICENSES/README.md`](../LICENSES/README.md)。
+
+## 本项目原创的 Quad 有限平面示例（1 个）
+
+`quad_cornell`（「有限平面康奈尔盒 · Quad」）**不是任何原作者提供的场景**，而是本项目
+为验证新增的有限面积平行四边形图元与矩形面光源原创的 Cornell 风格示例。它的构图参考
+Henrik Wann Jensen 主页上的两球 Cornell box 系列（左右红/蓝墙、镜面球与玻璃球、顶部
+面光源），但几何与参数是本项目用 Quad 重新搭建的，**不声称逐项复刻**那张成图：
+
+- 房间是 120×100×120 的开放式盒子，由 8 块双面结构 Quad（地板、后墙、左红墙、右蓝墙与围出灯口的 4 块天花板边框）拼成，正面不封口；
+- 顶部 50×40 的发光 Quad 是矩形面光源，与天花板齐平且不重叠（避免天花板紧贴灯面产生 `1/d²` 近场萤火虫），显式光采样按面积均匀取点；
+- 两颗半径 20 的球分别是镜面球（颜色 `0.7`）与玻璃球（项目固定 IOR `1.5`）；
+- 相机在房间外 `(0, 50, 205)`，用 `fov 47.465378` 把项目的旧式平面缩放换算成约 45° 垂直视场；
+- 文件用 `size 2` 声明两颗球，再用新增的 `quads 9` 声明九个 Quad（8 块结构 + 1 块灯）；这是本项目 `.scn` 的
+  可选扩展语法（见 [architecture.md](architecture.md) §4.7）。
+
+Quad 是双面图元，两面都能散射与发光；解析器只允许漫反射（0）或镜面（1），拒绝折射材质（2）
+——无限薄的单层平面没有明确的内外，玻璃请继续用封闭球体表示。Quad 目前只参与渲染，
+对象编辑器仍只编辑球体。
 
 ## 最容易搞混的一对：名叫 cornell 的默认场景
 

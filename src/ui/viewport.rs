@@ -466,6 +466,8 @@ fn pointer_to_pixel(
 ///
 /// 这里只做「选择」，不会改变渲染结果。用 CPU 求交是为了让拾取与渲染解耦，
 /// 也顺便复用/验证了 [`intersect_scene`] 这份参考实现。
+/// Quad 也参与遮挡判断，但当前对象编辑器只支持球体：最近的命中若是 Quad，
+/// 就清除选择而不是把统一图元下标误当成球体下标。
 fn pick_sphere_at(app: &mut SmallptApp, pointer: Pos2, image_rect: Rect, ctx: &egui::Context) {
     let (width, height) = app.gpu.size();
     let Some((px, py)) = pointer_to_pixel(pointer, image_rect, width, height) else {
@@ -476,13 +478,20 @@ fn pick_sphere_at(app: &mut SmallptApp, pointer: Pos2, image_rect: Rect, ctx: &e
     let ray = basis.ray(px, py, 0.0, 0.0);
     let hit = intersect_scene(&app.scene, &ray);
     match hit {
-        Some(hit) => {
+        Some(hit) if hit.index < app.scene.spheres.len() => {
             app.selected_sphere = Some(hit.index);
             app.left_tab = LeftTab::Objects;
             app.reveal_selected = true;
             let material = app.scene.spheres[hit.index].material.label();
             app.set_toast(
                 format!("已选中球体 #{}（{material}）", hit.index),
+                ToastTone::Info,
+            );
+        }
+        Some(_) => {
+            app.selected_sphere = None;
+            app.set_toast(
+                "点到的是 Quad 平面；当前对象编辑器只支持球体",
                 ToastTone::Info,
             );
         }

@@ -158,7 +158,7 @@ cargo test                           # 每一步都应通过（数字见每节�
 - 默认场景 = `cornell`。
 
 **先读**：`parser.rs` 的 `parse_scene`（每一步错误怎么附行号）→ `library.rs` 的 `BUILTIN_SCENES` →
-测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 17 个场景）。
+测试 `all_builtin_scenes_parse_with_expected_sizes`（当前版本已扩到 18 个场景，含 Quad 示例）。
 
 **可以停下来想想**
 

@@ -598,7 +598,7 @@ impl SmallptApp {
     /// 「Clamp + 当前 Gamma」下的平均显示亮度对齐到约 0.45，接近原版 smallpaint
     /// 截图的整体亮度。重球场景会自动缩小预采样分辨率。
     pub(crate) fn fit_smallpaint_compat_scale(&mut self) {
-        let heavy = self.scene.spheres.len() > 100;
+        let heavy = self.scene.primitive_count() > 100;
         let longest = self.settings.width.max(self.settings.height).max(1) as f32;
         let max_side = if heavy { 24.0 } else { 48.0 };
         let factor = (max_side / longest).min(1.0);
@@ -712,6 +712,7 @@ impl SmallptApp {
     fn load_builtin(&mut self, entry: &'static BuiltinScene) {
         let scene = entry.load();
         let sphere_count = scene.spheres.len();
+        let quad_count = scene.quads.len();
         self.scene = scene.clone();
         self.pristine = scene.clone();
         self.history.reset(scene);
@@ -724,7 +725,10 @@ impl SmallptApp {
         self.pending_scene_upload = true;
         self.pending_single_step = false;
         self.running = true;
-        log::info!("切换到内置场景「{}」（{sphere_count} 个球体）", entry.title);
+        log::info!(
+            "切换到内置场景「{}」（{sphere_count} 个球体，{quad_count} 个 Quad）",
+            entry.title
+        );
         if entry.id == "smallpaint" {
             self.set_toast(
                 "已切换到「smallpaint · 绘画感」；点右侧「原作显示（Gamma 1.0）」更接近原作",
@@ -1084,7 +1088,7 @@ impl SmallptApp {
     /// 普通场景约 240×180 / 4 spp，复杂场景约 144×108 / 1 spp。
     /// 渲染走 `render_reference_parallel`（与单线程版逐位相同的按行分片）。
     fn build_cpu_preview(&mut self, ctx: &egui::Context) {
-        let heavy_scene = self.scene.spheres.len() > 100;
+        let heavy_scene = self.scene.primitive_count() > 100;
         let max_side = if heavy_scene { 144.0 } else { 240.0 };
         let scale = (max_side / self.settings.width.max(self.settings.height) as f32).min(1.0);
         let width = ((self.settings.width as f32 * scale).round() as u32).max(16);

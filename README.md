@@ -25,10 +25,14 @@
   球面求交假命中。内置第 17 个场景 `smallpaint` 是它的 10 球原作场景；其它 smallpt
   场景也可以切过去，会启用自动亮度标定的「通用绘画感」兼容规则。详见
   [architecture §4.6](docs/architecture.md)。这是有意的 bug 复刻，不是无偏渲染。
+- **有限面积平面与矩形面光源**：除球体外新增 `Quad` 图元（`origin + edge_u + edge_v`
+  的有限平行四边形，双面、可发光），可拼出房间、方块和矩形灯。第 18 个内置场景
+  `quad_cornell` 用 Quad 拼出房间与带灯口的天花板、1 块与天花板齐平的发光 Quad 当顶灯，再放入镜面球与玻璃球；
+  详见 [architecture §4.7](docs/architecture.md)。对象编辑器目前仍只编辑球体，Quad 先参与渲染。
 - **内置场景来源清楚地分组**：10 个 Kevin Beason 的原文（`smallpt.cpp` 原版康奈尔盒 +
-  `extraScenes.txt` 的 8 个场景及 vista 声明对照）与 6 个 David Bucciarelli 的
-  SmallptGPU 社区移植示例场景，以及 1 个 Károly Zsolnai-Fehér 的 smallpaint 绘画感场景
-  分开标注；详见 [docs/scenes.md](docs/scenes.md)。
+  `extraScenes.txt` 的 8 个场景及 vista 声明对照）、6 个 David Bucciarelli 的
+  SmallptGPU 社区移植示例场景、1 个 Károly Zsolnai-Fehér 的 smallpaint 绘画感场景，
+  以及 1 个本项目原创的 Quad 有限平面示例分开标注；详见 [docs/scenes.md](docs/scenes.md)。
 - **不再需要旧 SDK**：用 `wgpu` + WGSL 取代 OpenCL C 与 GLUT。Windows 上经 Vulkan 或
   DX12 在 GPU 上运行；不需要安装任何厂商 SDK，`cargo run --release` 即可。
 - **全新界面与交互**：场景卡片、球体编辑器、画面里点击选球、Blender 风格鼠标导航
@@ -40,7 +44,7 @@
   并以外框中心对齐屏幕中心。
 - **为了学习而写**：中文模块文档与逐段注释；纯 Rust CPU 参考实现可以逐行对照
   WGSL；同一种子下两条路径使用**相同的随机数与采样顺序**，并有自动对拍测试。
-- **可复现、可验证**：159 个测试、18 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
+- **可复现、可验证**：176 个测试、18 个“真实窗口 + 注入事件”的界面验收截图（每步带状态断言）、
   一个手动 GPU 性能探针；每个提交都是可编译、可测试的小里程碑。
 
 ## 界面预览
@@ -58,6 +62,10 @@
 普通场景同样能切：下面的康奈尔盒由「通用绘画感」兼容模式渲染（自动预采样得到 ×0.06 亮度倍率）：
 
 ![普通康奈尔盒的 smallpaint 通用绘画感兼容模式](docs/images/smallpaint_compat.png)
+
+新增的 Quad 有限平面示例场景：Quad 拼出房间与带灯口的天花板、发光 Quad 与天花板齐平作矩形顶灯，球体仍用原来的镜面/玻璃材质（GPU 960×720，512 spp）：
+
+![Quad 有限平面康奈尔盒](docs/images/quad_cornell.png)
 
 <details>
 <summary>一张 960×720、2048 spp 的康奈尔盒成图（点击展开）</summary>
@@ -199,9 +207,9 @@ cargo build --release
   PNG（当前显示画面），还能导出 **16 位 PNG**（同一条显示编码、16 位精度，适合后期调色）与
   **线性 HDR**（Radiance `.hdr`，不做色调映射，适合合成与重新曝光）。三种导出都在后台线程
   编码，界面不卡；先写 `.x.tmp` 再 rename，不会留下截断文件。
-- **左侧「场景」页**：当前场景标题与简介（含作者来源标签）、球体/光源/材质/追踪语义统计、17 个内置场景卡片
+- **左侧「场景」页**：当前场景标题与简介（含作者来源标签）、球体/Quad/光源/材质/追踪语义统计、18 个内置场景卡片
   （悬停可看完整简介）、「打开 .scn 文件…」、还原场景、恢复初始视角。
-- **左侧「球体」页**：编号/材质筛选框、可滚动的球体列表、选中球体的属性编辑器
+- **左侧「球体」页**：编号/材质筛选框、可滚动的球体列表、选中球体的属性编辑器（Quad 暂不在列表中显示，也不可编辑）
   （材质、半径、球心、颜色、自发光、聚焦、单球恢复、微调步长）。
 - **右侧栏**：渲染控制（暂停/继续、单步 +1 样本、重采样、目标采样数与快捷预设）、
   **路径追踪器**（显式光采样 / 原版 smallpt / smallpaint 绘画感，后者的「载入原作场景」与
@@ -228,9 +236,9 @@ smallpt-gpu-rs/
 │  ├─ rng.rs                  PCG 哈希随机数、seed_for_pixel 种子混合
 │  ├─ sampling.rs             均匀球面采样、余弦加权半球采样、smallpaint 的相关 Halton 半球
 │  ├─ scene/
-│  │  ├─ mod.rs               Material / Sphere / Scene 数据模型
+│  │  ├─ mod.rs               Material / Sphere / Quad / Scene 数据模型
 │  │  ├─ parser.rs            带行号中文报错的 .scn 解析器
-│  │  └─ library.rs           17 个内置场景 + BuiltinOrigin 来源分组（include_str!）
+│  │  └─ library.rs           18 个内置场景 + BuiltinOrigin 来源分组（include_str!）
 │  ├─ render/
 │  │  ├─ mod.rs               渲染模块入口
 │  │  ├─ cpu.rs               与 WGSL 同构的 CPU 参考路径追踪
@@ -254,7 +262,7 @@ smallpt-gpu-rs/
 │     ├─ logs.rs              「运行日志」窗口：筛选/搜索/复制/清空
 │     └─ dialogs.rs           帮助/关于/错误/CPU 对照/Toast
 ├─ assets/                   图标矢量源、512px PNG、多尺寸 ICO 与资产说明
-├─ scenes/*.scn               SmallptGPU 6 场景 + Kevin smallpt.cpp 原版 + extraScenes 8 场景（含 vista 两版）+ smallpaint 原作场景
+├─ scenes/*.scn               SmallptGPU 6 场景 + Kevin smallpt.cpp 原版 + extraScenes 8 场景（含 vista 两版）+ smallpaint 原作场景 + 本项目 Quad 示例
 ├─ examples/gui_qa.rs         真实窗口自动验收脚本（注入事件 + eframe 截图）
 ├─ build.rs                   把 app-icon.ico 写入 Windows exe 资源
 ├─ docs/
@@ -274,12 +282,12 @@ smallpt-gpu-rs/
   顺序运行；显式模式是两次均匀抖动，经典 smallpt 恢复原版的 2×2 子像素 + tent 抖动，
   各自累积后先逐子像素 clamp 再平均（§4.5.6）。采样、材质、发光门控、直接光采样公式
   一一对应。WGSL 结构与 Rust 结构体的大小/偏移有编译期断言与测试钉死
-（`GpuSphere` 48B、`GpuCamera` 64B、`GpuGlobals` 64B）。
+（`GpuSphere` 48B、`GpuQuad` 80B、`GpuCamera` 64B、`GpuGlobals` 64B）。
 - **累积用总和 + 计数**：GPU 的 `accumulation: array<vec4<f32>>` 中 xyz 存辐射亮度总和、
   w 存该像素已累积的样本数；经典 smallpt 每像素有 4 个子像素槽，`present` 先逐槽
   clamp 再平均，最后做曝光、色调映射与 Gamma 编码写进 RGBA8 显示纹理。切换显示设置
   只重跑 `present`，不丢样本。
-- **自动比较驱动同步**：每帧 `sync_after_ui` 用 `Scene ==` 自动发现相机/球体/场景改动，
+- **自动比较驱动同步**：每帧 `sync_after_ui` 用 `Scene ==` 自动发现相机/球体/Quad/场景改动，
   记录撤销历史、重新上传 GPU、清空累积；无需每个控件手写 `notify_changed()`。
 - **自适应帧预算**：每批先按 `next_batch` 采样，根据实测耗时按 0.5×–4× 调整下一批
   （1–512 个样本），目标是 `frame_budget_ms`（默认 12 ms），保证界面跟手。
@@ -296,7 +304,7 @@ smallpt-gpu-rs/
 
 ### 内置场景来源与三种路径追踪语义
 
-**先把来源分清**：17 个内置场景不是同一位作者的。Kevin Beason 本人给的共 10 个内置
+**先把来源分清**：18 个内置场景不是同一位作者的。Kevin Beason 本人给的共 10 个内置
 条目——`smallpt.cpp` 自带的原始康奈尔盒 `smallpt_cornell`（1 个），以及
 [extraScenes.txt](http://www.kevinbeason.com/smallpt/extraScenes.txt) 的 8 个额外场景
 `sky` / `nightsky` / `island` / `vista` / `overlap` / `wada` / `wada2` / `forest`
@@ -304,7 +312,9 @@ smallpt-gpu-rs/
 （`cornell`、`simple`、`caustic`、`caustic3`、`cornell_large`、`complex`）来自
 **David Bucciarelli 的 SmallptGPU v1.6 / SmallptGPU2 v2.0 分发包**——Kevin 主页
 Ports 栏链接的社区 OpenCL 移植项目；六个 `.scn` 与分发包逐字节一致。第 17 个
-`smallpaint` 是 Károly Zsolnai-Fehér 的 smallpaint 绘画感场景。**默认打开的
+`smallpaint` 是 Károly Zsolnai-Fehér 的 smallpaint 绘画感场景，第 18 个 `quad_cornell`
+则是**本项目原创**的 Quad 有限平面示例（构图参考 Henrik Jensen 的两球 Cornell box，
+但用 Quad 重新搭建，不是原作者提供的场景文件）。**默认打开的
 `cornell` 是 SmallptGPU 改版（相机 205.6、灯半径 7、镜面 .9），不是 `smallpt.cpp`
 原版**；原版是 `smallpt_cornell`。核对过程、原始包哈希与逐项对比见
 [docs/scenes.md](docs/scenes.md)。对照用的 9 张 Kevin 原图保存在
@@ -319,6 +329,12 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
 | `tracer gpu` / `tracer smallpt` / `tracer smallpaint` | gpu | `gpu` = 默认 SmallptGPU 显式光采样；`smallpt` = Kevin Beason 原版 smallpt 语义；`smallpaint` = 绘画感 bug 语义 |
 | `offset <距离>` | 0.1 | 射线先归一化视线，再沿该方向前移这个距离；extraScenes 大多用 `140` 还原原版 `Ray(cam.o + d * 140, d.norm())`（overlap 按作者参考图用默认 0.1） |
 
+`.scn` 的几何部分还可以在 `size n` 后紧跟一行 `quads m`（缺省 0）：随后先写 `n` 行
+`sphere rad px py pz er eg eb cr cg cb material`，再写 `m` 行
+`quad ox oy oz ux uy uz vx vy vz er eg eb cr cg cb material`。Quad 是有限平行四边形，
+`s,t ∈ [0,1]`，双面且可发光；解析器拒绝零面积/共线边和折射材质（2）。旧文件不写
+`quads` 行时行为完全不变。详见 [architecture §4.7](docs/architecture.md)。
+
 这 8 个场景是为原版 smallpt 写的，默认 SmallptGPU 语义会“失真”：内向发光的天空球不会被
 `sample_lights` 采到，而 wada2 的万花筒依赖远超 7 次表面命中的近完美镜面反射。`tracer smallpt`
 因此走另一条同构实现：不做显式光采样，发光不按 `last_bounce_was_specular` 门控（也不乘余弦）、
@@ -330,6 +346,9 @@ extraScenes 的原文是 C++ 表达式加球体的定义；本项目按 double �
 从 13.74/255 降到 1.70/255。显式 SmallptGPU 语义仍保留原版 `P` 公式。CPU 的
 `radiance_classic_smallpt` 与 WGSL 的 `radiance_classic` 仍是同一套随机数顺序，并有
 `overlap` 与 `sky` 的 64×48×4 spp 统计对拍。
+另外为经典模式加了远高于正常路径的 `CLASSIC_MAX_DEPTH = 1024` 保险丝：玻璃 `color = 1`
+时俄罗斯轮盘 `p = 1` 永不终止，贴着临界角的折射光若被数值误差判成全内反射，会在玻璃球内
+沿对称弦无限反弹；CPU 与 WGSL 超过上限就返回当前累计值，避免 GPU 超时丢失设备。
 
 不写这三行的 `.scn`（含原有 6 个场景）保持原来的 45°、0.1 起点前移与显式光采样语义；
 显式模式的 `EPSILON = 0.01` 与玻璃 IOR 1.5 不变。经典 smallpt 用原版的
@@ -412,7 +431,7 @@ SmallpaintPainterly` 时生效，默认的两种 smallpt 语义完全不受影�
 ## 测试、验收与性能
 
 ```powershell
-cargo test                                              # 159 个测试通过（+1 个 ignored 性能探针）
+cargo test                                              # 176 个测试通过（+1 个 ignored 性能探针）
 cargo clippy --all-targets -- -D warnings               # 0 警告
 cargo fmt --check
 cargo doc --no-deps                                     # API 文档
@@ -421,7 +440,7 @@ cargo run --release --example noise_probe -- 128 96 32768 # overlap 双种子噪
 cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性能探针
 ```
 
-### 自动化测试覆盖面（159 个）
+### 自动化测试覆盖面（176 个）
 
 - 数学/相机/随机数/采样：向量代数与布局、原版视场缩放、俯仰夹紧、轨道与平移、
   `zoom(factor, view_distance)` 保持方向、倍率夹紧、固定锚点缩放可逆且拒绝无效锚点；
@@ -430,12 +449,14 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
   PCG 输出向量、均匀球面与余弦半球分布、RNG 顺序契约。
 - 鼠标环绕：中键向上拖抬高视线、向下拖压低视线，且左右方向保持不变。
 - 场景：最小场景解析、注释/空行、所有材质、缺行/多行、非法数字/NaN/Inf、非正半径、
-  未知材质、相机重合、UTF-8 BOM 剥离、发光球下标升序、17 个内置场景的球体/光源数量、
+  未知材质、相机重合、UTF-8 BOM 剥离、发光图元下标升序（先球体后 Quad）、18 个内置场景的球体/Quad/光源数量、
   fov 与追踪语义（complex 为 783 球）；来源分组断言钉住「6 个 SmallptGPU 社区移植 +
-  1 个 smallpt.cpp 原版 + 9 个 extraScenes + 1 个 smallpaint」，并单独验证
+  1 个 smallpt.cpp 原版 + 9 个 extraScenes + 1 个 smallpaint + 1 个本项目 Quad 示例」，并单独验证
   `smallpt_cornell` 的灯半径 600、`.999` 镜面与 140 前移，以及 `smallpaint` 的
-  `tracer smallpaint`、114.59156° FOV 与 0.0001 半径点光源。
+  `tracer smallpaint`、114.59156° FOV 与 0.0001 半径点光源；Quad 还覆盖有限边界/双面/平行射线、
+  零面积与共线拒绝、折射材质拒绝、计数与错误行号。
 - CPU 参考实现：求交近根/远根/擦边、最近球/重叠球反向 tie-break、遮挡距离、
+  Quad 有限边界与双面求交、球+Quad 统一图元下标、Quad 遮挡、矩形面光源按面积采样的解析公式；
   发光按 |cos| 加权、直接光采样可见/被遮挡、确定性、累积均值、三个复杂场景有限性；
   `tracer smallpt` 的 10 个场景有限性、漫反射命中后继续累加发光（默认模式会门控掉）；
   经典模式 `overlap` 的玻璃分支采样尾部回归（确保不会再次出现权重萤火虫）；
@@ -447,15 +468,19 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
   非经典模式的显示口径不再提前 clamp 整像素均值（否则 Reinhard / ACES 会与 GPU 不一致）；
   通用兼容模式在 cornell 上按预采样自动倍率后均值对齐目标，并遍历所有其它内置场景验证
   有限且亮起来。
-- GPU：与 CPU 的康奈尔盒 64×48×4 spp 对拍（实测 relative L1 ≈ 3.11e-4、相关 0.999999、
+- GPU：`GpuQuad` 80B 布局与转换、Quad 场景显式/经典/兼容绘画感三条路径的 CPU 对拍；
+  强制玻璃球内全内反射的经典模式深度上限回归（CPU/GPU 都必须在 1024 次命中后返回有限值，
+  防止再次出现无限弹射导致 GPU 超时丢设备）；
+  与 CPU 的康奈尔盒 64×48×4 spp 对拍（实测 relative L1 ≈ 3.11e-4、相关 0.999999、
   每样本平均亮度 1.79100 vs 1.79078）、同种子逐位复现、换种子变化、累积/清空、显示纹理
-  （含 17×13 的非 256 对齐行去填充）、色调映射只影响显示、空场景、17 个场景全部冒烟渲染；
+  （含 17×13 的非 256 对齐行去填充）、色调映射只影响显示、空场景、18 个场景全部冒烟渲染；
   经典语义用 `overlap` 做 64×48×4 spp 对拍（本机 relative L1 ≈ 3.88e-4、相关 0.999979）；
   `sky` 的巨型球经典模式做 64×48×4 spp 对拍（relative L1 ≈ 4.00e-4、相关 0.999999，
   验证 WGSL 的 `Df` 求交与 CPU 同构）；`smallpt_cornell` 另做显示口径对拍（GPU
   `read_display_linear` / CPU `render_reference_display` / 显示纹理三条路径一致），并验证
   显式 1 槽 ↔ 经典 4 槽累积缓冲切换后仍能继续采样；
-  三盏灯之间夹着不发光球的多光源对拍专门钉住光源索引缓冲的顺序；
+  三盏灯之间夹着不发光球的多光源对拍专门钉住光源索引缓冲的顺序；球灯与 Quad 灯混用时
+  的 64×48×4 spp 对拍验证「先球后 Quad」的两类灯采样顺序与随机数消耗一致；
   `smallpaint` 的 64×48×4 spp 对拍（relative L1 ≈ 7.48e-5、相关 0.999998）与
   Clamp / Reinhard 两种色调映射的显示对拍（平均差约 0.03/255，最大 1/255）；
   cornell 的兼容模式对拍（relative L1 ≈ 2.2e-2、相关 0.985，兼容规则比原生更混沌所以阈值更宽）；
@@ -525,15 +550,16 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
 
 - **只需一个 GPU**：没有原版的多设备性能指数、动态权重重分配、`n/m/v/b` 调权与负载可视化；
   这是按照“单 GPU 渲染 + CPU 参考实现”的选型刻意简化的。多设备负载均衡是教学扩展题。
-- **只有球体与三种经典材质**：没有三角网格、BVH、纹理、景深、改进的采样器（例如 NEE
-  之外的 MIS）等。`complex.scn` 的 783 个球仍是朴素遍历（阴影射线要对全部球求交），
+- **图元是球体与有限面积 Quad，材质是三种经典类型**：没有任意三角网格、BVH、纹理、
+  景深、改进的采样器（例如 NEE 之外的 MIS）等；Quad 目前只参与渲染，对象编辑器仍只支持球体。
+  `complex.scn` 的 783 个球仍是朴素遍历（阴影射线要对全部几何求交），
   所以 960×720 时仍要约 28 ms/样本（24.6 M 样本/秒）；界面会提示降低分辨率。
   CPU 对照在球多时会自动缩小到 144×108。
 - **CPU 参考的角色**：它承担教学对照、自动测试、画面拾取（选球射线）与 `C` 键的
   对照快照；交互式渐进渲染始终走 GPU。若没有可用的 wgpu 适配器，eframe 无法创建窗口，
   此时不能把它当完整的实时 CPU 后端使用。
 - **不改原版算法特征**：漫反射不用俄罗斯轮盘赌、玻璃按菲涅耳概率选择反射/折射、
-  命中发光只在上一次为镜面弹射后计入、漫反射的直接光采样会对所有发光球取面积均匀点。
+  命中发光只在上一次为镜面弹射后计入、漫反射的直接光采样会对所有发光图元取面积均匀点。
   这些是“忠实还原”的一部分；唯一的经典模式采样修正用真实 `F` 代替原版的 `P` 权重来
   去除 `overlap` 萤火虫（期望不变，见 architecture §4.5.4）。想升级算法时请把它当作
   新的实验分支并更新对拍阈值。
@@ -562,7 +588,7 @@ cargo test --release gpu_benchmark_probe -- --ignored --nocapture   # 手动性�
    为什么这样加、读哪些文件、怎么验证”，适合从零跟着读。
 2. [docs/architecture.md](docs/architecture.md)：模块分层、坐标系、算法公式、GPU 缓冲布局、
    一帧数据流、与 C++ 原版的对应关系。
-3. [docs/scenes.md](docs/scenes.md)：17 个内置场景的作者/来源核对表，分清 Kevin Beason
+3. [docs/scenes.md](docs/scenes.md)：18 个内置场景的作者/来源核对表，分清 Kevin Beason
    的原文、作者主页 Ports 栏链接的 SmallptGPU 社区移植项目与 smallpaint 绘画感场景。
 4. 直接看代码：建议顺序 `math.rs → camera.rs → rng.rs → sampling.rs → scene → render/cpu.rs
    → render/shader.wgsl → render/gpu.rs → app.rs → ui/`。

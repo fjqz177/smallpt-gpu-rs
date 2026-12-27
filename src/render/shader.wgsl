@@ -16,6 +16,7 @@
 const PI: f32 = 3.14159265358979323846;
 const EPSILON: f32 = 0.01; // 与原版相同的最近交点下限
 const CLASSIC_EPSILON: f32 = 0.0001; // 原版 smallpt.cpp 的 eps：接缝处不能用 0.01
+const CLASSIC_MAX_DEPTH: u32 = 1024u; // 经典语义的保险丝深度上限（见 cpu.rs 注释）
 const MAX_DEPTH: u32 = 6u; // depth = 0..=6，共 7 次表面命中
 const GLASS_IOR: f32 = 1.5;
 const SMALLPAINT_MAX_HITS: u32 = 20u;
@@ -36,6 +37,21 @@ struct GpuSphere {
     material: u32,     // offset 28：0 DIFF，1 SPEC，2 REFR
     color: vec3<f32>,  // offset 32
     _pad: f32,         // offset 44
+};
+
+// 有限面积平行四边形，与 Rust 的 GpuQuad 一一对应，共 80 字节。
+// P(s,t) = origin + s*edge_u + t*edge_v, s,t ∈ [0,1]；法线 = normalize(edge_u × edge_v)。
+struct GpuQuad {
+    origin: vec3<f32>,   // offset 0
+    _pad0: f32,          // offset 12
+    edge_u: vec3<f32>,   // offset 16
+    material: u32,       // offset 28：0 DIFF，1 SPEC
+    edge_v: vec3<f32>,   // offset 32
+    _pad1: f32,          // offset 44
+    emission: vec3<f32>, // offset 48
+    _pad2: f32,          // offset 60
+    color: vec3<f32>,    // offset 64
+    _pad3: f32,          // offset 76
 };
 
 // 与 Rust 的 GpuCamera 对应，4 个 vec4 = 64 字节。
@@ -61,10 +77,10 @@ struct Globals {
     exposure_ev: f32,      // offset 28：曝光，单位 EV
     gamma: f32,            // offset 32：伽马值
     tracing_mode: u32,     // offset 36：0 SmallptGPU 显式光采样 / 1 原版 smallpt / 2 smallpaint
-    light_count: u32,      // offset 40：light_indices 里的条目数（发光球个数）
+    light_count: u32,      // offset 40：light_indices 里的条目数（发光图元个数）
     smallpaint_native: u32, // offset 44：1 = 原版 smallpaint 原生规则，0 = 通用兼容
     smallpaint_compat_scale: f32, // offset 48：通用模式的亮度倍率（原生模式不用）
-    _pad3: u32,            // offset 52：对齐留白，主机写 0
+    quad_count: u32,       // offset 52：逻辑 Quad 数量
     _pad4: u32,            // offset 56：对齐留白，主机写 0
     _pad5: u32,            // offset 60：对齐留白，主机写 0
 };
@@ -74,11 +90,13 @@ struct Globals {
 @group(0) @binding(2) var<storage, read> spheres: array<GpuSphere>;
 @group(0) @binding(3) var<storage, read_write> accumulation: array<vec4<f32>>;
 @group(0) @binding(4) var display_texture: texture_storage_2d<rgba8unorm, write>;
-// 发光球在 spheres 里的下标，按升序排列（主机端上传场景时算好）。
-// 直接光采样只需遍历这些下标，不必每条漫反射弹射都扫一遍全部球找灯。
+// 发光图元的统一图元下标，按升序排列（主机端上传场景时算好）：先球体，再 Quad。
+// 直接光采样只需遍历这些下标，不必每条漫反射弹射都扫一遍全部几何找灯。
 @group(0) @binding(5) var<storage, read> light_indices: array<u32>;
 // 一个只读存储槽，主机创建后始终写 0；经典模式在每个路径开头把它读入 df_zero。
 @group(0) @binding(6) var<storage, read> df_zero_source: array<u32>;
+// 有限面积平行四边形（存储缓冲至少有一个占位元素）。
+@group(0) @binding(7) var<storage, read> quads: array<GpuQuad>;
 
 struct Ray {
     origin: vec3<f32>,
@@ -197,6 +215,39 @@ fn intersect_sphere(center: vec3<f32>, radius: f32, origin: vec3<f32>, direction
         return t_far;
     }
     return 0.0;
+}
+
+// 有限面积平行四边形的求交，与 cpu.rs 的 intersect_quad_with_epsilon 逐句对应。
+// P(s,t) = origin + s*edge_u + t*edge_v，s,t ∈ [0,1]；法线面积向量 N = edge_u × edge_v。
+// 双面（不检查法线朝向）；epsilon 是最近交点下限。返回 0.0 表示未命中。
+fn intersect_quad(quad: GpuQuad, origin: vec3<f32>, direction: vec3<f32>, epsilon: f32) -> f32 {
+    let normal_area = cross(quad.edge_u, quad.edge_v);
+    let denominator = dot(normal_area, direction);
+    if (denominator == 0.0) {
+        return 0.0;
+    }
+    let t = dot(normal_area, quad.origin - origin) / denominator;
+    if (!(t > epsilon)) {
+        return 0.0;
+    }
+
+    let point = origin + direction * t;
+    let relative = point - quad.origin;
+    let uu = dot(quad.edge_u, quad.edge_u);
+    let uv = dot(quad.edge_u, quad.edge_v);
+    let vv = dot(quad.edge_v, quad.edge_v);
+    let determinant = uu * vv - uv * uv;
+    if (!(determinant > 0.0)) {
+        return 0.0;
+    }
+    let ru = dot(relative, quad.edge_u);
+    let rv = dot(relative, quad.edge_v);
+    let s = (vv * ru - uv * rv) / determinant;
+    let local_v = (uu * rv - uv * ru) / determinant;
+    if (!(s >= 0.0 && s <= 1.0) || !(local_v >= 0.0 && local_v <= 1.0)) {
+        return 0.0;
+    }
+    return t;
 }
 
 // ----------------------------------------------------------------------------
@@ -333,10 +384,24 @@ fn intersect_sphere_precise(
     return 0.0;
 }
 
-// 从后往前遍历（原版习惯），用严格小于决定更近的球。返回命中下标，-1 表示没打中。
+// 从后往前遍历（原版习惯），用严格小于决定更近的图元。返回统一图元下标：
+// [0, sphere_count) 是球体，之后是 Quad；-1 表示没打中。
+// 先倒序检查 Quad、再倒序检查球体，与 CPU 的统一下标 tie-break 一致。
 fn intersect_scene(origin: vec3<f32>, direction: vec3<f32>, best_t: ptr<function, f32>) -> i32 {
     var best = 1.0e20;
     var id: i32 = -1;
+    var q: u32 = globals.quad_count;
+    loop {
+        if (q == 0u) {
+            break;
+        }
+        q = q - 1u;
+        let t = intersect_quad(quads[q], origin, direction, EPSILON);
+        if (t != 0.0 && t < best) {
+            best = t;
+            id = i32(globals.sphere_count + q);
+        }
+    }
     var i: u32 = globals.sphere_count;
     loop {
         if (i == 0u) {
@@ -364,6 +429,23 @@ fn intersect_scene_precise(
 ) -> i32 {
     var best = 1.0e20;
     var id: i32 = -1;
+    var q: u32 = globals.quad_count;
+    loop {
+        if (q == 0u) {
+            break;
+        }
+        q = q - 1u;
+        let unified = i32(globals.sphere_count + q);
+        var epsilon = CLASSIC_EPSILON;
+        if (unified == previous_hit) {
+            epsilon = EPSILON;
+        }
+        let t = intersect_quad(quads[q], origin, direction, epsilon);
+        if (t != 0.0 && t < best) {
+            best = t;
+            id = unified;
+        }
+    }
     var i: u32 = globals.sphere_count;
     loop {
         if (i == 0u) {
@@ -440,7 +522,8 @@ fn smallpaint_intersect_plane(
 }
 
 // smallpaint 的最近命中：从前往后遍历（tie 取小下标），大球用平面近似、小球用
-// 原版的单位方向假设求交。与 cpu.rs 的 smallpaint_intersect_scene 一致。
+// 原版的单位方向假设求交；随后正序检查 Quad（统一图元下标更大），用标准求交。
+// 与 cpu.rs 的 smallpaint_intersect_scene 一致。
 fn smallpaint_intersect_scene(
     origin: vec3<f32>,
     direction: vec3<f32>,
@@ -473,12 +556,35 @@ fn smallpaint_intersect_scene(
         }
         i = i + 1u;
     }
+    var q: u32 = 0u;
+    loop {
+        if (q >= globals.quad_count) {
+            break;
+        }
+        let t = intersect_quad(quads[q], origin, direction, SMALLPAINT_EPSILON);
+        if (t != 0.0 && t < best) {
+            best = t;
+            id = i32(globals.sphere_count + q);
+        }
+        q = q + 1u;
+    }
     *best_t = best;
     return id;
 }
 
-// 阴影射线：在 (0, max_t) 内有没有随便哪个球挡住？
+// 阴影射线：在 (0, max_t) 内有没有随便哪个几何体挡住？
 fn is_occluded(origin: vec3<f32>, direction: vec3<f32>, max_t: f32) -> bool {
+    var q: u32 = globals.quad_count;
+    loop {
+        if (q == 0u) {
+            break;
+        }
+        q = q - 1u;
+        let d = intersect_quad(quads[q], origin, direction, EPSILON);
+        if (d != 0.0 && d < max_t) {
+            return true;
+        }
+    }
     var i: u32 = globals.sphere_count;
     loop {
         if (i == 0u) {
@@ -493,45 +599,77 @@ fn is_occluded(origin: vec3<f32>, direction: vec3<f32>, max_t: f32) -> bool {
     return false;
 }
 
-fn is_emissive(sphere: GpuSphere) -> bool {
-    return sphere.emission.x > 0.0 || sphere.emission.y > 0.0 || sphere.emission.z > 0.0;
-}
-
-// 直接光采样：在每颗发光球面上均匀选点，检查可见性并累加贡献。
+// 直接光采样：在每颗发光球面或发光 Quad 上均匀选点，检查可见性并累加贡献。
 //
-// 只遍历 light_indices（升序），随机数顺序与 CPU 的「遍历全部球、跳过不发光的」
-// 完全一致：不发光的球本来就不消耗随机数，所以两边第 k 盏灯拿到的仍是同一对流。
+// 只遍历 light_indices（升序：先球体，再 Quad），随机数顺序与 CPU 的「遍历全部
+// 球体与 Quad、跳过不发光的」完全一致：不发光的图元本来就不消耗随机数，所以两边
+// 第 k 盏灯拿到的仍是同一对流。
 fn sample_lights(hit_point: vec3<f32>, normal: vec3<f32>, rng: ptr<function, Rng>) -> vec3<f32> {
     var result = vec3<f32>(0.0);
 
     for (var li: u32 = 0u; li < globals.light_count; li = li + 1u) {
-        let light = spheres[light_indices[li]];
-        // 与 CPU 相同的随机数顺序：每颗灯先消耗两次取灯面点，再判断可见性。
-        let unit = sample_uniform_sphere(rng);
-        let sphere_point = light.center + unit * light.radius;
-        let to_light = sphere_point - hit_point;
-        let distance = length(to_light);
-        if (distance <= 0.0) {
-            continue;
-        }
-        let direction = to_light * (1.0 / distance);
+        let light_id = light_indices[li];
+        if (light_id < globals.sphere_count) {
+            let light = spheres[light_id];
+            // 与 CPU 相同的随机数顺序：每颗灯先消耗两次取灯面点，再判断可见性。
+            let unit = sample_uniform_sphere(rng);
+            let sphere_point = light.center + unit * light.radius;
+            let to_light = sphere_point - hit_point;
+            let distance = length(to_light);
+            if (distance <= 0.0) {
+                continue;
+            }
+            let direction = to_light * (1.0 / distance);
 
-        var wo = dot(direction, unit);
-        if (wo > 0.0) {
-            continue;
-        }
-        wo = -wo;
+            var wo = dot(direction, unit);
+            if (wo > 0.0) {
+                continue;
+            }
+            wo = -wo;
 
-        let wi = dot(direction, normal);
-        if (wi <= 0.0) {
-            continue;
-        }
-        if (is_occluded(hit_point, direction, distance - EPSILON)) {
-            continue;
-        }
+            let wi = dot(direction, normal);
+            if (wi <= 0.0) {
+                continue;
+            }
+            if (is_occluded(hit_point, direction, distance - EPSILON)) {
+                continue;
+            }
 
-        let scale = 4.0 * PI * light.radius * light.radius * wi * wo / (distance * distance);
-        result = result + light.emission * scale;
+            let scale = 4.0 * PI * light.radius * light.radius * wi * wo / (distance * distance);
+            result = result + light.emission * scale;
+        } else {
+            let light = quads[light_id - globals.sphere_count];
+            let s = rng_next_f32(rng);
+            let t = rng_next_f32(rng);
+            let light_point = light.origin + light.edge_u * s + light.edge_v * t;
+            let normal_area = cross(light.edge_u, light.edge_v);
+            let area = length(normal_area);
+            if (!(area > 0.0)) {
+                continue;
+            }
+            let light_normal = normal_area * (1.0 / area);
+            let to_light = light_point - hit_point;
+            let distance = length(to_light);
+            if (distance <= 0.0) {
+                continue;
+            }
+            let direction = to_light * (1.0 / distance);
+
+            let wo = abs(dot(direction, light_normal));
+            if (wo <= 0.0) {
+                continue;
+            }
+            let wi = dot(direction, normal);
+            if (wi <= 0.0) {
+                continue;
+            }
+            if (is_occluded(hit_point, direction, distance - EPSILON)) {
+                continue;
+            }
+
+            let scale = area * wi * wo / (distance * distance);
+            result = result + light.emission * scale;
+        }
     }
 
     return result;
@@ -560,26 +698,42 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
             return total;
         }
 
-        let object = spheres[u32(id)];
         let hit_point = ray_origin + ray_direction * t;
-        let normal = normalize(hit_point - object.center);
+        let uid = u32(id);
+        var object_emission = vec3<f32>(0.0);
+        var object_color = vec3<f32>(0.0);
+        var object_material = 0u;
+        var normal = vec3<f32>(0.0);
+        if (uid < globals.sphere_count) {
+            let object = spheres[uid];
+            object_emission = object.emission;
+            object_color = object.color;
+            object_material = object.material;
+            normal = normalize(hit_point - object.center);
+        } else {
+            let quad = quads[uid - globals.sphere_count];
+            object_emission = quad.emission;
+            object_color = quad.color;
+            object_material = quad.material;
+            normal = normalize(cross(quad.edge_u, quad.edge_v));
+        }
         let cos_in = dot(normal, ray_direction);
         var nl = normal;
         if (cos_in >= 0.0) {
             nl = -normal;
         }
 
-        if (is_emissive(object)) {
+        if (object_emission.x > 0.0 || object_emission.y > 0.0 || object_emission.z > 0.0) {
             if (last_bounce_was_specular) {
-                total = total + throughput * object.emission * abs(cos_in);
+                total = total + throughput * object_emission * abs(cos_in);
             }
             return total;
         }
 
-        if (object.material == 0u) {
+        if (object_material == 0u) {
             // ---------- 漫反射 DIFF ----------
             last_bounce_was_specular = false;
-            throughput = throughput * object.color;
+            throughput = throughput * object_color;
 
             let direct = sample_lights(hit_point, nl, rng);
             total = total + throughput * direct;
@@ -587,10 +741,10 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
             let new_direction = sample_cosine_hemisphere(nl, rng);
             ray_origin = hit_point;
             ray_direction = new_direction;
-        } else if (object.material == 1u) {
+        } else if (object_material == 1u) {
             // ---------- 镜面反射 SPEC ----------
             last_bounce_was_specular = true;
-            throughput = throughput * object.color;
+            throughput = throughput * object_color;
             let reflected = ray_direction - normal * (2.0 * dot(normal, ray_direction));
             ray_origin = hit_point;
             ray_direction = reflected;
@@ -605,7 +759,7 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
 
             if (cos2t < 0.0) {
                 // 全内反射。
-                throughput = throughput * object.color;
+                throughput = throughput * object_color;
                 ray_origin = hit_point;
                 ray_direction = reflected;
             } else {
@@ -624,11 +778,11 @@ fn radiance(start_origin: vec3<f32>, start_direction: vec3<f32>, rng: ptr<functi
                 let transmit_weight = (1.0 - fresnel) / (1.0 - p_reflect);
 
                 if (rng_next_f32(rng) < p_reflect) {
-                    throughput = throughput * object.color * reflect_weight;
+                    throughput = throughput * object_color * reflect_weight;
                     ray_origin = hit_point;
                     ray_direction = reflected;
                 } else {
-                    throughput = throughput * object.color * transmit_weight;
+                    throughput = throughput * object_color * transmit_weight;
                     ray_origin = hit_point;
                     ray_direction = transmitted;
                 }
@@ -661,6 +815,9 @@ fn radiance_classic(
     var previous_hit: i32 = -1;
 
     loop {
+        if (depth >= CLASSIC_MAX_DEPTH) {
+            return total;
+        }
         var t = 0.0;
         let id = intersect_scene_precise(ray_origin, ray_direction, previous_hit, &t);
         if (id < 0) {
@@ -668,35 +825,51 @@ fn radiance_classic(
         }
         previous_hit = id;
 
-        let object = spheres[u32(id)];
         let hit_point = ray_origin + ray_direction * t;
-        let normal = normalize(hit_point - object.center);
+        let uid = u32(id);
+        var object_emission = vec3<f32>(0.0);
+        var object_color = vec3<f32>(0.0);
+        var object_material = 0u;
+        var normal = vec3<f32>(0.0);
+        if (uid < globals.sphere_count) {
+            let object = spheres[uid];
+            object_emission = object.emission;
+            object_color = object.color;
+            object_material = object.material;
+            normal = normalize(hit_point - object.center);
+        } else {
+            let quad = quads[uid - globals.sphere_count];
+            object_emission = quad.emission;
+            object_color = quad.color;
+            object_material = quad.material;
+            normal = normalize(cross(quad.edge_u, quad.edge_v));
+        }
         let cos_in = dot(normal, ray_direction);
         var nl = normal;
         if (cos_in >= 0.0) {
             nl = -normal;
         }
 
-        var f = object.color;
+        var f = object_color;
         let p = max(f.x, max(f.y, f.z));
         depth = depth + 1u;
         if (depth > 5u) {
             if (rng_next_f32(rng) < p) {
                 f = f * (1.0 / p);
             } else {
-                return total + throughput * object.emission;
+                return total + throughput * object_emission;
             }
         }
 
         // 原版三个材质分支都以 obj.e 开头；没有余弦，也没有门控。
-        total = total + throughput * object.emission;
+        total = total + throughput * object_emission;
 
-        if (object.material == 0u) {
+        if (object_material == 0u) {
             throughput = throughput * f;
             let new_direction = sample_cosine_hemisphere(nl, rng);
             ray_origin = hit_point;
             ray_direction = new_direction;
-        } else if (object.material == 1u) {
+        } else if (object_material == 1u) {
             throughput = throughput * f;
             let reflected = ray_direction - normal * (2.0 * dot(normal, ray_direction));
             ray_origin = hit_point;
@@ -774,31 +947,47 @@ fn radiance_smallpaint(
         if (id < 0) {
             break;
         }
-        let object = spheres[u32(id)];
         let hit_point = ray_origin + ray_direction * t;
+        let uid = u32(id);
+        var object_emission = vec3<f32>(0.0);
+        var object_color = vec3<f32>(0.0);
+        var object_material = 0u;
         var normal = vec3<f32>(0.0);
-        if (globals.smallpaint_native == 1u) {
-            if (object.radius >= SMALLPAINT_PLANE_RADIUS) {
-                normal = normalize(-object.center);
+        if (uid < globals.sphere_count) {
+            let object = spheres[uid];
+            object_emission = object.emission;
+            object_color = object.color;
+            object_material = object.material;
+            if (globals.smallpaint_native == 1u) {
+                if (object.radius >= SMALLPAINT_PLANE_RADIUS) {
+                    normal = normalize(-object.center);
+                } else {
+                    // 原版 Sphere::normal 是 (p - c) / r，不归一化；假命中点不在球面上。
+                    normal = (hit_point - object.center) / object.radius;
+                }
             } else {
-                // 原版 Sphere::normal 是 (p - c) / r，不归一化；假命中点不在球面上。
-                normal = (hit_point - object.center) / object.radius;
+                // 通用绘画感：保留假命中，但把几何法线归一化，避免假命中点的非单位法线
+                // 把路径权重推爆；折射仍用该法线的符号区分进入/离开介质。
+                let raw = (hit_point - object.center) / object.radius;
+                let raw_len_sq = dot(raw, raw);
+                var unit = vec3<f32>(0.0);
+                if (raw_len_sq > 1.0e-20) {
+                    unit = raw / sqrt(raw_len_sq);
+                }
+                normal = unit;
             }
         } else {
-            // 通用绘画感：保留假命中，但把几何法线归一化，避免假命中点的非单位法线
-            // 把路径权重推爆；折射仍用该法线的符号区分进入/离开介质。
-            let raw = (hit_point - object.center) / object.radius;
-            let raw_len_sq = dot(raw, raw);
-            var unit = vec3<f32>(0.0);
-            if (raw_len_sq > 1.0e-20) {
-                unit = raw / sqrt(raw_len_sq);
-            }
-            normal = unit;
+            let quad = quads[uid - globals.sphere_count];
+            object_emission = quad.emission;
+            object_color = quad.color;
+            object_material = quad.material;
+            // Quad 没有对应的原版实现：使用标准单位法线，不做「假命中」修正。
+            normal = normalize(cross(quad.edge_u, quad.edge_v));
         }
 
-        total = total + weight * object.emission * SMALLPAINT_EMISSION_SCALE;
+        total = total + weight * object_emission * SMALLPAINT_EMISSION_SCALE;
 
-        if (object.material == 0u) {
+        if (object_material == 0u) {
             halton_index = halton_index + 1u;
             let u = radical_inverse_base2(halton_index);
             let local = smallpaint_correlated_hemisphere(u);
@@ -812,10 +1001,10 @@ fn radiance_smallpaint(
             let diffuse_scale = select(
                 1.0, SMALLPAINT_DIFFUSE_SCALE, globals.smallpaint_native == 1u
             );
-            weight = weight * object.color * (cost * diffuse_scale);
+            weight = weight * object_color * (cost * diffuse_scale);
             ray_origin = hit_point;
             ray_direction = new_direction;
-        } else if (object.material == 1u) {
+        } else if (object_material == 1u) {
             let cost = dot(ray_direction, normal);
             let reflected = ray_direction - normal * (2.0 * cost);
             ray_origin = hit_point;
