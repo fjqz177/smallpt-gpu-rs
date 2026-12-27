@@ -172,6 +172,8 @@ pub(crate) struct LayoutRects {
     /// 右侧「相机」折叠头的矩形与当前展开状态。
     pub camera_section_header: Option<egui::Rect>,
     pub camera_section_open: bool,
+    /// 视口右键菜单是否展开（由 `ui::viewport` 在上下文菜单闭包执行时标记）。
+    pub context_menu_open: bool,
     /// 绘画感模式下方两个快捷按钮（只在 painterly 模式画出来时记录）。
     pub smallpaint_scene_button: Option<egui::Rect>,
     pub smallpaint_context_button: Option<egui::Rect>,
@@ -188,6 +190,7 @@ pub struct QaLayout {
     pub right_panel: Option<egui::Rect>,
     pub camera_section_header: Option<egui::Rect>,
     pub camera_section_open: bool,
+    pub context_menu_open: bool,
     pub smallpaint_scene_button: Option<egui::Rect>,
     pub smallpaint_context_button: Option<egui::Rect>,
 }
@@ -213,7 +216,77 @@ pub struct QaSnapshot {
     pub gamma: f32,
     pub smallpaint_native: bool,
     pub smallpaint_compat_scale: f32,
+    pub context_menu_open: bool,
     pub toast: Option<String>,
+}
+
+/// 自动验收脚本的截图请求进度：只有每张截图都被请求、回调都完成且保存成功，才算通过。
+///
+/// 保存失败不会在回调里 panic，而是记录下来；窗口关闭后由 `gui_qa` 的 `main` 检查本结构并
+/// 返回非零退出码。
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QaScreenshotTracker {
+    requested: usize,
+    completed: usize,
+    failures: Vec<String>,
+}
+
+impl QaScreenshotTracker {
+    /// 记录一次 `request_screenshot` 调用。
+    pub fn record_request(&mut self) {
+        self.requested += 1;
+    }
+
+    /// 记录一次截图回调的结果；失败消息会保留到最终校验。
+    pub fn record_result(&mut self, result: Result<(), String>) {
+        self.completed += 1;
+        if let Err(message) = result {
+            self.failures.push(message);
+        }
+    }
+
+    /// 记录没有回调结果的失败（例如等待回调超时）。
+    pub fn record_failure(&mut self, message: impl Into<String>) {
+        self.failures.push(message.into());
+    }
+
+    pub fn requested(&self) -> usize {
+        self.requested
+    }
+
+    pub fn completed(&self) -> usize {
+        self.completed
+    }
+
+    /// 是否已经请求到预期数量，并且全部请求的回调都已返回。
+    pub fn is_complete(&self, expected: usize) -> bool {
+        self.requested >= expected && self.completed >= self.requested
+    }
+
+    /// 返回最终校验失败原因；全部成功时为 `None`。
+    pub fn validation_error(&self, expected: usize) -> Option<String> {
+        if self.requested != expected {
+            return Some(format!(
+                "截图请求数量不符：期望 {expected}，实际 {}",
+                self.requested
+            ));
+        }
+        if !self.failures.is_empty() {
+            return Some(format!(
+                "{} 张截图没有成功保存：{}",
+                self.failures.len(),
+                self.failures.join("；")
+            ));
+        }
+        if self.completed != expected {
+            return Some(format!(
+                "截图回调未全部完成：期望 {expected}，实际 {}",
+                self.completed
+            ));
+        }
+        None
+    }
 }
 
 /// 正在后台编码的图像导出任务（8 位 PNG / 16 位 PNG / 线性 HDR 共用这一条路径）。
@@ -503,6 +576,7 @@ impl SmallptApp {
             right_panel: self.layout_rects.right_panel,
             camera_section_header: self.layout_rects.camera_section_header,
             camera_section_open: self.layout_rects.camera_section_open,
+            context_menu_open: self.layout_rects.context_menu_open,
             smallpaint_scene_button: self.layout_rects.smallpaint_scene_button,
             smallpaint_context_button: self.layout_rects.smallpaint_context_button,
         }
@@ -532,6 +606,7 @@ impl SmallptApp {
             gamma: self.settings.gamma,
             smallpaint_native: self.scene.smallpaint_native,
             smallpaint_compat_scale: self.scene.smallpaint_compat_scale,
+            context_menu_open: self.layout_rects.context_menu_open,
             toast: self.toast.as_ref().map(|toast| toast.text.clone()),
         }
     }
@@ -1320,8 +1395,7 @@ impl SmallptApp {
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
 
-        let frame_dt = ctx.input(|i| i.stable_dt);
-        self.navigation.tick(frame_dt);
+        self.navigation.tick(Instant::now());
         self.navigation.observe_camera(&self.scene.camera);
 
         let save = ctx
@@ -1541,5 +1615,42 @@ impl eframe::App for SmallptApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         crate::ui::theme::BG_DEEP.to_normalized_gamma_f32()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QaScreenshotTracker;
+
+    #[test]
+    fn qa_screenshot_tracker_requires_every_callback_and_reports_failures() {
+        let mut tracker = QaScreenshotTracker::default();
+        assert!(
+            tracker
+                .validation_error(1)
+                .is_some_and(|message| message.contains("请求数量不符"))
+        );
+
+        tracker.record_request();
+        assert!(!tracker.is_complete(1));
+        assert!(
+            tracker
+                .validation_error(1)
+                .is_some_and(|message| message.contains("回调未全部完成"))
+        );
+        tracker.record_result(Ok(()));
+        assert!(tracker.is_complete(1));
+        assert_eq!(tracker.validation_error(1), None);
+
+        tracker.record_request();
+        tracker.record_result(Err("磁盘已满".to_owned()));
+        assert!(tracker.is_complete(2));
+        let error = tracker.validation_error(2).expect("保存失败必须让校验失败");
+        assert!(error.contains("磁盘已满"), "应保留具体失败原因：{error}");
+
+        tracker.record_failure("等待截图回调超时");
+        let error = tracker.validation_error(2).expect("超时也必须让校验失败");
+        assert!(error.contains("等待截图回调超时"));
+        assert_eq!((tracker.requested(), tracker.completed()), (2, 2));
     }
 }

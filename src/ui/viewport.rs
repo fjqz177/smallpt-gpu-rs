@@ -181,10 +181,12 @@ pub fn show(app: &mut SmallptApp, ui: &mut Ui) -> Vec<Action> {
         // 右键已经松开，这一次 click 被吃掉了，后续恢复正常。
         ui.data_mut(|data| data.remove::<bool>(suppress_menu_id));
     }
+    app.layout_rects.context_menu_open = false;
     if !middle_down && !suppress_menu {
         let has_selection = app.selected_sphere.is_some();
         let running_label = app.toggle_running_label();
         image_response.context_menu(|ui| {
+            app.layout_rects.context_menu_open = true;
             if ui
                 .add_enabled(
                     has_selection,

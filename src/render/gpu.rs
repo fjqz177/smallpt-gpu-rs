@@ -2359,6 +2359,299 @@ mod tests {
         );
     }
 
+    /// 调一次 `set_tone_mapping`，把 GPU RGBA8 与 CPU `encode_rgb8` 逐通道对比。
+    ///
+    /// `requested` 是传给 `set_tone_mapping` 的原始 `(ev, gamma)`，`expected` 是
+    /// 按文档限幅/回落后 CPU 参考应使用的值；两者不同时用来验证非法参数处理。
+    /// 返回 `(平均差, 最大差, GPU 读回字节)`，单位均为 0–255 的色阶。
+    fn assert_display_matches_cpu(
+        renderer: &mut GpuRenderer,
+        linear: &[Vec3],
+        tone_map: ToneMap,
+        requested: (f32, f32),
+        expected: (f32, f32),
+        context: &str,
+    ) -> (f64, u32, Vec<u8>) {
+        let (ev, gamma) = requested;
+        let (expected_ev, expected_gamma) = expected;
+        renderer.set_tone_mapping(tone_map, ev, gamma);
+        let rgba = renderer.read_display_rgba8();
+        assert_eq!(
+            rgba.len(),
+            linear.len() * 4,
+            "{context}: RGBA 读回长度应为 像素数×4"
+        );
+        let mut difference_sum = 0.0_f64;
+        let mut maximum_difference = 0_u32;
+        let mut worst = (0_usize, 0_usize, 0_u8, 0_u8);
+        for (index, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(pixel[3], 255, "{context}: 像素 {index} 的 alpha 应为 255");
+            let expected_rgb = encode_rgb8(linear[index], tone_map, expected_ev, expected_gamma);
+            for channel in 0..3 {
+                let actual = pixel[channel];
+                let expected = expected_rgb[channel];
+                let difference = u32::from(actual.abs_diff(expected));
+                difference_sum += f64::from(difference);
+                if difference > maximum_difference {
+                    maximum_difference = difference;
+                    worst = (index, channel, actual, expected);
+                }
+            }
+        }
+        let mean_difference = difference_sum / (linear.len() * 3) as f64;
+        assert!(
+            maximum_difference <= 4,
+            "{context}: 最大差过大，像素 {} 通道 {}: GPU={} CPU={} (Δ={maximum_difference}/255)，\
+             请求 ev={ev}, gamma={gamma}，期望按 ev={expected_ev}, gamma={expected_gamma} 编码",
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3
+        );
+        assert!(
+            mean_difference < 0.5,
+            "{context}: 平均差过大 {mean_difference:.4}/255（max={maximum_difference}/255），\
+             请求 ev={ev}, gamma={gamma}，期望按 ev={expected_ev}, gamma={expected_gamma} 编码"
+        );
+        (mean_difference, maximum_difference, rgba)
+    }
+
+    /// 故意不夹紧 gamma 的 CPU 编码，只用于证明限幅用例不是空跑。
+    ///
+    /// [`encode_rgb8`] 自己也会执行 `gamma.max(0.05)`，若直接拿它算「未限幅」结果，
+    /// 有限且小于 0.05 的 gamma 会与限幅后的参考逐字节相同，掩盖空跑。
+    fn encode_rgb8_with_raw_gamma(linear: Vec3, tone_map: ToneMap, ev: f32, gamma: f32) -> [u8; 3] {
+        let encode = |channel: f32| -> u8 {
+            let mapped = crate::render::tonemap::map_tone(channel, tone_map, ev);
+            (mapped.powf(1.0 / gamma) * 255.0 + 0.5) as u8
+        };
+        [encode(linear.x), encode(linear.y), encode(linear.z)]
+    }
+
+    #[test]
+    fn gpu_display_matches_cpu_for_all_tonemaps_ev_and_gamma() {
+        let Some(test_gpu) = create_test_gpu() else {
+            eprintln!("跳过 GPU 显示参数矩阵测试：没有可用的 wgpu 适配器");
+            return;
+        };
+        eprintln!(
+            "[gpu display matrix] 适配器：{} / {:?} / {:?}",
+            test_gpu.info.name, test_gpu.info.backend, test_gpu.info.device_type
+        );
+
+        // smallpaint 的线性均值里有 >1 的高光和中间调，能同时检验色调映射曲线、
+        // EV 曝光与伽马编码；先渲染一次，后续只重跑 present，不改动累积缓冲。
+        let scene = crate::scene::library::find_builtin("smallpaint")
+            .expect("smallpaint 应存在")
+            .load();
+        let (width, height, samples, seed) = (32_u32, 24_u32, 4_u32, 2026_u32);
+        let mut renderer = GpuRenderer::new(
+            test_gpu.device.clone(),
+            test_gpu.queue.clone(),
+            width,
+            height,
+        );
+        renderer.set_seed(seed);
+        renderer.set_scene(&scene, width, height);
+        renderer.render_samples(samples);
+        assert_eq!(renderer.sample_count(), samples);
+
+        let linear = renderer.read_display_linear();
+        assert_eq!(linear.len(), (width * height) as usize);
+        assert!(
+            linear.iter().all(|color| color.is_finite()),
+            "读回的线性颜色应全部有限"
+        );
+        let above_one = linear
+            .iter()
+            .filter(|color| color.max_component() > 1.0)
+            .count();
+        assert!(
+            above_one > 0,
+            "smallpaint 的线性均值里必须有 >1 的值，才能区分 Clamp/Reinhard/ACES"
+        );
+        let mid_tones = linear
+            .iter()
+            .filter(|color| {
+                [color.x, color.y, color.z]
+                    .into_iter()
+                    .any(|channel| (0.05..0.95).contains(&channel))
+            })
+            .count();
+        assert!(
+            mid_tones > 0,
+            "smallpaint 的线性均值里必须有中间调，才能区分不同 EV 与 Gamma"
+        );
+        let accumulation = renderer.read_accumulation();
+
+        let ev_values = [-1.5_f32, 0.0, 1.5];
+        let gamma_values = [1.0_f32, 2.2, 3.0];
+        let mut outputs =
+            Vec::with_capacity(ToneMap::ALL.len() * ev_values.len() * gamma_values.len());
+        for tone_map in ToneMap::ALL {
+            for ev in ev_values {
+                for gamma in gamma_values {
+                    let context = format!("矩阵 tone_map={tone_map:?} ev={ev} gamma={gamma}");
+                    let (mean, max, rgba) = assert_display_matches_cpu(
+                        &mut renderer,
+                        &linear,
+                        tone_map,
+                        (ev, gamma),
+                        (ev, gamma),
+                        &context,
+                    );
+                    eprintln!(
+                        "[gpu display matrix] {tone_map:?} ev={ev:+.1} gamma={gamma:.1}: \
+                         mean={mean:.4}/255 max={max}/255"
+                    );
+                    assert_eq!(
+                        renderer.sample_count(),
+                        samples,
+                        "{context}: 改显示参数不应改变样本计数"
+                    );
+                    assert_eq!(
+                        renderer.read_accumulation(),
+                        accumulation,
+                        "{context}: 改显示参数不应改动累积缓冲"
+                    );
+                    outputs.push(rgba);
+                }
+            }
+        }
+
+        // 防止测试空跑：27 个组合必须都产生实际且互不相同的画面。
+        let mut unique: Vec<&[u8]> = Vec::with_capacity(outputs.len());
+        for rgba in &outputs {
+            if !unique.contains(&rgba.as_slice()) {
+                unique.push(rgba.as_slice());
+            }
+        }
+        assert_eq!(
+            unique.len(),
+            outputs.len(),
+            "27 个色调映射组合应产生互不相同的画面，实际只有 {} 种；above_one={above_one}, mid_tones={mid_tones}",
+            unique.len()
+        );
+
+        // 非法/越界参数：应与按文档限幅或回落后的 CPU 编码一致，且不扰动采样状态。
+        let default_gamma = crate::render::tonemap::DEFAULT_GAMMA;
+        struct ClampCase {
+            label: &'static str,
+            tone_map: ToneMap,
+            requested: (f32, f32),
+            expected: (f32, f32),
+        }
+        let clamp_cases = [
+            ClampCase {
+                label: "EV=100 夹紧到 16",
+                tone_map: ToneMap::Aces,
+                requested: (100.0, 2.2),
+                expected: (16.0, 2.2),
+            },
+            ClampCase {
+                label: "EV=-100 夹紧到 -16",
+                tone_map: ToneMap::Aces,
+                requested: (-100.0, 2.2),
+                expected: (-16.0, 2.2),
+            },
+            ClampCase {
+                label: "gamma=0.01 夹紧到 0.05",
+                tone_map: ToneMap::Clamp,
+                requested: (0.0, 0.01),
+                expected: (0.0, 0.05),
+            },
+            ClampCase {
+                label: "gamma=-1 夹紧到 0.05",
+                tone_map: ToneMap::Clamp,
+                requested: (0.0, -1.0),
+                expected: (0.0, 0.05),
+            },
+            ClampCase {
+                label: "EV=+inf 回落 0",
+                tone_map: ToneMap::Aces,
+                requested: (f32::INFINITY, 2.2),
+                expected: (0.0, 2.2),
+            },
+            ClampCase {
+                label: "EV=-inf 回落 0",
+                tone_map: ToneMap::Aces,
+                requested: (f32::NEG_INFINITY, 2.2),
+                expected: (0.0, 2.2),
+            },
+            ClampCase {
+                label: "EV=NaN 回落 0",
+                tone_map: ToneMap::Aces,
+                requested: (f32::NAN, 2.2),
+                expected: (0.0, 2.2),
+            },
+            ClampCase {
+                label: "gamma=+inf 回落默认伽马",
+                tone_map: ToneMap::Aces,
+                requested: (0.0, f32::INFINITY),
+                expected: (0.0, default_gamma),
+            },
+            ClampCase {
+                label: "gamma=-inf 回落默认伽马",
+                tone_map: ToneMap::Aces,
+                requested: (0.0, f32::NEG_INFINITY),
+                expected: (0.0, default_gamma),
+            },
+            ClampCase {
+                label: "gamma=NaN 回落默认伽马",
+                tone_map: ToneMap::Aces,
+                requested: (0.0, f32::NAN),
+                expected: (0.0, default_gamma),
+            },
+        ];
+        for case in &clamp_cases {
+            // 先确认这个场景确实能区分「原始非法参数」与「限幅/回落后的参数」，
+            // 否则像高曝光饱和那样，即使实现没限幅也可能碰巧通过。
+            let expected_differs_from_raw = linear.iter().any(|color| {
+                let expected = encode_rgb8(*color, case.tone_map, case.expected.0, case.expected.1);
+                let raw = if case.requested.1.is_finite() && case.requested.1 < 0.05 {
+                    encode_rgb8_with_raw_gamma(
+                        *color,
+                        case.tone_map,
+                        case.requested.0,
+                        case.requested.1,
+                    )
+                } else {
+                    encode_rgb8(*color, case.tone_map, case.requested.0, case.requested.1)
+                };
+                expected != raw
+            });
+            assert!(
+                expected_differs_from_raw,
+                "{}: 场景线性值无法区分原始参数与限幅后参数，断言会空跑",
+                case.label
+            );
+            let (mean, max, _) = assert_display_matches_cpu(
+                &mut renderer,
+                &linear,
+                case.tone_map,
+                case.requested,
+                case.expected,
+                case.label,
+            );
+            eprintln!(
+                "[gpu display clamp] {}: mean={mean:.4}/255 max={max}/255",
+                case.label
+            );
+            assert_eq!(
+                renderer.sample_count(),
+                samples,
+                "{}: 改显示参数不应改变样本计数",
+                case.label
+            );
+            assert_eq!(
+                renderer.read_accumulation(),
+                accumulation,
+                "{}: 改显示参数不应改动累积缓冲",
+                case.label
+            );
+        }
+    }
+
     #[test]
     fn gpu_handles_an_empty_scene_and_zero_sample_requests() {
         let Some(test_gpu) = create_test_gpu() else {

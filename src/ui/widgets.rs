@@ -169,16 +169,26 @@ pub fn thousands(value: u64) -> String {
 }
 
 /// 把耗时格式化成「12.4 秒」或「02:03.5」。
+///
+/// 先把总时长四舍五入到 0.1 秒，再拆分成分钟与秒，因此 59.96 秒会进位成
+/// 「01:00.0」而不是「60.0 秒」或「01:60.0」；分钟超过 59 时继续累加（如「60:00.0」）。
 pub fn format_duration(duration: std::time::Duration) -> String {
-    let seconds = duration.as_secs_f64();
-    if seconds < 60.0 {
-        format!("{seconds:.1} 秒")
+    // 用整数「十分之一秒」做舍入与拆分，避开 f64 在 59.95 秒附近的表示误差：
+    // 亚秒纳秒部分四舍五入到 0.1 秒（0..=10），进位直接并入总秒数。
+    let rounded_subsecond_tenths = (duration.subsec_nanos() + 50_000_000) / 100_000_000;
+    let total_tenths = duration
+        .as_secs()
+        .saturating_mul(10)
+        .saturating_add(u64::from(rounded_subsecond_tenths));
+    let tenths = total_tenths % 10;
+    let total_seconds = total_tenths / 10;
+    if total_seconds < 60 {
+        format!("{total_seconds}.{tenths} 秒")
     } else {
-        let total_seconds = duration.as_secs();
         format!(
-            "{:02}:{:04.1}",
+            "{:02}:{:02}.{tenths}",
             total_seconds / 60,
-            (seconds - (total_seconds / 60 * 60) as f64)
+            total_seconds % 60
         )
     }
 }
@@ -242,5 +252,29 @@ impl UiExt for Ui {
             }
         });
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn format_duration_rounds_to_tenths_before_splitting_minutes_and_seconds() {
+        // 先把总时长四舍五入到 0.1 秒，再决定输出「秒」还是「MM:SS.s」，
+        // 避免 59.95–59.999 秒附近出现「60.0 秒」或「01:60.0」。
+        let cases = [
+            (12.36, "12.4 秒"),
+            (59.94, "59.9 秒"),
+            (59.96, "01:00.0"),
+            (119.96, "02:00.0"),
+            (3599.96, "60:00.0"),
+            (123.4, "02:03.4"),
+        ];
+        for (seconds, expected) in cases {
+            let actual = format_duration(Duration::from_secs_f64(seconds));
+            assert_eq!(actual, expected, "{seconds} 秒的格式化结果不符");
+        }
     }
 }

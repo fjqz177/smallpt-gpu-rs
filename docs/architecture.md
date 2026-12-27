@@ -900,7 +900,8 @@ sequenceDiagram
 新的编辑清空重做栈。`undo/redo` 用 `mem::replace` 交换当前场景并把另一份压入相反栈。
 `sync_after_ui` 会把撤销后的场景当作普通改动同步给 GPU。
 
-相机拖拽与按住键移动由明确的开始/结束驱动，连续滚轮则靠同一显式分组在空闲阈值后请求收尾；
+相机拖拽与按住键移动由明确的开始/结束驱动，连续滚轮则按最近一次滚轮输入的墙钟时间判断
+0.35 s 空闲窗口：超时后的下一次同步会把旧组收尾，新的滚轮输入也会直接开启新组；
 它们都通过 `NavigationController` 的分组 ID 调用 `track_grouped`，而不是靠 450 ms 编辑合并窗口
 猜边界：组内只把快照更新到当前场景供 GPU 同步，不立即动撤销/重做栈；
 `end_group` 在整段手势结束时压入组前快照，`cancel_group` 则丢弃整组
@@ -934,9 +935,10 @@ sequenceDiagram
 **手势与撤销分组：** 拖动类型在按下时锁定（`Alt > Shift > Ctrl > 无`），之后即便按住/松开
 其它修饰键也不会切换到另一动作；平移到深度、推拉锚点、环绕支点在整次手势中固定。
 中键拖动中按右键会恢复按下前的整台相机并取消该组撤销；长拖动、连续滚轮和按住键移动各自通过
-`NavigationController::history_group()` 合并为一步撤销。连续滚轮的空闲阈值 0.35 s 只在后续
-`handle_shortcuts` 的 `navigation.tick` 帧中累计，再由 `sync_after_ui` 提交收尾；暂停且界面
-没有重绘时，收尾会推迟到下一次输入或帧再处理，并非后台自动结束。
+`NavigationController::history_group()` 合并为一步撤销。滚轮组记录最近一次输入的 `Instant`：
+`handle_shortcuts` 把当前墙钟传给 `navigation.tick`，`sync_after_ui` 负责提交收尾；暂停且界面
+没有重绘时虽然不会后台出帧，但下一次帧或新滚轮输入会按墙钟发现空闲已超过 0.35 s，绝不会把
+两段间隔过长的滚动错误合并。
 `EditHistory::track_grouped` 在组内只确认当前快照、不立刻写撤销/重做栈；`end_group`
 才压入一步，`cancel_group` 丢弃整组。没有显式分组的滑条编辑继续用 450 ms 合并窗口。
 
@@ -1057,7 +1059,7 @@ sequenceDiagram
 | `renderdevice.h/.cpp`（context/queue/kernel/buffers/thread/barriers） | `render/gpu.rs` | wgpu 设备由 eframe 提供；主线程同步提交 |
 | `displayfunc.h/.cpp`（GLUT 窗口/HUD/键盘） | `src/ui/*` + `app::handle_shortcuts` | 全新布局与交互 |
 | `displayfunc` 的多设备负载可视化（`k`/`n`/`m`/`v`/`b`/`l`） | — | 选型明确不做；可在架构上扩展 |
-| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → 主线程 `read_display_rgba8` → 工作线程 `export::encode_png` + `write_atomically`，每帧 `poll_png_save` 轮询 | 写出当前显示画面 RGBA8；编码不卡 UI，先在同目录写 `.<目标文件名>.tmp` 再 rename：失败时目标保持原样、不产生截断文件，rename 失败会清理临时文件，写临时文件本身失败时可能残留隐藏的 `.tmp` |
+| `p` 写 P3 PPM（从底向上） | `Ctrl+S` rfd 对话框 → 主线程 `read_display_rgba8` → 工作线程 `export::encode_png` + `write_atomically`，每帧 `poll_png_save` 轮询 | 写出当前显示画面 RGBA8；编码不卡 UI，先在同目录写 `.<目标文件名>.tmp` 再 rename：失败时目标保持原样、不产生截断文件，写或 rename 失败都会尽力清理临时文件，清理本身失败时才可能残留隐藏的 `.tmp` |
 | `scenes/*.scn` | `scenes/*.scn` + `scene/library.rs` | 仅 SmallptGPU 自带的 6 个 `.scn` 与分发包逐字节一致；其余 12 个为改写、重建或新增，来源见 §4.5.3 与 scenes.md；全部经 `include_str!` 内嵌 |
 | `README.txt` 里的键位 | `ui/dialogs.rs` 帮助表 + README | 重新设计，见 6.5 / README |
 
@@ -1082,13 +1084,13 @@ sequenceDiagram
 | 关注点 | 测试所在模块 | 代表测试 |
 |---|---|---|
 | 数学 | `math.rs` | `vec3_has_the_expected_gpu_friendly_layout` |
-| 相机/导航 | `camera.rs`、`navigation.rs` | `basis_matches_original_fov_and_aspect_scaling`、`actual_fov_round_trips_through_legacy_plane_scale`、`legacy_origin_target_pair_maps_to_the_same_rendering_basis`、`middle_look_changes_orientation_but_keeps_position_fixed`、`quad_cornell_middle_drag_looks_around_instead_of_orbiting_the_room_center`、`pan_uses_one_fixed_scale_for_the_whole_gesture`、`explicit_orbit_requires_a_surface_and_cancels_back_to_start`、`held_keys_move_the_same_distance_at_different_frame_rates` |
+| 相机/导航 | `camera.rs`、`navigation.rs` | `basis_matches_original_fov_and_aspect_scaling`、`actual_fov_round_trips_through_legacy_plane_scale`、`legacy_origin_target_pair_maps_to_the_same_rendering_basis`、`middle_look_changes_orientation_but_keeps_position_fixed`、`quad_cornell_middle_drag_looks_around_instead_of_orbiting_the_room_center`、`pan_uses_one_fixed_scale_for_the_whole_gesture`、`explicit_orbit_requires_a_surface_and_cancels_back_to_start`、`held_keys_move_the_same_distance_at_different_frame_rates`、`wheel_input_after_an_idle_gap_starts_a_new_group_without_intermediate_ticks` |
 | 随机/采样 | `rng.rs`、`sampling.rs` | `pcg_hash_matches_an_independent_python_implementation`、`cosine_hemisphere_mean_points_along_the_normal` |
 | 场景解析 | `scene/parser.rs`、`scene/library.rs` | 错误行号与文本、18 个内置场景的球数/Quad 数/灯数/fov/追踪语义、`BuiltinOrigin` 来源分组、旧文件默认值、Quad 退化与折射拒绝 |
 | CPU 算法 | `render/cpu.rs` | `sphere_intersection_returns_the_near_positive_root`、`quad_intersection_is_bounded_two_sided_and_rejects_misses`、`quad_blocks_shadow_rays_and_emits_via_area_sampling`、`direct_light_sampling_is_zero_when_light_is_blocked`、`smallpaint_naive_sphere_intersection_creates_false_hits_for_non_unit_rays`、`smallpaint_compat_mode_on_cornell_is_lit_after_scale_fit` |
-| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_quad_cornell_statistically`、`gpu_and_cpu_agree_for_classic_quad_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_and_cpu_agree_for_smallpaint_compat_on_cornell`、`gpu_classic_depth_cap_stops_glass_tir_trap`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference` |
-| 导出/历史 | `export.rs`、`history.rs` | `exports_rgba_pixels_as_a_readable_png`、`rapid_changes_inside_the_window_coalesce_into_one_step`、`explicit_group_coalesces_a_long_gesture_into_one_undo_step`、`cancelling_a_group_restores_nothing_and_keeps_existing_history` |
-| 真实窗口验收 | `examples/gui_qa.rs` | 20 个状态的注入事件 + 截图（见 README） |
+| GPU/CPU 对拍 | `render/gpu.rs` | `gpu_and_cpu_agree_for_cornell_statistically`、`gpu_and_cpu_agree_for_quad_cornell_statistically`、`gpu_and_cpu_agree_for_classic_quad_cornell_statistically`、`gpu_and_cpu_agree_for_smallpaint_painterly_statistically`、`gpu_and_cpu_agree_for_smallpaint_compat_on_cornell`、`gpu_classic_depth_cap_stops_glass_tir_trap`、`gpu_display_texture_uses_the_same_tonemap_as_cpu_reference`、`gpu_display_matches_cpu_for_all_tonemaps_ev_and_gamma` |
+| 导出/历史 | `export.rs`、`history.rs`、`ui/widgets.rs` | `exports_rgba_pixels_as_a_readable_png`、`atomic_write_cleans_up_temp_file_when_rename_onto_directory_fails`、`format_duration_rounds_to_tenths_before_splitting_minutes_and_seconds`、`rapid_changes_inside_the_window_coalesce_into_one_step`、`explicit_group_coalesces_a_long_gesture_into_one_undo_step`、`cancelling_a_group_restores_nothing_and_keeps_existing_history` |
+| 真实窗口验收 | `examples/gui_qa.rs`、`app.rs::qa_screenshot_tracker_requires_every_callback_and_reports_failures` | 20 个状态的注入事件与截图；关键节点断言含右键菜单开关、显式模式切换、Undo/Redo；截图回调失败/超时或断言失败均返回非零（见 README） |
 | 启动/日志 | `logging.rs`、`windowing.rs` | 2000 条环形缓冲、85% 尺寸、外框居中、副屏偏移 |
 | 性能 | `render/gpu.rs::gpu_benchmark_probe`（ignored） | 打印各场景/批大小的耗时与吞吐 |
 
@@ -1125,7 +1127,9 @@ sequenceDiagram
 - 界面改动后重跑 `gui_qa`：脚本的点击位置从上一帧的布局矩形推导（视口图片矩形、
   「场景」页签、场景卡片都记在 `SmallptApp::layout_rects`，由 ui 层每帧写入），镜面球按
   `CameraBasis::project` 投影到球心，不需要同步维护坐标。脚本在关键状态节点用 `qa_snapshot`
-  断言状态，失败会 panic；但并非每次注入都有断言，部分步骤仅靠截图人工核对（如打开右键菜单、
-  切换显式光采样），保存、打开、撤销等交互尚未纳入自动 QA。窗口仍固定 1480×920 逻辑尺寸并关闭
-  `clamp_size_to_monitor_size`，以免截图随显示器漂移。新增控件时把它记进 `LayoutRects`，
-  新增交互步骤时补一条断言并重跑，同时人工核对截图。
+  断言状态（含右键菜单开/关、切回显式光采样和末尾 Ctrl+Z / Ctrl+Y），失败会 panic；但并非每次
+  注入都有断言，部分步骤仍靠截图人工核对，保存、打开等原生文件对话框交互尚未纳入自动 QA。
+  截图回调由 `QaScreenshotTracker` 汇总，窗口等全部回调完成后才关闭；保存失败、等待超时或断言
+  失败都会让进程返回非零。窗口仍固定 1480×920 逻辑尺寸并关闭 `clamp_size_to_monitor_size`，
+  以免截图随显示器漂移。新增控件时把它记进 `LayoutRects`，新增交互步骤时补一条断言并重跑，
+  同时人工核对截图。

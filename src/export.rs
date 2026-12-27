@@ -19,8 +19,8 @@
 //! # 原子写
 //!
 //! [`write_atomically`] 先把字节写到同目录的 `.<文件名>.tmp`，再 `rename` 到目标路径。
-//! 目标文件只会在 rename 成功后出现或替换；写临时文件自身失败（如磁盘满）时目标保持
-//! 原样，但可能留下未清理的 `.tmp`（清理只覆盖 rename 失败分支）。
+//! 目标文件只会在 rename 成功后出现或替换；写临时文件或 rename 失败时都会尽力清理
+//! 临时文件，但清理本身失败（如权限不足）时仍可能残留 `.tmp`，目标保持原样、不会被截断。
 
 use std::path::{Path, PathBuf};
 
@@ -172,13 +172,17 @@ pub fn flatten_linear(linear: &LinearImage) -> Vec<f32> {
 /// 原子写：先写同目录的临时文件，再 rename 覆盖目标。
 ///
 /// 临时文件名是 `.<目标文件名>.tmp`（带前导点，资源管理器里不显眼）。
-/// 只有 rename 失败时会清理临时文件；写临时文件自身失败（如磁盘满）可能留下
-/// 未清理的 `.tmp`，但目标路径保持原样。
+/// 写临时文件失败（如磁盘满）或 rename 失败时都会尽力清理临时文件，并返回原始错误；
+/// 清理本身失败时可能残留 `.tmp`，但目标路径保持原样，不会被截断。
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = temporary_path_for(path);
-    std::fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::write(&temporary, bytes) {
+        // 写失败时也不要留下半截临时文件；清理是否成功都不应掩盖原始写入错误。
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     if let Err(error) = std::fs::rename(&temporary, path) {
-        // rename 失败时不要把临时文件留在用户目录里。
+        // rename 失败时不要把临时文件留在用户目录里；清理失败仍返回原始 rename 错误。
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
@@ -285,6 +289,26 @@ mod tests {
         let missing_dir = temp_png_path("atomic-missing").join("nested").join("x.png");
         assert!(write_atomically(&missing_dir, b"png").is_err());
         assert!(!missing_dir.exists());
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_when_rename_onto_directory_fails() {
+        // 目标已存在同名目录：临时文件能成功写入，但 rename 文件到目录必然失败。
+        let root = temp_png_path("atomic-rename-fail");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"original").unwrap();
+        let temporary = root.join(".target.tmp");
+
+        let result = write_atomically(&target, b"new contents");
+        let target_unchanged = target.is_dir()
+            && fs::read(target.join("keep.txt")).ok().as_deref() == Some(b"original".as_slice());
+        let temp_removed = !temporary.exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(result.is_err(), "目标是已存在的目录时 rename 应失败");
+        assert!(target_unchanged, "失败后目标仍应是原来的目录且内容不变");
+        assert!(temp_removed, "rename 失败后应删除临时文件 {temporary:?}");
     }
 
     #[test]

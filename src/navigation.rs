@@ -20,6 +20,7 @@ use crate::camera::Camera;
 use crate::math::{Ray, Vec3};
 use crate::render::cpu::intersect_scene;
 use crate::scene::Scene;
+use std::time::{Duration, Instant};
 
 /// 环顾一个逻辑点对应的弧度（和 Blender 默认轨道视口同量级）。
 pub const LOOK_RADIANS_PER_POINT: f32 = 0.0075;
@@ -43,8 +44,8 @@ const KEY_PITCH_RADIANS_PER_SECOND: f32 = 1.05;
 const KEY_SUBSTEP_SECONDS: f32 = 1.0 / 120.0;
 /// 单帧最多接受的真实时间，避免窗口失焦恢复后一次跳很远。
 const MAX_KEY_FRAME_SECONDS: f32 = 0.10;
-/// 滚轮连续手势的空闲合并窗口。
-const WHEEL_GROUP_IDLE_SECONDS: f32 = 0.35;
+/// 滚轮连续手势的空闲合并窗口（按最近一次滚轮输入的墙钟时间计算）。
+const WHEEL_GROUP_IDLE: Duration = Duration::from_millis(350);
 
 /// 鼠标拖动开始时锁定的手势类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +170,7 @@ pub struct NavigationController {
     group_owner: Option<GroupOwner>,
     group_close_pending: bool,
     group_cancel_pending: bool,
-    wheel_group_idle: f32,
+    wheel_last_input: Option<Instant>,
     next_group_id: u64,
 }
 
@@ -188,7 +189,7 @@ impl NavigationController {
             group_owner: None,
             group_close_pending: false,
             group_cancel_pending: false,
-            wheel_group_idle: 0.0,
+            wheel_last_input: None,
             next_group_id: 0,
         };
         controller.reset_scene(scene, width, height);
@@ -220,23 +221,42 @@ impl NavigationController {
         self.group_owner = None;
         self.group_close_pending = false;
         self.group_cancel_pending = false;
-        self.wheel_group_idle = 0.0;
+        self.wheel_last_input = None;
     }
 
-    /// 每帧累计一点空闲时间；连续滚轮空闲超过阈值后请求结束这一组撤销。
+    /// 用调用方提供的墙钟时间检查连续滚轮是否已经空闲超过合并窗口。
     ///
-    /// 只累计调用方传入的帧 `dt`，不会读取墙钟时间；界面暂停重绘时该计时不会推进，
-    /// 因此不保证在无帧期间自动收口。
-    pub fn tick(&mut self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
+    /// 空闲判定不依赖帧率或帧 `dt`。暂停重绘期间无需后台计时器；下一次帧或新的
+    /// 滚轮输入会凭借墙钟间隔识别旧组已经过期，并在同步/分组切换时收尾。
+    pub fn tick(&mut self, now: Instant) {
+        if self.wheel_group_idle_elapsed(now) {
+            self.request_group_close(GroupOwner::Wheel);
         }
-        if self.group_owner == Some(GroupOwner::Wheel) {
-            self.wheel_group_idle += dt;
-            if self.wheel_group_idle > WHEEL_GROUP_IDLE_SECONDS {
-                self.request_group_close(GroupOwner::Wheel);
-            }
+    }
+
+    fn wheel_group_idle_elapsed(&self, now: Instant) -> bool {
+        self.group_owner == Some(GroupOwner::Wheel)
+            && self.history_group.is_some()
+            && self
+                .wheel_last_input
+                .is_some_and(|last| now.saturating_duration_since(last) > WHEEL_GROUP_IDLE)
+    }
+
+    /// 新滚轮输入到来前，如果上一串滚轮已过期，就丢弃本地组标记；历史会在收到
+    /// 新组 ID 时自动结束旧组，因此不需要这一帧先调用 `take_group_close`。
+    fn prepare_wheel_input(&mut self, now: Instant) {
+        if self.wheel_group_idle_elapsed(now) {
+            self.group_owner = None;
+            self.history_group = None;
+            self.group_close_pending = false;
+            self.wheel_pan_depth = None;
+            self.wheel_last_input = None;
         }
+    }
+
+    fn start_wheel_group(&mut self, now: Instant) {
+        self.start_group(GroupOwner::Wheel);
+        self.wheel_last_input = Some(now);
     }
 
     /// 监听外部直接修改相机（右侧面板/撤销）；释放已经不对应当前相机的推拉锚点。
@@ -404,19 +424,23 @@ impl NavigationController {
         true
     }
 
-    /// 强制结束某次鼠标拖动但不恢复相机（用于场景被外部替换时）。
-    ///
-    /// 只丢弃当前拖动；不会修改相机，也不会自动取消或收尾已经生成的显式历史分组。
-    /// 若调用方需要“不产生新撤销”，应在场景替换/同步前先处理对应分组。
-    pub fn abandon_gesture(&mut self) {
-        self.gesture = None;
-    }
-
     /// 滚轮/捏合/触控板推拉一步。`factor < 1` 靠近，`factor > 1` 后退。
     pub fn dolly_wheel(&mut self, scene: &mut Scene, factor: f32, width: u32, height: u32) -> bool {
+        self.dolly_wheel_at(scene, factor, width, height, Instant::now())
+    }
+
+    fn dolly_wheel_at(
+        &mut self,
+        scene: &mut Scene,
+        factor: f32,
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) -> bool {
         if !factor.is_finite() || factor <= 0.0 || self.gesture.is_some() {
             return false;
         }
+        self.prepare_wheel_input(now);
         let before = scene.camera.clone();
         let anchor = self.anchor_for(scene, width, height);
         if !scene.camera.dolly_toward(anchor, factor) {
@@ -426,8 +450,7 @@ impl NavigationController {
             camera: scene.camera.clone(),
             anchor,
         });
-        self.start_group(GroupOwner::Wheel);
-        self.wheel_group_idle = 0.0;
+        self.start_wheel_group(now);
         scene.camera != before
     }
 
@@ -442,6 +465,28 @@ impl NavigationController {
         height: u32,
         view_height: f32,
     ) -> bool {
+        self.pan_wheel_at(
+            scene,
+            right_points,
+            up_points,
+            width,
+            height,
+            view_height,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pan_wheel_at(
+        &mut self,
+        scene: &mut Scene,
+        right_points: f32,
+        up_points: f32,
+        width: u32,
+        height: u32,
+        view_height: f32,
+        now: Instant,
+    ) -> bool {
         if !right_points.is_finite()
             || !up_points.is_finite()
             || (right_points == 0.0 && up_points == 0.0)
@@ -449,6 +494,7 @@ impl NavigationController {
         {
             return false;
         }
+        self.prepare_wheel_input(now);
         let depth = match self.wheel_pan_depth {
             Some(depth) => depth,
             None => {
@@ -466,8 +512,7 @@ impl NavigationController {
             return false;
         }
         self.dolly_anchor = None;
-        self.start_group(GroupOwner::Wheel);
-        self.wheel_group_idle = 0.0;
+        self.start_wheel_group(now);
         true
     }
 
@@ -537,7 +582,7 @@ impl NavigationController {
         self.group_close_pending = false;
         if owner == Some(GroupOwner::Wheel) {
             self.wheel_pan_depth = None;
-            self.wheel_group_idle = 0.0;
+            self.wheel_last_input = None;
         }
         true
     }
@@ -551,12 +596,14 @@ impl NavigationController {
         self.history_group = None;
         self.group_owner = None;
         self.group_close_pending = false;
+        self.wheel_pan_depth = None;
+        self.wheel_last_input = None;
         true
     }
 
     fn start_group(&mut self, owner: GroupOwner) {
         if self.group_owner == Some(owner) && self.history_group.is_some() {
-            // 空闲阈值刚到又来了一个滚轮/按键事件：继续同一组，撤销“准备收尾”的标记。
+            // 同一组内的新输入：撤销可能已经挂起的收尾标记，继续累积到当前组。
             self.group_close_pending = false;
             return;
         }
@@ -565,9 +612,9 @@ impl NavigationController {
         self.group_owner = Some(owner);
         self.group_close_pending = false;
         self.group_cancel_pending = false;
-        self.wheel_group_idle = 0.0;
         if owner != GroupOwner::Wheel {
             self.wheel_pan_depth = None;
+            self.wheel_last_input = None;
         }
         if owner != GroupOwner::Keys {
             self.key_group_active = false;
@@ -668,6 +715,7 @@ mod tests {
     use super::*;
     use crate::camera::MAX_PITCH_DEGREES;
     use crate::scene::{Material, Scene, Sphere};
+    use std::time::{Duration, Instant};
 
     fn cornell() -> Scene {
         crate::scene::library::find_builtin("cornell")
@@ -850,29 +898,110 @@ mod tests {
     fn scroll_history_group_closes_after_idle() {
         let mut scene = cornell();
         let mut nav = controller_for(&scene);
-        assert!(nav.dolly_wheel(&mut scene, 0.9, 960, 720));
+        let start = Instant::now();
+        assert!(nav.dolly_wheel_at(&mut scene, 0.9, 960, 720, start));
         let first_group = nav.history_group().expect("滚轮应有撤销组");
         assert_eq!(nav.history_group(), Some(first_group));
-        assert!(nav.dolly_wheel(&mut scene, 0.9, 960, 720));
+        assert!(nav.dolly_wheel_at(
+            &mut scene,
+            0.9,
+            960,
+            720,
+            start + Duration::from_millis(200)
+        ));
         assert_eq!(nav.history_group(), Some(first_group));
-        nav.tick(0.2);
+        nav.tick(start + Duration::from_millis(400));
         assert_eq!(nav.history_group(), Some(first_group));
-        nav.tick(0.2);
+        assert!(!nav.take_group_close());
+        nav.tick(start + Duration::from_millis(600));
         assert!(nav.take_group_close(), "空闲超过窗口应结束滚轮撤销组");
         assert_eq!(nav.history_group(), None);
     }
 
     #[test]
-    fn a_new_wheel_event_keeps_the_group_open_after_the_idle_threshold() {
+    fn wheel_input_after_an_idle_gap_starts_a_new_group_without_intermediate_ticks() {
+        let original = cornell();
+        let mut scene = original.clone();
+        let mut nav = controller_for(&scene);
+        let mut history = crate::history::EditHistory::new(scene.clone());
+
+        assert!(nav.dolly_wheel(&mut scene, 0.9, 960, 720));
+        history.track_grouped(&scene, std::time::Instant::now(), nav.history_group());
+        let after_first_scroll = scene.camera.clone();
+
+        // 暂停渲染且没有新帧时，tick 不会被调用；墙钟仍应区分两段滚轮。
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(nav.dolly_wheel(&mut scene, 0.9, 960, 720));
+        history.track_grouped(&scene, std::time::Instant::now(), nav.history_group());
+        history.end_group();
+
+        let mut undone = scene.clone();
+        assert!(history.undo(&mut undone));
+        assert_eq!(
+            undone.camera, after_first_scroll,
+            "空闲超过 0.35 秒后的滚轮必须开启新撤销组，只撤销第二段"
+        );
+    }
+
+    #[test]
+    fn a_new_wheel_event_within_the_idle_window_keeps_the_group_open() {
         let mut scene = cornell();
         let mut nav = controller_for(&scene);
-        assert!(nav.dolly_wheel(&mut scene, 0.9, 960, 720));
+        let start = Instant::now();
+        assert!(nav.dolly_wheel_at(&mut scene, 0.9, 960, 720, start));
         let group = nav.history_group();
-        nav.tick(0.2);
-        nav.tick(0.2);
-        // 阈值刚到，下一帧视口又收到一格滚轮：应继续原组，而不是留下“本帧就结束”的标记。
-        assert!(nav.dolly_wheel(&mut scene, 0.95, 960, 720));
+        assert!(nav.dolly_wheel_at(
+            &mut scene,
+            0.95,
+            960,
+            720,
+            start + Duration::from_millis(300)
+        ));
         assert_eq!(nav.history_group(), group);
+        assert!(!nav.take_group_close());
+    }
+
+    #[test]
+    fn a_new_wheel_event_after_idle_starts_a_new_group() {
+        let mut scene = cornell();
+        let mut nav = controller_for(&scene);
+        let start = Instant::now();
+        assert!(nav.dolly_wheel_at(&mut scene, 0.9, 960, 720, start));
+        let first_group = nav.history_group();
+        assert!(nav.dolly_wheel_at(
+            &mut scene,
+            0.9,
+            960,
+            720,
+            start + Duration::from_millis(400)
+        ));
+        let second_group = nav.history_group();
+        assert!(first_group.is_some());
+        assert!(second_group.is_some());
+        assert_ne!(second_group, first_group);
+        assert!(!nav.take_group_close());
+    }
+
+    #[test]
+    fn pan_wheel_after_idle_starts_a_new_group() {
+        let mut scene = cornell();
+        let mut nav = controller_for(&scene);
+        let start = Instant::now();
+        assert!(nav.pan_wheel_at(&mut scene, 1.0, 0.0, 960, 720, 720.0, start));
+        let first_group = nav.history_group();
+        assert!(nav.pan_wheel_at(
+            &mut scene,
+            0.0,
+            1.0,
+            960,
+            720,
+            720.0,
+            start + Duration::from_millis(400)
+        ));
+        let second_group = nav.history_group();
+        assert!(first_group.is_some());
+        assert!(second_group.is_some());
+        assert_ne!(second_group, first_group);
         assert!(!nav.take_group_close());
     }
 

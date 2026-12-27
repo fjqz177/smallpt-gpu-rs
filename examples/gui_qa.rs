@@ -8,12 +8,15 @@
 //!   相机是否回到拖动前、弹窗开没开……），断言失败即 panic；其余步骤靠 20 张 PNG
 //!   截图人工核对（不代表每个注入事件后都有状态断言）。
 //!
-//! 运行：`cargo run --release --example gui_qa`，退出码非零即有断言失败。
+//! 运行：`cargo run --release --example gui_qa`。断言失败、截图保存失败或等待回调超时
+//! 都会返回非零退出码。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
-use smallpt_gpu_rs::app::SmallptApp;
+use smallpt_gpu_rs::app::{QaScreenshotTracker, SmallptApp};
 use smallpt_gpu_rs::camera::Camera;
 use smallpt_gpu_rs::scene::TracingMode;
 
@@ -41,7 +44,9 @@ const SCREENSHOTS: &[(u32, &str)] = &[
     (990, "16_camera_panel.png"),
 ];
 
-const CLOSE_AT_FRAME: u32 = 1010;
+const CLOSE_AT_FRAME: u32 = 1020;
+/// 关闭帧到了之后，最多等待多久让全部截图回调返回。
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct QaApp {
     inner: SmallptApp,
@@ -61,6 +66,13 @@ struct QaApp {
     orbit_pivot: Option<smallpt_gpu_rs::math::Vec3>,
     /// 回到康奈尔盒后、缩远之前的相机；缩出再滚回来应恢复到这里。
     wheel_roundtrip_start: Option<Camera>,
+    /// 末尾 Undo/Redo 步骤记录的相机快照。
+    undo_before: Option<Camera>,
+    undo_changed: Option<Camera>,
+    /// 截图请求、回调完成与失败记录；主线程在窗口关闭后统一校验。
+    screenshots: Arc<Mutex<QaScreenshotTracker>>,
+    close_wait_started: Option<Instant>,
+    screenshot_timeout_reported: bool,
 }
 
 fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
@@ -296,6 +308,16 @@ impl eframe::App for QaApp {
             386 => check(!snapshot.cpu_preview_open, frame, "Esc 应关闭 CPU 参考快照"),
             392 => check(snapshot.log_open, frame, "F12 应打开运行日志"),
             414 => check(!snapshot.log_open, frame, "Esc 应关闭运行日志"),
+            426 => check(
+                snapshot.context_menu_open,
+                frame,
+                "右键单击画面应打开视图上下文菜单",
+            ),
+            436 => check(
+                !snapshot.context_menu_open,
+                frame,
+                "Esc 应关闭视图上下文菜单",
+            ),
             446 => check(
                 snapshot.scene_id == Some("cornell"),
                 frame,
@@ -407,11 +429,52 @@ impl eframe::App for QaApp {
                 frame,
                 "通用绘画感兼容状态应保持到 15 号截图之后",
             ),
+            886 => check(
+                snapshot.scene_id == Some("cornell")
+                    && snapshot.tracing_mode == TracingMode::ExplicitLights,
+                frame,
+                "点击「显式光采样」应把普通场景切回显式模式",
+            ),
             955 => check(
                 self.inner.qa_layout().camera_section_open,
                 frame,
                 "滚动右侧栏并点击「相机」标题应展开新相机面板",
             ),
+            994 => self.undo_before = Some(snapshot.camera.clone()),
+            997 => {
+                let before = self
+                    .undo_before
+                    .as_ref()
+                    .expect("994 帧应已记录移动前的相机");
+                check(
+                    snapshot.camera != *before,
+                    frame,
+                    "末尾按住 W 应改变相机，供 Undo/Redo 验收",
+                );
+                self.undo_changed = Some(snapshot.camera.clone());
+            }
+            1002 => {
+                let before = self
+                    .undo_before
+                    .as_ref()
+                    .expect("994 帧应已记录移动前的相机");
+                check(
+                    snapshot.camera == *before,
+                    frame,
+                    "Ctrl+Z 应撤销最后的键盘移动相机编辑",
+                );
+            }
+            1006 => {
+                let changed = self
+                    .undo_changed
+                    .as_ref()
+                    .expect("997 帧应已记录移动后的相机");
+                check(
+                    snapshot.camera == *changed,
+                    frame,
+                    "Ctrl+Y 应重做被撤销的键盘移动相机编辑",
+                );
+            }
             _ => {}
         }
 
@@ -617,6 +680,11 @@ impl eframe::App for QaApp {
                 events.push(wheel_event(-2.0));
             }
         }
+
+        // ---------- 末尾 Undo/Redo：按住一帧 W 改动相机（无滚轮平滑尾巴），再撤销并重做 ----------
+        tap(events, frame, 994, Key::W);
+        tap_with_modifiers(events, frame, 1000, Key::Z, Modifiers::COMMAND);
+        tap_with_modifiers(events, frame, 1004, Key::Y, Modifiers::COMMAND);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -625,19 +693,51 @@ impl eframe::App for QaApp {
         let ctx = ui.ctx().clone();
         if let Some((_, name)) = SCREENSHOTS.iter().find(|(at, _)| *at == self.frame) {
             let path = self.out_dir.join(name);
-            ctx.request_screenshot(move |image| match save_screenshot(&image, &path) {
-                Ok(()) => eprintln!("[qa] 截图已保存：{}", path.display()),
-                Err(error) => eprintln!("[qa] 截图保存失败：{error}"),
+            self.screenshots.lock().unwrap().record_request();
+            let tracker = Arc::clone(&self.screenshots);
+            ctx.request_screenshot(move |image| {
+                let result = match save_screenshot(&image, &path) {
+                    Ok(()) => {
+                        eprintln!("[qa] 截图已保存：{}", path.display());
+                        Ok(())
+                    }
+                    Err(error) => {
+                        eprintln!("[qa] 截图保存失败：{error}");
+                        Err(error)
+                    }
+                };
+                tracker.lock().unwrap().record_result(result);
             });
         }
-        if self.frame == CLOSE_AT_FRAME - 1 {
-            eprintln!(
-                "[qa] 全部状态断言通过，已请求保存 {} 张截图到 target/qa/（截图保存结果见上方输出）",
-                SCREENSHOTS.len()
-            );
-        }
         if self.frame >= CLOSE_AT_FRAME {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            let (complete, completed, requested) = {
+                let tracker = self.screenshots.lock().unwrap();
+                (
+                    tracker.is_complete(SCREENSHOTS.len()),
+                    tracker.completed(),
+                    tracker.requested(),
+                )
+            };
+            let close = if complete || self.screenshot_timeout_reported {
+                true
+            } else {
+                let started = *self.close_wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() >= SCREENSHOT_TIMEOUT {
+                    self.screenshot_timeout_reported = true;
+                    let message = format!(
+                        "等待截图回调超时：期望 {} 张，已请求 {requested} 张，完成 {completed} 张",
+                        SCREENSHOTS.len()
+                    );
+                    eprintln!("[qa] {message}");
+                    self.screenshots.lock().unwrap().record_failure(message);
+                    true
+                } else {
+                    false
+                }
+            };
+            if close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         // QA 工具需要持续出帧（暂停状态下也一样），这样脚本帧号与截图请求才能继续推进。
         ctx.request_repaint();
@@ -666,6 +766,8 @@ fn main() -> anyhow::Result<()> {
 
     let out_dir = PathBuf::from("target/qa");
     std::fs::create_dir_all(&out_dir)?;
+    let screenshots = Arc::new(Mutex::new(QaScreenshotTracker::default()));
+    let app_screenshots = Arc::clone(&screenshots);
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -701,9 +803,27 @@ fn main() -> anyhow::Result<()> {
                 orbit_start: None,
                 orbit_pivot: None,
                 wheel_roundtrip_start: None,
+                undo_before: None,
+                undo_changed: None,
+                screenshots: app_screenshots,
+                close_wait_started: None,
+                screenshot_timeout_reported: false,
             }))
         }),
     )
     .map_err(|error| anyhow::anyhow!("QA 窗口运行失败：{error}"))?;
+
+    let tracker = screenshots.lock().unwrap();
+    if let Some(error) = tracker.validation_error(SCREENSHOTS.len()) {
+        return Err(anyhow::anyhow!(
+            "QA 未通过（截图完成 {}/{}）：{error}",
+            tracker.completed(),
+            tracker.requested()
+        ));
+    }
+    eprintln!(
+        "[qa] 全部状态断言通过，{} 张截图已保存到 target/qa/",
+        tracker.completed()
+    );
     Ok(())
 }
