@@ -11,56 +11,68 @@
 | 算法忠实 | 显式模式保留 `EPSILON = 0.01`，经典模式恢复原版 `1e-4`（逐球自交保护）与 2×2 子像素 clamp；7 次表面交互、漫反射无俄罗斯轮盘赌、玻璃菲涅耳概率、直接光采样公式、发光门控也保留 |
 | 现代、少依赖 SDK | `wgpu` 计算着色器（WGSL）取代 OpenCL C；`eframe / egui` 取代 GLUT |
 | 可验证 | CPU/GPU 同种子对拍；逐项布局断言；真实窗口的自动截图验收；手动性能探针 |
-| 结构清晰 | `math → camera/rng/sampling → scene → render → app → ui` 单向依赖；界面不直接管理 GPU 资源 |
+| 结构清晰 | 共享内核（`math → camera/rng/sampling → scene → render`）单向依赖；`app` 通过 `ui::draw` 调度界面并接收 `Action`，界面不直接管理 GPU 资源 |
 | 安全 Rust | crate 级 `#![forbid(unsafe_code)]`；无 `unsafe`；用 `bytemuck` 安全地把普通结构体当字节用 |
 
 ## 2. 模块地图
 
+> 读图：箭头表示调用或数据流。`app.rs` 是唯一总调度；`ui/*.rs` 只负责画界面与收集操作，具体行为由应用层实现；最下面的内核不依赖 egui / wgpu。
+
 ```text
-                         ┌──────────────────────────────────────┐
-                         │              main.rs                 │
-                         │  日志 · 窗口选项 · run_native         │
-                         └──────────────────┬───────────────────┘
-                                            │
-                                            ▼
-                     ┌───────────────────────────────────────────┐
-                     │                app.rs                     │
-                     │ SmallptApp：场景/设置/历史/GPU/UI 状态   │
-                     │ Action 处理 · 快捷键 · sync · 自适应批次   │
-                     └─────┬──────────┬─────────────┬────────────┘
-                           │          │             │
-               ┌───────────▼──┐  ┌────▼─────┐  ┌──▼────────────┐
-               │    ui/       │  │ history  │  │ render::gpu   │
-               │ egui 界面层   │  │ 快照撤销  │  │ wgpu 资源/管线 │
-               └──────┬───────┘  └──────────┘  └──┬────────────┘
-                      │                            │
-                      │              ┌─────────────▼────────────┐
-                      │              │ render::shader.wgsl      │
-                      │              │ accumulate + present      │
-                      │              └──────────────────────────┘
-                      ▼
-        ┌──────────────────────────────────────────────────────┐
-        │       共享算法基础（CPU 与 GPU 都照着这套约定）       │
-        │  math.rs · camera.rs · rng.rs · sampling.rs · scene  │
-        └──────────────────────────────────────────────────────┘
-                      ▲
-                      │
-        ┌─────────────┴─────────────┐      ┌───────────────────┐
-        │ render::cpu（参考实现）    │      │ render::tonemap   │
-        │ 测试 / 拾取 / CPU 对照快照 │      │ Clamp/Reinhard/ACES│
-        └───────────────────────────┘      └───────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ main.rs · 启动入口：安装日志 / panic 兜底 · 窗口参数与图标 · run_native      │
+│ 配套  logging.rs 运行日志 · windowing.rs 默认窗口 · branding.rs 品牌图标     │
+└───────────────────────────────────────┬──────────────────────────────────────┘
+                                        │ 创建 SmallptApp
+┌───────────────────────────────────────▼──────────────────────────────────────┐
+│ 应用  app.rs · SmallptApp：状态机 / Action / sync_after_ui / 自适应帧调度    │
+│ 状态  Scene · RenderSettings · EditHistory · NavigationController · GPU      │
+│ 协作  ├─ history.rs      整份 Scene 快照 · 撤销/重做 · 显式手势分组          │
+│       ├─ navigation.rs  相机手势 · 固定锚点 · 经 render::cpu 求交取深度      │
+│       └─ export.rs      PNG8 / PNG16 / HDR · 后台编码 · 原子写盘             │
+└──────────────────┬────────────────────────────────────────┬──────────────────┘
+                   │ 调用 ui::draw，收集 Action             │ 上传 / 提交 / 读回
+┌──────────────────▼──────────────────┐  ┌──────────────────▼──────────────────┐
+│ 界面  ui/*.rs · egui                │  │ 渲染  render::gpu · wgpu 30         │
+│ top_bar · left_panel                │  │ 资源 / 管线 / 帧预算                │
+│ right_panel · viewport              │  │ 显示纹理 / 读回 / 延迟释放          │
+│ dialogs · logs                      │  │ shader.wgsl（内嵌源码）             │
+│ theme · widgets                     │  │ accumulate + present                │
+│ 只画界面 / 收集 Action              │  │ 显式 / 经典 / smallpaint            │
+└──────────────────┬──────────────────┘  └──────────────────┬──────────────────┘
+                   │                                        │
+                   └────────────────────┬───────────────────┘
+                                        │ 共享模型 / 算法 / 显示约定
+┌───────────────────────────────────────▼──────────────────────────────────────┐
+│ 内核  纯 Rust：不依赖 egui / wgpu，不持有 GPU 资源                           │
+│ math.rs · camera.rs · rng.rs · sampling.rs                                   │
+│ scene/{mod,parser,library}.rs：Sphere + Quad · .scn · 18 个内置场景          │
+│ render::cpu：CPU 参考实现 / 求交拾取 / 对照快照                              │
+│ render::tonemap：Clamp / Reinhard / ACES + 显示编码                          │
+│ 追踪语义：显式 SmallptGPU / 经典 smallpt / smallpaint 绘画感                 │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+一帧主线（在 `ui::draw` 内推进）：`handle_shortcuts → 画各面板并收集 Action → apply_action → sync_after_ui → render_step`；完整时序见 §6.2，GPU 侧批次调度见 §5.4。
+
+**当前能力速览：**
+
+- **追踪语义**：`Scene::tracing_mode` 选择显式 SmallptGPU、经典 smallpt 或 smallpaint 绘画感；`render::cpu` 与 `shader.wgsl` 各有一份对应实现，CPU 版还承担对拍、拾取和参考快照（§4.5、§4.6）。
+- **几何**：`scene` 同时保存 `Sphere` 与有限面积 `Quad`，两者一起参与求交、发光体索引和直接光采样，GPU 上传为 `GpuSphere` / `GpuQuad`；对象编辑器目前仍只编辑球体（§4.7）。
+- **相机与导航**：`camera.rs` 只存姿态与镜头；环顾、平移、推拉、环绕和按住键移动属于 `navigation.rs` 的 `NavigationController`，它经 CPU 求交取深度/支点，并通过显式分组把整段手势合并为一步撤销（§6.4、§6.5）。
+- **导出**：`app.rs` 从 GPU 读回像素，`export.rs` 在后台线程编码 8 位 PNG、16 位 PNG 或线性 Radiance `.hdr`，再以同目录临时文件 + rename 原子落盘（读回口径见 §5.5）。
 
 | 层 | 文件 | 职责 | 不做什么 |
 |---|---|---|---|
 | 数学 | `math.rs` | `Vec3`、`Ray`、RGB 颜色运算、`Pod` 布局 | 不知道相机、场景、GPU |
 | 相机 | `camera.rs` | `Camera`（位置/偏航/俯仰/旧式平面缩放）、`CameraBasis`、像素→射线、纯姿态操作与实际 FOV 换算 | 不保存注视点/支点，不拥有像素缓冲 |
-| 导航 | `navigation.rs` | `NavigationController`：手势锁定、固定深度/锚点/显式支点、导航尺度、按住移动、撤销分组 | 不依赖 egui、不接触 GPU、不把会话状态写进场景 |
+| 导航 | `navigation.rs` | `NavigationController`：手势锁定、固定深度/锚点/显式支点、导航尺度、按住移动、撤销分组；经 `render::cpu::intersect_scene` 求交取深度与支点 | 不依赖 egui、不接触 GPU、不把会话状态写进场景或 `.scn` |
 | 随机与采样 | `rng.rs`、`sampling.rs` | PCG 哈希、种子混合、均匀球面 / 余弦半球采样 | 不调用光线求交 |
-| 场景 | `scene/{mod,parser,library}.rs` | 球体/Quad/材质/相机数据、`.scn` 解析、18 个内置场景与三种追踪语义 | 不做求交、不接触 GPU |
-| 渲染 | `render/{cpu,gpu,shader,tonemap}.rs` | CPU 参考实现、GPU 管线与资源、色调映射 | 不懂 egui 控件 |
-| 应用 | `app.rs`、`history.rs`、`export.rs` | 状态机、动作、同步、显式手势撤销分组、PNG 导出 | 不写布局代码 |
-| 界面 | `ui/*.rs` | 只负责画与收集操作 | 不直接创建/销毁 GPU 资源 |
+| 场景 | `scene/{mod,parser,library}.rs` | `Sphere` + 有限面积 `Quad`、材质、相机数据、`.scn` 解析、18 个内置场景与 `TracingMode` 三种语义 | 不做求交、不接触 GPU |
+| 渲染 | `render/{cpu,gpu,tonemap}.rs`、`render/shader.wgsl` | `cpu`：参考实现 / 求交拾取 / 对照快照；`gpu`：资源、管线、帧预算与读回；`shader.wgsl` 与 CPU 同构；`tonemap`：色调映射与显示编码 | 不懂 egui 控件 |
+| 应用 | `app.rs` | `SmallptApp`：状态机、`Action`、同步、动作处理、自适应批次与后台导出调度 | 不写布局代码 |
+| 应用服务 | `history.rs`、`export.rs` | 整份 `Scene` 快照撤销/重做（含显式手势分组）；PNG8 / PNG16 / HDR 编码、后台线程与原子写盘 | 不接触 egui 与 GPU 资源 |
+| 界面 | `ui/*.rs` | `top_bar`、`left_panel`、`right_panel`、`viewport`、`dialogs`、`logs`、`theme`、`widgets`：只负责画与收集操作 | 不直接创建/销毁 GPU 资源；行为由 `app.rs` 实现 |
 | 入口 | `main.rs`、`lib.rs` | 窗口参数、模块导出 | 业务逻辑都在库里 |
 | 启动配套 | `logging.rs`、`windowing.rs`、`branding.rs` | 应用内环形日志、按屏幕比例计算并居中默认窗口、解码内嵌品牌图标 | 不接触场景与渲染资源 |
 
